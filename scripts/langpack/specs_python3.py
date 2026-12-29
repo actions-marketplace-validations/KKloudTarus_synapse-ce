@@ -1,25 +1,18 @@
-CC = "commentOnlyLine"
+from pathlib import Path
+from runpy import run_path
 
-
-def r(**k):
-    k.setdefault("lang", "py")
-    k.setdefault("owasp", "")
-    k.setdefault("effort", 15)
-    k.setdefault("tags", ["sast", "python", "security"])
-    k.setdefault("cat_desc", k["desc"])
-    k.setdefault("skip", CC)
-    return k
+r = run_path(str(Path(__file__).with_name("python_rule_defaults.py")))["security_rule"]
 
 
 # Python security pack, third batch: process execution, weak crypto, TLS, Django/Flask sinks.
 RULES = [
-    r(id="python-flask-bind-all", type="hotspot", qual="sec", sev="low", cwe="CWE-668", owasp="A05:2021",
+    r(id="python-flask-bind-all", type="hotspot", qual="sec", sev="low", cwe="CWE-668", owasp="A01:2021",
       title="Flask bound to all interfaces", desc='host="0.0.0.0" exposes the dev server on every network interface.',
       rationale="Binding to 0.0.0.0 makes the app reachable beyond localhost, often unintentionally.",
       remediation="Bind to 127.0.0.1 for local use, or front the app with a hardened server.",
       source="https://cwe.mitre.org/data/definitions/668.html",
       re=r'\.run\s*\([^)]*host\s*=\s*["\']0\.0\.0\.0', nc='app.run(host="0.0.0.0", port=5000)', c='app.run(host="127.0.0.1")'),
-    r(id="python-hashlib-new-md5", type="hotspot", qual="sec", sev="medium", cwe="CWE-327", owasp="A02:2021",
+    r(id="python-hashlib-new-md5", skip="skipPythonNonSecurityHash", type="hotspot", qual="sec", sev="medium", cwe="CWE-327", owasp="A02:2021",
       title="MD5 via hashlib.new", desc='hashlib.new("md5") selects the broken MD5 algorithm.',
       rationale="Requesting md5 through hashlib.new is unfit for security use.",
       remediation='Use hashlib.new("sha256") or hashlib.sha256.',

@@ -17,7 +17,8 @@ import (
 )
 
 func TestValidateCandidateInputRejectsExistingEvidenceRun(t *testing.T) {
-	evidenceRoot := t.TempDir()
+	input := candidateValidationInput(t)
+	evidenceRoot := input.EvidenceRoot
 	if err := os.Mkdir(filepath.Join(evidenceRoot, "candidate"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -25,8 +26,6 @@ func TestValidateCandidateInputRejectsExistingEvidenceRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	input := candidateValidationInput(t)
-	input.EvidenceRoot = evidenceRoot
 	input.RunKey = "candidate/attempt"
 	err := validateCandidateInput(input)
 	if err == nil || !strings.Contains(err.Error(), "candidate evidence path already exists") {
@@ -62,7 +61,7 @@ func TestValidateCandidateInputRejectsOverlappingEvidenceRoots(t *testing.T) {
 				if err := os.Mkdir(corpus, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				evidence := t.TempDir()
+				evidence := candidateEvidenceDir(t)
 				offline := filepath.Join(evidence, "offline")
 				if err := os.Mkdir(offline, 0o700); err != nil {
 					t.Fatal(err)
@@ -520,7 +519,7 @@ func TestCandidateErrorPreservesEvidencePath(t *testing.T) {
 
 func TestRunCandidateRetainsEvidenceOnIncompleteOfflineInput(t *testing.T) {
 	sourceRoot, corpusRoot, commit := candidateTestSource(t)
-	evidenceRoot := t.TempDir()
+	evidenceRoot := candidateEvidenceDir(t)
 	result, err := RunCandidate(context.Background(), CandidateInput{
 		SourceRoot: sourceRoot, CorpusRoot: corpusRoot, OfflineInputRoot: t.TempDir(), EvidenceRoot: evidenceRoot,
 		ImplementationCommit: commit, RunKey: "candidate/incomplete",
@@ -564,7 +563,7 @@ func TestRunCandidateRejectsOversizedOfflineSBOMBeforeSourceBuild(t *testing.T) 
 		t.Fatal(err)
 	}
 	result, err := RunCandidate(context.Background(), CandidateInput{
-		SourceRoot: sourceRoot, CorpusRoot: corpusRoot, OfflineInputRoot: offlineRoot, EvidenceRoot: t.TempDir(),
+		SourceRoot: sourceRoot, CorpusRoot: corpusRoot, OfflineInputRoot: offlineRoot, EvidenceRoot: candidateEvidenceDir(t),
 		ImplementationCommit: commit, RunKey: "candidate/oversized-input",
 	}, nil)
 	if err == nil || !strings.Contains(err.Error(), "candidate offline input bounds") {
@@ -619,7 +618,7 @@ func TestRunCandidateSealsConsistentCandidateIdentityChain(t *testing.T) {
 		}
 	})
 	result, runErr := RunCandidate(context.Background(), CandidateInput{
-		SourceRoot: sourceRoot, CorpusRoot: corpusRoot, OfflineInputRoot: offlineRoot, EvidenceRoot: t.TempDir(),
+		SourceRoot: sourceRoot, CorpusRoot: corpusRoot, OfflineInputRoot: offlineRoot, EvidenceRoot: candidateEvidenceDir(t),
 		ImplementationCommit: commit, RunKey: "candidate/identity",
 	}, nil)
 	if runErr == nil {
@@ -690,7 +689,7 @@ func TestRunCandidateSealsConsistentCandidateIdentityChain(t *testing.T) {
 	replayed, replayErr := RunCandidate(context.Background(), CandidateInput{
 		SourceRoot: sourceRoot, CorpusRoot: corpusRoot, InputBundleRoot: result.EvidencePath,
 		EnvironmentAttestationPath: filepath.Join(offlineRoot, filepath.FromSlash(trustedEnvironmentAttestationLocator)),
-		EvidenceRoot:               t.TempDir(), ImplementationCommit: commit, RunKey: "candidate/replayed-identity",
+		EvidenceRoot:               candidateEvidenceDir(t), ImplementationCommit: commit, RunKey: "candidate/replayed-identity",
 	}, nil)
 	if replayErr == nil || !replayed.Sealed || replayed.Seal == nil {
 		t.Fatalf("bundle replay did not reach a sealed candidate before scanner dispatch: result=%+v, error=%v", replayed, replayErr)
@@ -707,7 +706,7 @@ func TestRunCandidateSealsConsistentCandidateIdentityChain(t *testing.T) {
 	rebound, reboundErr := RunCandidate(context.Background(), CandidateInput{
 		SourceRoot: sourceRoot, CorpusRoot: corpusRoot, InputBundleRoot: result.EvidencePath,
 		EnvironmentAttestationPath: newAttestation,
-		EvidenceRoot:               t.TempDir(), ImplementationCommit: commit, RunKey: "candidate/rebound-attestation",
+		EvidenceRoot:               candidateEvidenceDir(t), ImplementationCommit: commit, RunKey: "candidate/rebound-attestation",
 	}, nil)
 	if reboundErr == nil || !rebound.Sealed || rebound.Seal == nil {
 		t.Fatalf("attestation replay did not reach a sealed candidate before scanner dispatch: result=%+v, error=%v", rebound, reboundErr)
@@ -1013,6 +1012,9 @@ func candidateTarBytes(t *testing.T, entries []candidateTarEntry) []byte {
 
 func candidateTestSource(t *testing.T) (sourceRoot, corpusRoot, commit string) {
 	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required to resolve the checked-out source commit")
+	}
 	rootOutput, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		t.Fatal(err)
@@ -1029,10 +1031,13 @@ func candidateTestSource(t *testing.T) (sourceRoot, corpusRoot, commit string) {
 
 func candidateSnapshotCheckout(t *testing.T) (string, string) {
 	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required to build the snapshot fixture")
+	}
 	root := t.TempDir()
 	for path, body := range map[string][]byte{
 		"go.mod":                        []byte("module example.test/benchmark\n\ngo 1.27.0\n"),
-		"go.sum":                        []byte{},
+		"go.sum":                        {},
 		"cmd/synapse-sca-bench/main.go": []byte("package main\n\nfunc main() {}\n"),
 		"internal/probe.go":             []byte("package internal\n"),
 	} {
@@ -1052,6 +1057,9 @@ func candidateSnapshotCheckout(t *testing.T) (string, string) {
 		{"commit", "-m", "candidate snapshot fixture"},
 	} {
 		command := exec.Command("git", append([]string{"-C", root}, arguments...)...)
+		// Without the developer's global and system configuration: a machine-level
+		// core.hooksPath or commit template would otherwise reject the fixture commit.
+		command.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
 		if output, err := command.CombinedOutput(); err != nil {
 			t.Fatalf("git %s: %v\n%s", strings.Join(arguments, " "), err, output)
 		}
@@ -1063,6 +1071,15 @@ func candidateSnapshotCheckout(t *testing.T) (string, string) {
 	return root, strings.TrimSpace(string(output))
 }
 
+func candidateEvidenceDir(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "evidence")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func candidateValidationInput(t *testing.T) CandidateInput {
 	t.Helper()
 	sourceRoot := t.TempDir()
@@ -1071,7 +1088,7 @@ func candidateValidationInput(t *testing.T) CandidateInput {
 		t.Fatal(err)
 	}
 	return CandidateInput{
-		SourceRoot: sourceRoot, CorpusRoot: corpusRoot, OfflineInputRoot: t.TempDir(), EvidenceRoot: t.TempDir(),
+		SourceRoot: sourceRoot, CorpusRoot: corpusRoot, OfflineInputRoot: t.TempDir(), EvidenceRoot: candidateEvidenceDir(t),
 		ImplementationCommit: strings.Repeat("a", 40), RunKey: "candidate/validation",
 	}
 }

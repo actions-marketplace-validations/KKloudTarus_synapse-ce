@@ -45,6 +45,37 @@ export interface Capability {
   values: string[]
   /** Not shipped in this build: always disabled, and `switch` is empty. */
   planned: boolean
+  /**
+   * What the server observed, separate from `enabled` (configuration). Absent on a server built
+   * before readiness was reported; callers then fall back to `enabled`.
+   */
+  readiness?: CapabilityReadiness
+  /**
+   * Availability of each kind of work behind the subsystem, from the routes this server registered.
+   * Empty when the server reports none (an older server, or a subsystem without operations).
+   */
+  operations?: CapabilityOperation[]
+}
+
+export type CapabilityOperationKey = 'history' | 'verification' | 'execution'
+export type CapabilityOperationState = 'available' | 'unavailable' | 'unknown'
+
+export interface CapabilityOperation {
+  key: CapabilityOperationKey
+  state: CapabilityOperationState
+  /** Closed-set code from the server; empty when available. */
+  reason: string
+}
+
+/** Wire shape: `readinessView` in internal/adapter/httpapi/capability_handler.go. */
+export interface CapabilityReadiness {
+  state: 'available' | 'unavailable' | 'unknown'
+  source: 'configuration' | 'this_process' | 'none'
+  reason: string
+  /** RFC 3339 time of the observation; empty when there is none. */
+  observedAt: string
+  /** Seconds since `observedAt` when the catalog was read; null when there is no observation. */
+  observedAgeSeconds: number | null
 }
 
 /** Offensive rules of engagement. riskCeiling is '' | 'low' | 'medium' | 'high' | 'prohibited'. */
@@ -80,6 +111,10 @@ export interface Engagement {
   lastScanDate?: string | null
   /** Status of the latest scan job (running, succeeded, failed); present with lastScanDate. */
   lastScanStatus?: string
+  /** Recorded stage of that job. A running job at stage "queued" has not been claimed by a worker. */
+  lastScanStage?: string
+  /** Delivery state of that job while it runs; absent on finished scans and older servers. */
+  lastScanQueueState?: HostScan['queueState']
 }
 
 export interface EngagementFindingsCount {
@@ -738,7 +773,7 @@ export interface AssetCoverage { rows:AssetCoverageRow[]; counts:Partial<Record<
 export interface AssetPosture { rating:string; explanation:string; findingCounts:Record<string,number>; coverageCounts:Partial<Record<AssetCoverageVerdict,number>> }
 export interface AssetFindingProvenance { toolName:string; toolVersion:string; ruleId:string; sourceDigest:string; ingestedBy:string; ingestedAt:string|null }
 export interface AssetReachabilityEvidence { judgmentId:string; state:ReachabilityState; tier:ReachabilityTier; confidence:number; path:string[]; status:string; observedAt:string|null }
-export interface AssetReachability { state:ReachabilityState; tier:ReachabilityTier; confidence:number; path:string[]; status:string; source:string; history:AssetReachabilityEvidence[] }
+export interface AssetReachability { state:ReachabilityState; tier:ReachabilityTier; confidence:number; path:string[]; status:string; source:string; reasons?:string[]; history:AssetReachabilityEvidence[] }
 export interface AssetFinding { finding:Finding; external:boolean; canSelfPromote?:boolean; suppressedByTool:boolean; provenance?:AssetFindingProvenance; reachability:AssetReachability; engagementId:string; engagementName:string }
 export interface AssetHistoryItem { engagementId:string; name:string; status:string; authorizedFrom:string|null; authorizedTo:string|null; scopeCount:number; findingCount:number; retestCount:number; updatedAt:string }
 
@@ -794,6 +829,7 @@ export interface Finding {
   fixedVersion?: string
   detectionState?: string
   evaluatedAt?: string | null
+  sourceLocation?: { file: string; startLine: number; origin?: string }
 }
 
 export type SLATier = 'emergency' | 'critical' | 'high' | 'medium' | 'low' | 'exception'
@@ -909,6 +945,9 @@ export interface ComplianceControl {
 // --- E30: AI judgments (read-side "explain & advise"; the agent proposes, a human ratifies) ---
 
 export type JudgmentState = 'proposed' | 'confirmed' | 'refuted'
+// The state a reader is shown. 'unsupported' marks a stored confirmation whose sealed proof no longer
+// supports it; the stored state stays 'confirmed'.
+export type JudgmentPresentedState = JudgmentState | 'unsupported'
 
 // RiskNarrativeClaim (ungated): explains a finding's computed priority via closed driver
 // tokens (never free prose, R8) – e.g. ["kev", "epss>0.5", "reachable"].
@@ -926,8 +965,8 @@ export interface CritiqueClaim {
   confidence: number // 0..100
 }
 
-export type ReachabilityState = 'reachable' | 'not_reachable' | 'unknown'
-export type ReachabilityTier = 'tier-0' | 'tier-1' | 'tier-1.5' | 'tier-2'
+export type ReachabilityState = 'reachable' | 'conditionally_reachable' | 'not_reachable' | 'unknown'
+export type ReachabilityTier = 'tier-0' | 'tier-1' | 'tier-1.5' | 'tier-2' | 'tier-runtime'
 
 // ReachabilityClaim (gated): whether the vulnerable symbol is reachable, at what tier (a
 // deterministic Tier-2 call-graph proof supersedes an LLM Tier-1.5), and the call-path proof chain.
@@ -936,6 +975,10 @@ export interface ReachabilityClaim {
   tier: ReachabilityTier
   path: string[] // "importPath.Symbol" chain – the call path from an entrypoint to the vulnerable symbol
   confidence: number // 0..100
+  entrypoints_present?: boolean
+  withdrawn_ids?: string[]
+  unknown_symbols?: string[]
+  blind_constructs?: string[] // "<language>:unresolved_reference:<reason>" says why the verdict is unknown
 }
 
 // Judgment is one AI-proposed, human-ratified analysis over a subject (a finding, a data flow…).
@@ -948,6 +991,10 @@ export interface Judgment {
   subjectKind: string
   subjectId: string
   state: JudgmentState
+  // presentedState is what the UI shows. It falls back to state when the server sends none.
+  presentedState?: JudgmentPresentedState
+  // presentationReason is the closed reason for an 'unsupported' presentation, e.g. proof_inconsistent.
+  presentationReason?: string
   evidenceScore: number // 0..100
   proposedBy: string
   version: number
@@ -1062,6 +1109,15 @@ export interface EngineOutcome {
   reason: string
   required: boolean
   counts: Record<string, number>
+}
+
+/** A Helm chart or Kustomize overlay the scan's renderer did not process, recorded at scan time. */
+export interface IaCUnprocessedInput {
+  path: string
+  kind: 'helm_chart' | 'kustomization' | string
+  reason: string
+  /** Empty for the scanned workspace; `image_filesystem` for an input inside a container image. */
+  scope: string
 }
 
 export interface EngineCoverage {
@@ -1181,6 +1237,7 @@ export interface ScanJob {
   kind: string
   status: 'running' | 'succeeded' | 'failed'
   stage: string
+  queueState?: HostScan['queueState']
   progress: number
   error: string
   startedAt: string | null
@@ -1210,6 +1267,9 @@ export interface ScanResult {
   includesPreviousResults?: boolean
   engineOutcomes?: EngineOutcome[]
   engineCoverage?: EngineCoverage
+  iacUnprocessedInputs?: IaCUnprocessedInput[]
+  /** Sealed evidence link of the run that produced this result; an async scan seals under its job ID. */
+  scanId?: string
   languages: DetectedLanguage[]
   components: Component[]
   dependencies: Dependency[]
@@ -1384,11 +1444,16 @@ export interface EvidenceItem {
   storageRef: string // blob sha256 for an artifact; '' for a sealed summary
   createdBy: string
   createdAt: string | null
+  // True for a link that arrived in an imported engagement bundle instead of being sealed here.
+  imported?: boolean
 }
 
 export interface EvidenceLedger {
   items: EvidenceItem[]
+  // True only when the server reported an explicit boolean true.
   intact: boolean
+  // False when the server sent no boolean verdict. intact is then false too.
+  intactReported?: boolean
   head: string
   verified: number
   error?: string
@@ -1471,10 +1536,39 @@ export interface ReconRun {
   stage: string
   error?: string
   resultCount: number
+  // Results the tool reported before the scope filter. Present only on runs that succeeded after
+  // the server started recording it; absent means the outcome was not recorded.
+  observedCount?: number
   containment?: string // confinement posture, e.g. "sandboxed-live · egress-restricted…"
   evidenceId?: string
   startedAt: string | null
   finishedAt: string | null
+}
+
+// ReconCertificateAssessment is the certificate verdict a recorded HTTP observation supports, judged
+// independently of the HTTP status. reason is a fixed code (plaintext, not_recorded, no_verdict,
+// verified, or comma-joined failures: expired, revoked, self_signed, mismatched, untrusted).
+export interface ReconCertificateAssessment {
+  trust: 'verified' | 'failed' | 'unchecked'
+  reason: string
+}
+
+export interface ReconResult {
+  kind: 'subdomain' | 'url' | 'port' | 'host'
+  value: string
+  detail: string
+  httpStatus?: number
+  certificate?: ReconCertificateAssessment
+}
+
+// ReconRunResults is a run's results re-read from its sealed tool output. available=false means no
+// sealed output could be read (reason says why); it is distinct from a run that found nothing.
+export interface ReconRunResults {
+  runId: string
+  evidenceId?: string
+  available: boolean
+  reason?: 'no_sealed_output' | 'evidence_missing' | 'unexpected_kind' | 'tool_unavailable' | 'not_observed'
+  results: ReconResult[]
 }
 
 export interface ReconTool {
@@ -1671,6 +1765,12 @@ export interface Project {
   createdAt: string | null
   latestAnalysis: ProjectAnalysis | null
   latestJob: ScanJob | null
+  /**
+   * Why deleting this project would be refused, empty when it would not and on the list endpoint.
+   * A project whose analyses sealed evidence is permanent, because the custody chain is
+   * append-only; the Delete control states that rather than producing it from a 409 after a click.
+   */
+  deletionBlocked?: string
 }
 
 export interface CreateProjectInput {
@@ -1732,6 +1832,23 @@ export interface DuplicationSummary {
 
 export type Grade = 'A' | 'B' | 'C' | 'D' | 'E' | '?'
 
+export type RatingDimension = 'security' | 'reliability' | 'maintainability'
+
+export type RatingCheckStatus = 'completed' | 'unavailable' | 'failed' | 'not_requested'
+
+/** One required check behind a grade that did not complete. Reason is a stable code, never provider text. */
+export interface RatingCheckOutcome {
+  check: string
+  status: RatingCheckStatus
+  reason: string
+}
+
+/** A grade that rests on checks which did not run, so it is a lower bound rather than an unqualified pass. */
+export interface RatingGap {
+  dimension: RatingDimension
+  missing: RatingCheckOutcome[]
+}
+
 export interface CodeRating {
   security: Grade
   reliability: Grade
@@ -1739,6 +1856,8 @@ export interface CodeRating {
   techDebtMinutes: number
   debtRatioPct: number
   linesOfCode: number
+  /** Empty when every required check ran, and for analyses recorded before check outcomes existed. */
+  gaps?: RatingGap[]
 }
 
 export interface CodeQualityReport {
@@ -1770,6 +1889,8 @@ export interface ProjectGateCondition {
 
 export interface ProjectGateResult {
   passed: boolean
+  /** The gate could not pass because the analysis was incomplete: truncated, or a graded check did not run. */
+  incomplete?: boolean
   results: ProjectGateCondition[]
 }
 
@@ -1805,12 +1926,26 @@ export interface ProjectAnalysis {
   gate: ProjectGateResult
   gateInfo: ProjectGateInfo
   issues: ProjectIssueCounts
-  newCode: { previousId: string; counts: ProjectIssueCounts; rating: { security: Grade; reliability: Grade; maintainability: Grade | null } }
+  /** Findings on each graded axis, from the project list only. Null when the analysis recorded none. */
+  qualityCounts?: Record<'security' | 'reliability' | 'maintainability', number> | null
+  newCode: {
+    previousId: string
+    counts: ProjectIssueCounts
+    rating: { security: Grade; reliability: Grade; maintainability: Grade | null }
+    /** Checks only this analysis completed, so existing problems they find count as new. */
+    addedChecks?: string[]
+    /** Checks only the baseline completed, so their issues are missing without being fixed. */
+    droppedChecks?: string[]
+  }
   delta: { issues: ProjectIssueCounts; measures: Record<string, number>; ratings: Record<string, number> } | null
   measures: Record<string, number>
   coverage: { coveredLines: number; totalLines: number } | null
   duplication?: DuplicationSummary | null
+  /** False when no duplication report was supplied; true when it was, including a measured 0 from a report with no eligible lines. */
+  duplicationAvailable?: boolean
   rating: CodeRating
+  /** The pipeline kept only the findings on changed lines, so this is neither the Project's state nor a baseline. */
+  changedLinesOnly?: boolean
 }
 
 export interface ProjectAnalysisCursor {
@@ -1946,8 +2081,15 @@ export interface RuleFacets {
 
 export type HotspotStatus = 'to_review' | 'acknowledged' | 'fixed' | 'safe'
 
+/** The file and first line a scan recorded for a finding. */
+export interface FindingPosition {
+  file: string
+  startLine: number
+}
+
 export interface Hotspot {
   id: string
+  findingIdentity?: string
   ruleKey: string
   ruleName: string
   title: string
@@ -1956,6 +2098,7 @@ export interface Hotspot {
   kind: string
   cwe: string
   location: string
+  sourceLocation?: FindingPosition
   status: HotspotStatus
   version: number
   firstSeenAnalysisId: string
@@ -2023,6 +2166,7 @@ export type IssueStatus = 'open' | 'accepted' | 'false_positive' | 'wont_fix'
 
 export interface ProjectIssue {
   id: string
+  findingIdentity?: string
   ruleKey: string
   ruleName: string
   type: RuleType
@@ -2034,6 +2178,7 @@ export interface ProjectIssue {
   language: string
   file: string
   location: string
+  sourceLocation?: FindingPosition
   status: IssueStatus
   version: number
   isNew: boolean
@@ -2078,6 +2223,8 @@ export interface IssuePage {
   next: { beforeLastSeenAt: string; beforeId: string } | null
   facets: IssueFacets
   summary: IssueSummary
+  /** Issues of the branch's analysis that are not stored, and so not listed. */
+  untracked?: number
 }
 
 export interface IssueReviewEvent {
@@ -2275,7 +2422,8 @@ export interface FleetAgentRow {
 // internal/adapter/httpapi/host_vulnerability_handler.go.
 export interface HostScan {
   jobId: string
-  status: 'running' | 'succeeded' | 'failed'
+  status: 'running' | 'succeeded' | 'failed' | 'unavailable'
+  queueState?: 'queued' | 'retry' | 'claimed' | 'reclaimed' | 'unavailable'
   stage: string
   error: string
   startedAt: string | null
@@ -2475,9 +2623,23 @@ export type AgentDetectionClass = 'process' | 'network' | 'file' | 'privilege' |
 /** A finding a third-party tool produced and a pipeline imported through the SARIF route. It is held
  *  apart from first-party findings on purpose: it entered under governance, it cannot promote itself,
  *  and its provenance (tool, version, digest, who imported it) is the point of showing it. */
+/**
+ * How a row's findingId should be read.
+ *
+ * `candidate` is the deduplicator's match on file and line: evidence that an external result and a
+ * first-party finding may describe one issue. `approved` is a person's recorded decision that they do.
+ * Treating a candidate as approved merges two remediation workflows on a coincidence of line number.
+ */
+export type ImportedFindingBinding = 'approved' | 'candidate' | 'none'
+
 export interface ImportedFinding {
   id: string
   findingId: string
+  binding: ImportedFindingBinding
+  /** Set only when binding is 'approved'. */
+  approvedFindingId: string
+  /** The approved binding's version; 0 when there is no approval. */
+  bindingVersion: number
   severity: Severity
   title: string
   message: string
@@ -2495,6 +2657,26 @@ export interface ImportedFinding {
   sourceDigest: string
   ingestedBy: string
   ingestedAt: string
+  /** The scanned image as the uploaded document states it. Null for any other target. */
+  image: { platform: string; digest: string; indexDigest: string; indexPlatform: string } | null
+}
+
+/** One version of an approved observation-to-finding binding (#1184). */
+export interface ObservationBinding {
+  id: string
+  scope: string
+  externalIdentity: string
+  findingId: string
+  observationId: string
+  version: number
+  decidedBy: string
+  reason: string
+  decidedAt: string
+  /** Empty while this version is the one in force. */
+  supersededAt: string
+  current: boolean
+  /** In force, but no observation in the engagement carries its identity any more. */
+  orphaned: boolean
 }
 
 export interface AgentDetectionRecord {

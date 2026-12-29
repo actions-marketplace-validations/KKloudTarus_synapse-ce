@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,12 +36,13 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/sla"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/sourcepackage"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/sourcepolicy"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/vulnerability"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/codequality"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/dastworkflow"
 	evidenceuc "github.com/KKloudTarus/synapse-ce/internal/usecase/evidence"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/execution"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
-	"github.com/KKloudTarus/synapse-ce/internal/usecase/sca/remediation"
 )
 
 // Service orchestrates the SCA pipeline over swappable ports.
@@ -92,30 +94,34 @@ type Service struct {
 	secretVerifier                   ports.SecretVerifier   // optional opt-in active secret verification (D6.3); nil = off
 	misconfig                        ports.MisconfigScanner // optional deterministic IaC/config misconfig scan over the live workspace
 	misconfigSelected                bool
-	imageConfig                      ports.ImageConfigChecker              // optional owned image config + build-history hardening checks (D7.10)
-	fpTriager                        ports.FPTriager                       // optional LLM false-positive critique of production-scope source findings
-	fpTriageMaxFindings              int                                   // hard per-scan candidate cap; untriaged findings remain gating
-	fpTriageMode                     aiTriageMode                          // shadow by default; enforce must be selected explicitly
-	aiReviews                        ports.AITriageReviewRecorder          // optional durable human-review queue sink
-	fpTriageIndependence             ports.AIIndependencePolicy            // deterministic verifier separation-of-duties requirement
-	fpTriageAlerts                   aiTriageAlertPolicy                   // scan-local safety metric baselines
-	osPkgCataloger                   ports.OSPackageCataloger              // optional owned OS-package cataloging from an image rootfs
-	instCataloger                    ports.InstalledPackageCataloger       // optional owned installed-package cataloging (Go binaries, Python dist-info, Java jars, Node.js, Ruby gems) from an image rootfs
-	artifactCataloger                ports.ArtifactCataloger               // optional owned standalone-artifact cataloging (.msi product identity) from the workspace dir
-	suppression                      ports.SuppressionLoader               // optional repo-committed .synapseignore accepted-risk policy
-	vexLoader                        ports.VEXLoader                       // optional in-repo OpenVEX (.synapse.vex.json) accepted-risk assertions
-	vexReapplier                     ports.VEXReapplier                    // optional re-apply of persisted imported VEX statements after a rescan (#1064)
-	complianceOn                     bool                                  // when set, attach the AppSec-baseline compliance report to a scan
-	dbMaxAgeDays                     int                                   // when > 0, warn if a reference DB (KEV/EPSS/vuln-DB) is older than this
-	strictSources                    bool                                  // when true, any detection-source error aborts the scan; default degrades (skip + warn)
-	detectionPriority                string                                // server default detection priority (comprehensive|precise); empty = comprehensive
-	reachability                     ports.ReachabilityRecorder            // optional deterministic Tier-2 reachability proof (Go call-graph)
-	goBinaryReachability             ports.ReachabilityRecorder            // optional raise-only Go binary reachability
-	pyReachability                   ports.ReachabilityRecorder            // optional deterministic Tier-1 Python import-reachability proof
-	pySymbolReachability             ports.ReachabilityRecorder            // optional deterministic Tier-2 Python semantic call-graph proof
-	rustSymbolReachability           ports.ReachabilityRecorder            // optional deterministic Tier-2 Rust affected-symbol reachability (raise-only)
-	jsReachability                   jsSBOMReachabilityRecorder            // optional deterministic Tier-1 JavaScript import-reachability proof
-	jsSymbolReachability             jsSBOMReachabilityRecorder            // optional deterministic Tier-2 JavaScript affected-export proof
+	imageConfig                      ports.ImageConfigChecker        // optional owned image config + build-history hardening checks (D7.10)
+	fpTriager                        ports.FPTriager                 // optional LLM false-positive critique of production-scope source findings
+	fpTriageMaxFindings              int                             // hard per-scan candidate cap; untriaged findings remain gating
+	fpTriageMode                     aiTriageMode                    // shadow by default; enforce must be selected explicitly
+	aiReviews                        ports.AITriageReviewRecorder    // optional durable human-review queue sink
+	fpTriageIndependence             ports.AIIndependencePolicy      // deterministic verifier separation-of-duties requirement
+	fpTriageAlerts                   aiTriageAlertPolicy             // scan-local safety metric baselines
+	osPkgCataloger                   ports.OSPackageCataloger        // optional owned OS-package cataloging from an image rootfs
+	instCataloger                    ports.InstalledPackageCataloger // optional owned installed-package cataloging (Go binaries, Python dist-info, Java jars, Node.js, Ruby gems) from an image rootfs
+	artifactCataloger                ports.ArtifactCataloger         // optional owned standalone-artifact cataloging (.msi product identity) from the workspace dir
+	suppression                      ports.SuppressionLoader         // optional repo-committed .synapseignore accepted-risk policy
+	vexLoader                        ports.VEXLoader                 // optional in-repo OpenVEX (.synapse.vex.json) accepted-risk assertions
+	vexReapplier                     ports.VEXReapplier              // optional re-apply of persisted imported VEX statements after a rescan (#1064)
+	complianceOn                     bool                            // when set, attach the AppSec-baseline compliance report to a scan
+	dbMaxAgeDays                     int                             // when > 0, warn if a reference DB (KEV/EPSS/vuln-DB) is older than this
+	strictSources                    bool                            // when true, any detection-source error aborts the scan; default degrades (skip + warn)
+	detectionPriority                string                          // server default detection priority (comprehensive|precise); empty = comprehensive
+	reachability                     ports.ReachabilityRecorder      // optional deterministic Tier-2 reachability proof (Go call-graph)
+	jsCallgraphReachability          ports.ReachabilityRecorder
+	goBinaryReachability             ports.ReachabilityRecorder // optional raise-only Go binary reachability
+	pyReachability                   ports.ReachabilityRecorder // optional deterministic Tier-1 Python import-reachability proof
+	pySymbolReachability             ports.ReachabilityRecorder // optional deterministic Tier-2 Python semantic call-graph proof
+	rustSymbolReachability           ports.ReachabilityRecorder // optional deterministic Tier-2 Rust affected-symbol reachability (raise-only)
+	jsReachability                   jsSBOMReachabilityRecorder // optional deterministic Tier-1 JavaScript import-reachability proof
+	jsSymbolReachability             jsSBOMReachabilityRecorder // optional deterministic Tier-2 JavaScript affected-export proof
+	packageDependents                ports.PackageDependents    // reads which packages other packages use; nil allows no import-based negative
+	packageMentions                  ports.PackageMentions
+	packageNames                     func(purlType, pkg string) []string
 	srcReachability                  map[string]ports.ReachabilityRecorder // optional Tier-1 provers keyed by package-URL type
 	srcSymbolReachability            map[string]ports.ReachabilityRecorder // optional Tier-2 raise-only symbol provers keyed by package-URL type (php/ruby/dotnet)
 	correlation                      ports.CorrelationRecorder             // optional cross-check disagreement → judgment minter
@@ -123,10 +129,12 @@ type Service struct {
 	sbomCache                        ports.SBOMCache                       // optional content+version-addressed cache of the generated SBOM
 	sbomCrossCheck                   ports.SBOMCrossCheckRecorder          // optional SBOM-producer disagreement → judgment minter
 	taint                            ports.TaintScanner                    // optional deterministic taint-analysis → gated CapSAST proposals
+	taintSelection                   *TaintSelection                       // the operator's semantic-engine selection, recorded by the composition root
 	pythonTaint                      ports.TaintScanner                    // optional Python semantic value-flow → gated CapSAST proposals
 	jsTaint                          ports.TaintScanner                    // optional JavaScript/TypeScript semantic value-flow → gated CapSAST proposals
 	javaTaint                        ports.TaintScanner                    // optional Java semantic value-flow → gated CapSAST proposals
-	graphResolver                    ports.DependencyGraphResolver         // optional transitive-edge resolver (Go via `go mod graph`)
+	graphResolver                    ports.DependencyGraphResolver         // optional Go build list and graph resolver
+	goToolchainUnavailable           bool                                  // failed the startup probe
 	mavenResolver                    ports.MavenResolver                   // optional Maven transitive-tree resolver (`mvn dependency:tree` when it also implements ports.MavenGraphResolver, else `dependency:list`)
 	gradleResolver                   ports.GradleResolver                  // optional Gradle transitive-tree resolver (`gradle dependencies`)
 	npmResolver                      ports.NPMResolver                     // optional npm resolver (`npm install --package-lock-only`) for a lockfile-less package.json
@@ -143,6 +151,9 @@ type Service struct {
 		RecordProjectAnalysis(context.Context, shared.ID, string, time.Time, *ScanResult) error
 	}
 	sourceArtifacts     ports.ProjectSourceArtifactStore
+	admissionTx         ports.TenantTransactionRunner
+	completionTx        ports.TenantTransactionRunner
+	leasedCompleter     ports.LeasedJobCompleter
 	comparisonSource    ports.ProjectComparisonSource
 	log                 *slog.Logger
 	gateDecoder         ports.GateDecoder
@@ -209,6 +220,19 @@ func (s *Service) SetProjectAnalysisRecorder(r interface {
 	RecordProjectAnalysis(context.Context, shared.ID, string, time.Time, *ScanResult) error
 }) {
 	s.projectAnalysisRecorder = r
+}
+
+// SetScanAdmissionTransactions binds the running slot and inventory generation
+// even on an API that only dispatches jobs and never writes native snapshots.
+func (s *Service) SetScanAdmissionTransactions(tx ports.TenantTransactionRunner) {
+	s.admissionTx = tx
+}
+
+// SetAtomicCompletion makes a queued scan commit its terminal state, its Project analysis and the queue
+// acknowledgement in one tenant transaction, guarded by the claim's fence and unexpired lease (#1559
+// section 2). Without it, or for a scan run outside a queue claim, completion keeps its separate writes.
+func (s *Service) SetAtomicCompletion(tx ports.TenantTransactionRunner, completer ports.LeasedJobCompleter) {
+	s.completionTx, s.leasedCompleter = tx, completer
 }
 
 // SetProjectAnalysisCompletionTimeout bounds post-scan immutable Project persistence.
@@ -354,6 +378,9 @@ func (s *Service) SetFPTriage(t ports.FPTriager) { s.fpTriager = t }
 const (
 	defaultFPTriageMaxFindings = 100
 	maxFPTriageMaxFindings     = 1000
+	// maxUnresolvedInputsReported bounds how many unresolved IaC attributes a warning names, so a large
+	// configuration cannot push an unbounded list into the sealed result.
+	maxUnresolvedInputsReported = 20
 )
 
 // SetFPTriageMaxFindings sets the hard per-scan LLM candidate cap. Invalid values restore the finite
@@ -404,11 +431,6 @@ func (s *Service) SetArtifactCataloger(c ports.ArtifactCataloger) { s.artifactCa
 // miss or error never affects correctness, only whether the cataloging step is skipped.
 func (s *Service) SetSBOMCache(c ports.SBOMCache) { s.sbomCache = c }
 
-// sbomProducerVersion is the SBOM-producer identity used as the cache-invalidation version: the versions of
-// the components that determine SBOM OUTPUT – the syft binary, the language classifier, and the synapse
-// binary that carries the owned parsers/enrichers. It deliberately excludes advisory/KEV/EPSS DB versions
-// (they don't change the generated SBOM). Empty when no producer version is known, which keeps the cache
-// off rather than serving an SBOM that can't be soundly version-keyed.
 // sbomGeneratorKey names the SBOM producer's version by the role it fills rather than by one
 // implementation of it. The owned parsers are the default producer, and filing their version under
 // "syft" made the manifest contradict itself: `"syft": "ownsbom/0.8.0"`, naming a tool that did not
@@ -428,15 +450,64 @@ func sbomGeneratorVersion(tv map[string]string) string {
 	return tv[legacySBOMGeneratorKey]
 }
 
-func sbomProducerVersion(tv map[string]string) string {
-	if tv == nil {
-		return ""
+// sbomProducerIdentity resolves the selected producer and its input eligibility before lookup.
+// Unknown identities and inputs that cannot be represented by the key disable caching.
+func (s *Service) sbomProducerIdentity(ctx context.Context, dir string) (string, bool) {
+	identified, ok := s.sbomGen.(ports.SBOMProducerIdentity)
+	if !ok {
+		return "", false
 	}
-	v := sbomGeneratorVersion(tv) + "\x00" + tv["go-enry"] + "\x00" + tv["synapse"]
-	if strings.Trim(v, "\x00") == "" {
-		return ""
+	id, cacheable, err := identified.SBOMProducerIdentity(ctx, dir)
+	if err != nil || !cacheable || strings.TrimSpace(id) == "" {
+		return "", false
 	}
-	return v
+	return id + "\x00" + s.prov.ToolVersions["go-enry"] + "\x00" + s.prov.ToolVersions["synapse"] + "\x00" + cacheLayoutVersion, true
+}
+
+// loadOrGenerateSBOM serves the inventory for dir from the cache when, and only when, the selected
+// producer can be identified before the lookup, otherwise it generates. It returns the document,
+// whether the cache served it, and the producer error that degrades the scan to an empty inventory.
+//
+// The identity gate is the fix for #1638: a key derived from the provenance map is written only
+// after a successful generation, so a lookup made with it reads the same key for every producer and
+// hands one producer's inventory to another. A producer that cannot say who it is disables the
+// cache for this scan rather than being served someone else's components.
+func (s *Service) loadOrGenerateSBOM(ctx context.Context, dir string) (*sbom.SBOM, bool, error) {
+	var producerVer string
+	cacheEligible := false
+	if s.sbomCache != nil {
+		producerVer, cacheEligible = s.sbomProducerIdentity(ctx, dir)
+	}
+	if cacheEligible {
+		if cached, ok, _ := s.sbomCache.Load(ctx, dir, producerVer); ok && cached != nil {
+			// Paths name this scan's root, not the storing scan's. An entry whose paths would leave the root
+			// was altered on disk and is regenerated instead of served.
+			if rebased, ok := rebaseCachedSBOM(cached, dir); ok {
+				return rebased, true, nil
+			}
+		}
+	}
+	doc, err := s.sbomGen.Generate(ctx, dir)
+	if err != nil {
+		return &sbom.SBOM{}, false, err
+	}
+	// Generation warnings are intentionally absent from cache entries. Regenerate
+	// unresolved locks so subsequent scans still explain the missing relationships.
+	// A document that flags an unresolved required selection is likewise never cached,
+	// even when it raised no warning text: the flag is per-generation, so a cached copy
+	// would lose it and be served as complete. The same applies to required archive
+	// omissions, whose count belongs to this generation. A document built from a file that
+	// the identity does not cover is not cached, because the key would match other trees.
+	if cacheEligible && !doc.UnkeyedInput && doc.UnreadableTotal == 0 && len(doc.Warnings) == 0 && !doc.UnresolvedRequiredSelection && doc.BunArchiveOmissions == 0 {
+		// Store re-fingerprints dir; this assumes the generator did NOT mutate the workspace (Syft +
+		// the owned parsers read only), so the stored key matches the next clean scan's Load key.
+		// An input replaced since the lookup would put its inventory under the key of the old input, so the
+		// identity is computed again and has to match.
+		if now, ok := s.sbomProducerIdentity(ctx, dir); ok && now == producerVer {
+			_ = s.sbomCache.Store(ctx, dir, producerVer, sbomForCache(doc, dir)) // best-effort; a store error never fails the scan
+		}
+	}
+	return doc, false, nil
 }
 
 func boolToInt(b bool) int {
@@ -816,6 +887,11 @@ func (s *Service) attachCompliance(result *ScanResult) {
 // reachability tier standing (never a false "not reachable"). A setter keeps NewService call sites unchanged.
 func (s *Service) SetReachability(r ports.ReachabilityRecorder) { s.reachability = r }
 
+// SetJSCallgraphReachability configures JavaScript call graph proofs.
+func (s *Service) SetJSCallgraphReachability(r ports.ReachabilityRecorder) {
+	s.jsCallgraphReachability = r
+}
+
 // SetGoBinaryReachability wires the raise-only Go binary reachability recorder.
 func (s *Service) SetGoBinaryReachability(r ports.ReachabilityRecorder) { s.goBinaryReachability = r }
 
@@ -948,10 +1024,42 @@ func (s *Service) SetJsTaint(t ports.TaintScanner) { s.jsTaint = t }
 // becomes a clean conclusion. A setter keeps NewService call sites unchanged.
 func (s *Service) SetJavaTaint(t ports.TaintScanner) { s.javaTaint = t }
 
-// SetGraphResolver configures the optional transitive-edge resolver (Go via `go mod graph`). nil ⇒
+// TaintSelection is what the operator asked for, separately from what this process could build. Without it
+// the selection would be read back from the adapter, and an engine that was selected but could not be
+// constructed would be indistinguishable from one nobody asked for.
+//
+// Supported says whether this entry point runs semantic taint at all. The CLI does not: these engines mint
+// gated judgments through the propose-verify-confirm lifecycle, which needs a judgment store the CLI has
+// no access to, and pattern evidence is not a substitute for semantic proof.
+type TaintSelection struct {
+	Supported  bool
+	Go         bool
+	Python     bool
+	JavaScript bool
+	Java       bool
+}
+
+// SetTaintSelection records the semantic-engine selection for this process. A composition root calls it
+// with the configured flags whether or not it then manages to build each adapter, so an adapter that is
+// absent reports as unavailable rather than as unselected. Not calling it leaves the legacy behaviour, in
+// which a wired adapter is read as its own selection.
+func (s *Service) SetTaintSelection(sel TaintSelection) { s.taintSelection = &sel }
+
+// taintSelected reports whether engine was selected, and whether this entry point supports it at all.
+func (s *Service) taintSelected(configured bool, pick func(TaintSelection) bool) (selected, supported bool) {
+	if s.taintSelection == nil {
+		return configured, true
+	}
+	return pick(*s.taintSelection), s.taintSelection.Supported
+}
+
+// SetGraphResolver configures the optional Go build list and graph resolver. nil ⇒
 // no resolved Go edges. Best-effort + opt-in: a non-Go target / no module cache / tool error adds no edges
 // and never fails the scan. A setter keeps NewService call sites unchanged.
 func (s *Service) SetGraphResolver(r ports.DependencyGraphResolver) { s.graphResolver = r }
+
+// SetGoToolchainUnavailable records a failed startup probe without scheduling a failing tool run.
+func (s *Service) SetGoToolchainUnavailable() { s.goToolchainUnavailable = true }
 
 // SetJVMReachability configures the optional coarse JVM class-reachability tagger. nil ⇒ no
 // reachability tagging (components keep an empty/unknown verdict).
@@ -1021,7 +1129,7 @@ func mergeResolvedJVM(doc *sbom.SBOM, resolved []sbom.Component, completeScopes 
 }
 
 // mergeResolvedDeps replaces the generator's dependency edges with a resolver's authoritative tree, so
-// PathToRoot / IsDirect / IntroducedBy / remediation.Solve run over the resolved graph rather than the
+// PathToRoot / IsDirect / IntroducedBy / PackageGraph.Reach run over the resolved graph rather than the
 // generator's (which for a manifest-only scan has no transitive edges at all). The resolver owns every
 // PURL type it emitted an edge for; edges of any other ecosystem are kept. No-op on an empty resolved
 // edge set, so a components-only resolver leaves the graph untouched.
@@ -1159,6 +1267,7 @@ type ScanResult struct {
 	// notificationSummary is captured before cache composition. The terminal scan
 	// job must describe this execution, never findings inherited from LatestResult.
 	notificationSummary notification.ScanSummary
+	licenseFactsSHA256  string
 	// Assigned by the durable worker, never decoded from imported results.
 	WebhookContext *projectanalysis.CIContext `json:"-"`
 	// Fork metadata is used for the baseline but cannot trigger forge writes.
@@ -1202,10 +1311,35 @@ type ScanResult struct {
 	UnfixedSuppressed int `json:"unfixed_suppressed"`
 	// SourceWarnings flags a configured detection source that did NOT run (e.g. the Grype
 	// binary/DB is missing), so a silently-degraded source can't masquerade as "0 vulns / clean".
-	SourceWarnings []string `json:"source_warnings,omitempty"`
+	SourceWarnings     []string             `json:"source_warnings,omitempty"`
+	UnreadableCoverage []UnreadableCoverage `json:"unreadable_coverage,omitempty"`
+	// WithheldAdvisories lists every scanned package version named by a record the advisory catalog
+	// withheld, with the record's source identity and how its ranges relate to the version.
+	WithheldAdvisories []ports.WithheldAdvisoryNotice `json:"withheld_advisories,omitempty"`
+	// IaCUnprocessedInputs names each Helm chart and Kustomize overlay the scan's renderer did not process,
+	// with the reason recorded at scan time. It is stored with the result, so reopening the result after a
+	// helper is installed or removed still shows the original coverage. Capped at
+	// ports.MaxMisconfigUnprocessedInputs; the iac engine outcome counts stay the exact totals.
+	IaCUnprocessedInputs []ports.MisconfigUnprocessedInput `json:"iac_unprocessed_inputs,omitempty"`
+	// ScanID is the sealed evidence link of the run that produced this result. An async scan seals under its
+	// job ID, so a reader can tell whether a cached result belongs to the job it is showing; a failed
+	// best-effort cache write would otherwise leave an older run's result beside a newer job. It is set after
+	// sealing and is not part of the sealed content.
+	ScanID string `json:"scan_id,omitempty"`
+	// RiskUnavailable names each risk feed the scan needed but could not read, with the cause class
+	// ("kev": "http 403"). Absent when every needed feed was read, so a consumer can tell "the catalogue
+	// had no match" (risk_matches.kev == 0) from "the catalogue was never consulted".
+	RiskUnavailable map[string]string `json:"risk_unavailable,omitempty"`
 	// AnalysisCoverage makes semantic-analysis negative-proof coverage explicit. A partial analyzer can
 	// still produce positive witnesses, but an empty result must not be interpreted as clean.
 	AnalysisCoverage []ports.AnalysisCoverage `json:"analysis_coverage,omitempty"`
+	// ResultAccounting says, per bounded engine, how much input was evaluated and how many results were
+	// retained or omitted, so a capped result is never read as the whole answer.
+	ResultAccounting []ResultAccounting `json:"result_accounting,omitempty"`
+	// SASTLanguageCoverage separates file admission from property evaluation per source language. A
+	// language whose files were admitted but that no language-specific security rule evaluated reads as
+	// unsupported, so a zero-finding result there is never mistaken for a completed evaluation.
+	SASTLanguageCoverage []ports.SASTLanguageCoverage `json:"sast_language_coverage,omitempty"`
 	// SuppressedFindings marks findings accepted by the repo's .synapseignore policy. The findings REMAIN in
 	// Findings (reported, persisted, evidence-sealed – never hidden); this is only an accepted-risk
 	// annotation a CI --fail-on gate consults to exempt them. Acceptance suppresses the GATE, not visibility.
@@ -1268,8 +1402,9 @@ type ScanResult struct {
 	SourceCapture *projectanalysis.SourceCapture `json:"source_capture,omitempty"`
 	// Comparison is persisted scan-time Git metadata and base artifact inventory.
 	// It is empty or unavailable for non-Git/first analyses.
-	Comparison  projectanalysis.Comparison   `json:"comparison,omitempty"`
-	FileChanges []projectanalysis.FileChange `json:"file_changes,omitempty"`
+	Comparison       projectanalysis.Comparison   `json:"comparison,omitempty"`
+	LiteralDiffPaths bool                         `json:"-"`
+	FileChanges      []projectanalysis.FileChange `json:"file_changes,omitempty"`
 }
 
 // SuspectedFPKeys returns advisory model opinions. Consumers MUST NOT use this set to authorize a gate
@@ -1451,6 +1586,10 @@ const (
 )
 
 type ScanOptions struct {
+	// The digest verifies the input bytes. The ID distinguishes identical
+	// uploads when publishing a stored license job's cache.
+	ImportedSBOMSHA256 string `json:"imported_sbom_sha256,omitempty"`
+	importedSBOMID     shared.ID
 	// Authenticated SCM metadata persisted through the internal queue.
 	WebhookContext *projectanalysis.CIContext `json:"webhook_context,omitempty"`
 	Mode           string                     `json:"mode"`
@@ -1551,6 +1690,37 @@ type ComponentLicenseAudit struct {
 	Source             string               `json:"source"`
 	Confidence         string               `json:"confidence"`
 	UnknownReason      string               `json:"unknown_reason"`
+	// Notices lists the license files behind this row with the folder each one covers. A notice
+	// with a scope applies only to that folder of the package, not to the package as a whole.
+	Notices []LicenseNotice `json:"notices,omitempty"`
+}
+
+// LicenseNotice is one license file recorded for a component: its workspace path and, for a
+// notice below the package root, the folder it covers.
+type LicenseNotice struct {
+	License string `json:"license"`
+	Path    string `json:"path"`
+	Scope   string `json:"scope,omitempty"`
+}
+
+// licenseNotices returns the recorded license files for one license value, or every recorded
+// file when value is empty.
+func licenseNotices(c sbom.Component, value string) []LicenseNotice {
+	var out []LicenseNotice
+	for _, e := range c.LicenseEvidence {
+		if e.Source != sbom.LicenseSourceLicenseFile || e.Path == "" {
+			continue
+		}
+		license := e.Value
+		if e.Expression != "" {
+			license = e.Expression
+		}
+		if value != "" && e.Value != value && e.Expression != value {
+			continue
+		}
+		out = append(out, LicenseNotice{License: license, Path: e.Path, Scope: e.Scope})
+	}
+	return out
 }
 
 type LicenseCoverageBreakdown struct {
@@ -1629,7 +1799,8 @@ func countComponents(doc *sbom.SBOM) int {
 
 // mergeComponents adds owned rootfs-cataloged components (OS packages from dpkg/apk, plus installed Go/Python
 // packages) not already present, so owned cataloging fills the gap under the owned producer WITHOUT
-// duplicating what the generator already cataloged from the image. The dedup key is PURL-type + lowercased
+// duplicating what the generator already cataloged from the image. Go uses its case-sensitive PURL.
+// For other packages the dedup key is PURL-type + lowercased
 // name@version + arch: including the type prevents a same name@version component in a DIFFERENT ecosystem
 // (which a hostile image could plant) from masking another's advisories, and including the arch keeps a
 // multiarch pair (libc6:amd64 + :i386, same version) distinct – while still matching the generator's own
@@ -1639,7 +1810,11 @@ func mergeComponents(doc *sbom.SBOM, extra []sbom.Component) int {
 		return 0
 	}
 	key := func(c sbom.Component) string {
-		return purlType(c.PURL) + "|" + strings.ToLower(c.Name) + "@" + c.Version + "|" + purlArch(c.PURL)
+		kind := purlType(c.PURL)
+		if kind == "golang" {
+			return c.PURL
+		}
+		return kind + "|" + strings.ToLower(c.Name) + "@" + c.Version + "|" + purlArch(c.PURL)
 	}
 	type originEvidence struct {
 		verified   sbom.Component
@@ -1671,6 +1846,14 @@ func mergeComponents(doc *sbom.SBOM, extra []sbom.Component) int {
 		if indices, exists := have[k]; exists {
 			admitted := false
 			for _, i := range indices {
+				dst := &doc.Components[i]
+				if len(c.GoBinaryOccurrences) > 0 && purlType(c.PURL) == "golang" && dst.DeclaredEvidence == nil && c.DeclaredEvidence == nil {
+					// Locations can coincide only after rebasing. Collapse them with the layer join.
+					dst.GoBinaryOccurrences = append(dst.GoBinaryOccurrences, c.GoBinaryOccurrences...)
+					if dst.Location == "" && dst.LayerID == "" {
+						dst.Location = c.Location
+					}
+				}
 				if evidence.hasSigned && evidence.hasUnknown {
 					// Two installed RPM headers claim the same package identity but
 					// only one proves base origin. Neither may borrow its proof.
@@ -1768,10 +1951,7 @@ func buildComponentLicenseAudit(doc *sbom.SBOM, findings []ports.LicenseFinding)
 		policy[f.License] = f
 	}
 	out := make([]ComponentLicenseAudit, 0, len(doc.Components))
-	componentIDs := make(map[string]bool, len(doc.Components))
-	for _, c := range doc.Components {
-		componentIDs[sbom.ComponentID(c.Name, c.Version, c.PURL)] = true
-	}
+	dependencies := indexComponentDependencies(doc)
 	for _, c := range doc.Components {
 		licenses := make([]string, 0, len(c.Licenses))
 		for _, current := range c.Licenses {
@@ -1782,8 +1962,11 @@ func buildComponentLicenseAudit(doc *sbom.SBOM, findings []ports.LicenseFinding)
 		licenses = uniqueStrings(licenses)
 		expression := strings.Join(licenses, " OR ")
 		recommendedChoice, effectiveSeverity, policyRuleID, selectionReason := componentLicensePolicy(licenses, policy)
+		if c.LicenseConfidence == "review" {
+			expression, recommendedChoice, effectiveSeverity, policyRuleID, selectionReason = "", "", "unknown", "LIC-UNKNOWN", "Review distinct local notices before applying a license choice"
+		}
 		locations := componentLocations(c)
-		dependencyType, evidenceStatus := componentDependencyEvidence(doc.Dependencies, componentIDs, c, locations)
+		dependencyType, evidenceStatus := componentDependencyEvidence(dependencies, c, locations)
 		versionStatus := vulnerability.VersionResolved
 		if !sbom.IsResolvedVersion(c.Version) {
 			versionStatus = vulnerability.VersionUnresolved
@@ -1809,6 +1992,7 @@ func buildComponentLicenseAudit(doc *sbom.SBOM, findings []ports.LicenseFinding)
 				Source:             c.LicenseSource,
 				Confidence:         c.LicenseConfidence,
 				UnknownReason:      c.UnknownReason,
+				Notices:            licenseNotices(c, ""),
 			})
 			continue
 		}
@@ -1828,6 +2012,15 @@ func buildComponentLicenseAudit(doc *sbom.SBOM, findings []ports.LicenseFinding)
 			rawLicense := strings.TrimSpace(lic.RawValue)
 			if rawLicense == "" {
 				rawLicense = licenseKeyForAudit(lic)
+			}
+			source := c.LicenseSource
+			for _, e := range c.LicenseEvidence {
+				if e.Source != "" && (e.Value == rawLicense || e.Expression == rawLicense) {
+					source = e.Source
+					if source == sbom.LicenseSourceManifest {
+						break
+					}
+				}
 			}
 			out = append(out, ComponentLicenseAudit{
 				Component:          c.Name,
@@ -1849,9 +2042,10 @@ func buildComponentLicenseAudit(doc *sbom.SBOM, findings []ports.LicenseFinding)
 				PolicyRuleID:       policyRuleID,
 				RecommendedChoice:  recommendedChoice,
 				SelectionReason:    selectionReason,
-				Source:             c.LicenseSource,
+				Source:             source,
 				Confidence:         c.LicenseConfidence,
 				UnknownReason:      c.UnknownReason,
+				Notices:            licenseNotices(c, rawLicense),
 			})
 		}
 	}
@@ -1862,7 +2056,41 @@ func componentLocations(component sbom.Component) []string {
 	return uniqueStrings(append(append([]string(nil), component.Locations...), component.Location))
 }
 
-func componentDependencyEvidence(dependencies []sbom.Dependency, componentIDs map[string]bool, component sbom.Component, locations []string) (string, string) {
+type componentDependency struct {
+	inGraph            bool
+	hasComponentParent bool
+	projectDeclared    bool
+}
+
+// PathToRoot returns a nonempty path for every graph member, even in a rootless
+// cycle. IsDirect counts only parents that are components in this inventory.
+func indexComponentDependencies(doc *sbom.SBOM) map[string]componentDependency {
+	if len(doc.Dependencies) == 0 {
+		return nil
+	}
+	index := make(map[string]componentDependency, len(doc.Components))
+	for _, c := range doc.Components {
+		index[c.DependencyID()] = componentDependency{}
+	}
+	for _, d := range doc.Dependencies {
+		parent, isComponent := index[d.Ref]
+		if isComponent {
+			parent.inGraph = true
+			index[d.Ref] = parent
+		}
+		for _, id := range d.DependsOn {
+			if child, ok := index[id]; ok {
+				child.inGraph = true
+				child.projectDeclared = child.projectDeclared || d.ProjectRoot && d.Ref != ""
+				child.hasComponentParent = child.hasComponentParent || isComponent
+				index[id] = child
+			}
+		}
+	}
+	return index
+}
+
+func componentDependencyEvidence(dependencies map[string]componentDependency, component sbom.Component, locations []string) (string, string) {
 	if component.FirstParty {
 		return "INTERNAL_MODULE", "INTERNAL_SOURCE"
 	}
@@ -1872,12 +2100,12 @@ func componentDependencyEvidence(dependencies []sbom.Dependency, componentIDs ma
 			return "PACKAGED_JAR", "CONFIRMED_PACKAGED"
 		}
 	}
-	id := sbom.ComponentID(component.Name, component.Version, component.PURL)
-	if sbom.IsDirect(dependencies, componentIDs, id) {
-		return "DECLARED_DIRECT", "CONFIRMED_DEPENDENCY"
-	}
-	if len(sbom.PathToRoot(dependencies, id)) > 0 {
+	dependency := dependencies[component.DependencyID()]
+	if dependency.hasComponentParent && !dependency.projectDeclared {
 		return "RESOLVED_TRANSITIVE", "CONFIRMED_DEPENDENCY"
+	}
+	if dependency.inGraph {
+		return "DECLARED_DIRECT", "CONFIRMED_DEPENDENCY"
 	}
 	return "UNVERIFIED_INVENTORY", "UNVERIFIED_INVENTORY"
 }
@@ -1967,7 +2195,7 @@ func buildLicenseCoverageBreakdown(comps []sbom.Component) LicenseCoverageBreakd
 		}
 		byScopeComps[scope] = append(byScopeComps[scope], c)
 		byEcoComps[ecosystemFromPURL(c.PURL)] = append(byEcoComps[ecosystemFromPURL(c.PURL)], c)
-		if scope == sbom.ScopeProduction && len(c.Licenses) == 0 {
+		if scope == sbom.ScopeProduction && !c.LicenseResolved() {
 			productionUnknown++
 		}
 	}
@@ -2118,19 +2346,17 @@ func (s *Service) Scan(ctx context.Context, actor string, engagementID shared.ID
 }
 
 func (s *Service) ScanWithOptions(ctx context.Context, actor string, engagementID shared.ID, req ports.AcquireRequest, opts ScanOptions) (*ScanResult, error) {
-	started := s.clock.Now()
-	result, err := s.scanWithOptions(ctx, actor, engagementID, req, opts)
+	job := ports.ScanJob{EngagementID: engagementID.String(), Target: req.Value, Kind: kindOrLocal(req.Kind), StartedAt: s.clock.Now(), DebugEvents: []ports.ScanDebugEvent{}}
+	result, err := s.scanWithOptions(ctx, actor, engagementID, req, opts, &job)
 	if err != nil || s.jobs == nil || s.ids == nil {
 		return result, err
 	}
-	finished := s.clock.Now()
-	// Synchronous callers persist the same successful terminal boundary as
-	// queued scans. PostgreSQL captures the notification inbox in this write.
-	job := ports.ScanJob{ID: s.ids.NewID().String(), EngagementID: engagementID.String(), Target: req.Value, Kind: kindOrLocal(req.Kind), Status: ports.ScanSucceeded, Stage: "done", Progress: 100, StartedAt: started, FinishedAt: &finished, DebugEvents: []ports.ScanDebugEvent{}, EngineOutcomes: scanrun.CloneEngineOutcomes(result.EngineOutcomes), NotificationSnapshot: result.notificationScanSummary(req.Value, kindOrLocal(req.Kind))}
+	// Synchronous callers persist the same successful terminal boundary as queued scans.
+	job.ID = s.ids.NewID().String()
+	s.finishScanJob(&job, s.clock.Now(), result, nil)
 	if req.ProjectSource != nil {
 		job.Purpose = ports.ScanPurposeProjectSource
 	}
-	job.EngineCoverage = scanrun.ComputeEngineCoverage(job.EngineOutcomes)
 	completionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if err = s.jobs.Save(completionCtx, job); err != nil {
@@ -2139,7 +2365,7 @@ func (s *Service) ScanWithOptions(ctx context.Context, actor string, engagementI
 	return result, nil
 }
 
-func (s *Service) scanWithOptions(ctx context.Context, actor string, engagementID shared.ID, req ports.AcquireRequest, opts ScanOptions) (*ScanResult, error) {
+func (s *Service) scanWithOptions(ctx context.Context, actor string, engagementID shared.ID, req ports.AcquireRequest, opts ScanOptions, job *ports.ScanJob) (*ScanResult, error) {
 	var err error
 	opts, err = normalizeScanOptions(s.withDetectionDefault(opts))
 	if err != nil {
@@ -2169,15 +2395,12 @@ func (s *Service) scanWithOptions(ctx context.Context, actor string, engagementI
 			s.observeGateOutcome(err)
 			return nil, err
 		}
-		inventoryTarget := imported.TargetRef
-		if strings.TrimSpace(inventoryTarget) == "" {
-			inventoryTarget = imported.Filename
-		}
-		ctx, err = s.withInventoryAdmission(ctx, engagementID, inventoryTarget, now)
+		job.Target, job.Kind = importedJobIdentity(imported)
+		ctx, err = s.withInventoryAdmission(ctx, engagementID, job.Target, now)
 		if err != nil {
 			return nil, err
 		}
-		result, err := s.runImportedSBOMPipeline(ctx, actor, engagementID, now, imported, doc, opts, func(string, int, []ports.ScanDebugEvent) {}, "")
+		result, err := s.runImportedSBOMPipeline(ctx, actor, engagementID, now, imported, doc, opts, func(string, int, []ports.ScanDebugEvent) {}, job)
 		s.observeSyncTerminal(started, err)
 		return result, err
 	}
@@ -2228,14 +2451,12 @@ func (s *Service) startScanWithOptions(ctx context.Context, actor string, engage
 	if err := s.validateProjectSourceScan(ctx, engagementID, req, opts); err != nil {
 		return ports.ScanJob{}, err
 	}
-	var imported importedsbom.Record
 	req, err = s.pinUploadedSource(ctx, engagementID, req)
 	if err != nil {
 		return ports.ScanJob{}, err
 	}
-	var importedDoc *sbom.SBOM
-	var useImported bool
-	if imported, importedDoc, useImported, err = s.loadImportedSBOMForRequest(ctx, engagementID, req, opts); err != nil {
+	imported, _, useImported, err := s.loadImportedSBOMForRequest(ctx, engagementID, req, opts)
+	if err != nil {
 		return ports.ScanJob{}, err
 	}
 	var now time.Time
@@ -2250,20 +2471,14 @@ func (s *Service) startScanWithOptions(ctx context.Context, actor string, engage
 	}
 	target := req.Value
 	kind := kindOrLocal(req.Kind)
+	opts.ImportedSBOMSHA256 = imported.SHA256
+	opts.importedSBOMID = ""
 	if useImported {
-		target = imported.TargetRef
-		if strings.TrimSpace(target) == "" {
-			target = imported.Filename
+		target, kind = importedJobIdentity(imported)
+		if opts.Mode == ScanModeLicenses {
+			opts.importedSBOMID = imported.ID
 		}
-		kind = "imported-sbom"
-		_ = importedDoc // loaded now to fail fast; worker reloads the active artifact when executing.
 	}
-	admissionTarget := target
-	admissionCtx, err := s.withInventoryAdmission(ctx, engagementID, admissionTarget, now)
-	if err != nil {
-		return ports.ScanJob{}, err
-	}
-	admission, _ := inventoryAdmissionFrom(admissionCtx)
 	job := ports.ScanJob{
 		SourcePackage:  publicSourcePackage(req.SourcePackage),
 		ID:             s.ids.NewID().String(),
@@ -2280,9 +2495,22 @@ func (s *Service) startScanWithOptions(ctx context.Context, actor string, engage
 		job.Purpose = ports.ScanPurposeProjectSource
 	}
 	job.EngineCoverage = scanrun.ComputeEngineCoverage(job.EngineOutcomes)
-	if s.jobs != nil && !deferredAdmission {
-		if err := s.jobs.CreateRunning(ctx, job); err != nil {
-			return ports.ScanJob{}, fmt.Errorf("create scan job: %w", err)
+	var admission sbom.InventoryAdmission
+	if useImported && !deferredAdmission && s.scans != nil {
+		admission, err = s.admitImportedScan(ctx, job)
+		if err != nil {
+			return ports.ScanJob{}, err
+		}
+	} else {
+		admissionCtx, err := s.withInventoryAdmission(ctx, engagementID, target, now)
+		if err != nil {
+			return ports.ScanJob{}, err
+		}
+		admission, _ = inventoryAdmissionFrom(admissionCtx)
+		if !deferredAdmission {
+			if err := s.jobs.CreateRunning(ctx, job); err != nil {
+				return ports.ScanJob{}, fmt.Errorf("create scan job: %w", err)
+			}
 		}
 	}
 	// defer to the durable queue when configured (an in-process or separate worker
@@ -2294,11 +2522,20 @@ func (s *Service) startScanWithOptions(ctx context.Context, actor string, engage
 			return ports.ScanJob{}, fmt.Errorf("%w: tenant context is required for scan job", shared.ErrValidation)
 		}
 		tenant := tenantID.String()
-		payload, mErr := json.Marshal(scaJobPayload{Actor: actor, TenantID: &tenant, EngagementID: engagementID.String(), Now: now, Req: req, Options: opts, Job: job, InventoryAdmission: admission, DeferredAdmission: deferredAdmission})
+		payload, mErr := json.Marshal(scaJobPayload{
+			Actor: actor, TenantID: &tenant, EngagementID: engagementID.String(), Now: now,
+			Req: req, Options: opts, Job: job, InventoryAdmission: admission,
+			DeferredAdmission: deferredAdmission, ImportedSBOMID: opts.importedSBOMID,
+		})
 		if mErr != nil {
 			return ports.ScanJob{}, fmt.Errorf("marshal scan job: %w", mErr)
 		}
-		if _, err := s.jobQueue.Enqueue(ctx, ScanJobKind, payload); err != nil {
+		if queue, ok := s.jobQueue.(ports.ImportedLicenseQueue); ok && useImported && opts.Mode == ScanModeLicenses {
+			_, err = queue.EnqueueImportedLicense(ctx, job.ID, payload)
+		} else {
+			_, err = s.jobQueue.Enqueue(ctx, ScanJobKind, payload)
+		}
+		if err != nil {
 			fin := s.clock.Now()
 			job.Status, job.Stage, job.Error, job.FinishedAt = ports.ScanFailed, "enqueue", truncateErr(err), &fin
 			_ = s.jobs.Save(context.WithoutCancel(ctx), job)
@@ -2333,7 +2570,9 @@ func (s *Service) startScanWithOptions(ctx context.Context, actor string, engage
 				defer release()
 			}
 		}
-		_ = s.runScanJob(background, actor, engagementID, now, req, opts, job)
+		if err := s.runScanJob(background, actor, engagementID, now, req, opts, job); err != nil {
+			s.logger().Error("inline scan stopped before completion", "job_id", job.ID)
+		}
 	}()
 	return job, nil
 }
@@ -2343,6 +2582,7 @@ const ScanJobKind = "sca"
 
 // scaJobPayload is the durable-queue payload for one SCA scan run.
 type scaJobPayload struct {
+	ImportedSBOMID     shared.ID               `json:"imported_sbom_id,omitempty"`
 	DeferredAdmission  bool                    `json:"deferred_admission,omitempty"`
 	Actor              string                  `json:"actor"`
 	TenantID           *string                 `json:"tenant_id"`
@@ -2413,15 +2653,17 @@ func (s *Service) RunScanJob(ctx context.Context, payload []byte) error {
 		return fmt.Errorf("%w: scan job tenant context is missing or mismatched", shared.ErrValidation)
 	}
 	// single-active-execution lease at the JOB boundary (re-audit fix) – a lock ERROR
-	// returns an error so the queue REDELIVERS (never silently completes a never-run scan);
-	// a held lease means another delivery is running it → complete this one (nil).
+	// returns an error so the queue REDELIVERS (never silently completes a never-run scan).
+	// A held lease completes this delivery only once the scan job is terminal; until then
+	// the delivery is released without consuming an attempt, so an unfinished scan is
+	// redelivered when the lease frees instead of being acknowledged unfinished.
 	if s.runLock != nil {
 		release, ok, lerr := s.runLock.TryLock(ctx, p.Job.ID)
 		if lerr != nil {
 			return fmt.Errorf("run lock unavailable for scan %s (will retry): %w", p.Job.ID, lerr)
 		}
 		if !ok {
-			return nil
+			return s.contendedScanDelivery(ctx, p.Job.ID)
 		}
 		defer release()
 	}
@@ -2429,6 +2671,7 @@ func (s *Service) RunScanJob(ctx context.Context, payload []byte) error {
 	if err != nil {
 		return err
 	}
+	opts.importedSBOMID = p.ImportedSBOMID
 	if p.InventoryAdmission.Generation > 0 {
 		if err := p.InventoryAdmission.Validate(); err != nil {
 			return err
@@ -2441,7 +2684,7 @@ func (s *Service) RunScanJob(ctx context.Context, payload []byte) error {
 	if p.DeferredAdmission {
 		terminal, err := s.admitQueuedScanJob(ctx, p)
 		if err != nil || terminal {
-			return err
+			return s.expireTemporaryRead(ctx, p.Job, err)
 		}
 		// A webhook can wait behind another scan. Recheck current scope and
 		// authorization before executing rather than trusting the enqueue time.
@@ -2449,7 +2692,64 @@ func (s *Service) RunScanJob(ctx context.Context, payload []byte) error {
 			return fmt.Errorf("authorize queued scan execution: %w", err)
 		}
 	}
-	return s.runScanJob(ctx, p.Actor, shared.ID(p.EngagementID), p.Now, p.Req, opts, p.Job)
+	err = s.runScanJob(ctx, p.Actor, shared.ID(p.EngagementID), p.Now, p.Req, opts, p.Job)
+	return s.expireTemporaryRead(ctx, p.Job, err)
+}
+
+// A delayed first claim can retry a temporary read. Subsequent reads share the admission deadline.
+func (s *Service) expireTemporaryRead(ctx context.Context, job ports.ScanJob, err error) error {
+	var read temporaryLicenseRead
+	if errors.As(err, &read) {
+		if claim, ok := ports.QueueClaimFrom(ctx); ok && claim.Fence > 1 && !s.clock.Now().Before(s.licenseRecoveryDeadline(job.StartedAt)) {
+			return fmt.Errorf("scan %s read recovery window expired: %w", job.ID, read.error)
+		}
+	}
+	return err
+}
+
+// A healthy worker renews the lease without setting a handler deadline.
+// Limit each status check to the same short read budget as stale-job recovery.
+func (s *Service) jobReadTimeout() time.Duration {
+	return min(completionTimeout(s.projectAnalysisCompletionTimeout), time.Second)
+}
+
+func (s *Service) readDeliveryJob(ctx context.Context, jobID string) (ports.ScanJob, error) {
+	readCtx, cancel := context.WithTimeout(ctx, s.jobReadTimeout())
+	defer cancel()
+	return s.jobs.GetJob(readCtx, jobID)
+}
+
+// contendedScanDelivery decides a delivery whose run lease is held elsewhere. It
+// acknowledges the delivery (nil) only when the stored scan job is already terminal.
+// A running, missing or unreadable job keeps the delivery retryable: ErrRetryable
+// releases the claim without consuming an attempt. A failed read wraps both its cause
+// and ErrRetryable, so a temporary storage error cannot spend the last attempt and
+// dead-letter a scan whose live owner still holds the lease.
+func (s *Service) contendedScanDelivery(ctx context.Context, jobID string) error {
+	if s.jobs == nil {
+		return fmt.Errorf("scan %s is held by another delivery and its status cannot be read: %w", jobID, ports.ErrRetryable)
+	}
+	job, err := s.readDeliveryJob(ctx, jobID)
+	switch {
+	case errors.Is(err, shared.ErrNotFound):
+		return fmt.Errorf("scan %s is held by another delivery and has no stored status: %w", jobID, ports.ErrRetryable)
+	case err != nil:
+		return fmt.Errorf("load contended scan job %s: %w: %w", jobID, err, ports.ErrRetryable)
+	case job.Status == ports.ScanSucceeded || job.Status == ports.ScanFailed:
+		return nil
+	default:
+		return fmt.Errorf("scan %s is held by another delivery and is not finished: %w", jobID, ports.ErrRetryable)
+	}
+}
+
+func importedLicenseDelivery(job ports.ScanJob, opts ScanOptions) bool {
+	return (job.Kind == importedSBOMKind || opts.ImportedSBOMSHA256 != "") &&
+		strings.EqualFold(strings.TrimSpace(opts.Mode), ScanModeLicenses)
+}
+
+func matchesImportedLicenseJob(stored, admitted ports.ScanJob, engagementID string) bool {
+	return stored.ID == admitted.ID && stored.EngagementID == engagementID && admitted.EngagementID == engagementID &&
+		stored.Kind == importedSBOMKind && admitted.Kind == stored.Kind && stored.Target == admitted.Target
 }
 
 // FailStrandedScanJob marks the scan job behind a DEAD-LETTERED sca job failed if it has not
@@ -2485,7 +2785,7 @@ func (s *Service) FailStrandedScanJob(ctx context.Context, payload []byte, cause
 	// Load the SPECIFIC dead-lettered job by its id (parity with recon's load-by-runID), so a
 	// newer scan for the same engagement cannot mislead the terminal-guard. A deferred scan
 	// may not have acquired a running slot yet; it still needs a visible failure record.
-	job, err := s.jobs.GetJob(ctx, p.Job.ID)
+	job, err := s.readDeliveryJob(ctx, p.Job.ID)
 	if err != nil {
 		if errors.Is(err, shared.ErrNotFound) && p.DeferredAdmission {
 			job = p.Job
@@ -2498,15 +2798,30 @@ func (s *Service) FailStrandedScanJob(ctx context.Context, payload []byte, cause
 	if p.DeferredAdmission && (job.EngagementID != p.EngagementID || job.Target != p.Job.Target || job.Kind != p.Job.Kind) {
 		return fmt.Errorf("%w: queued scan identity changed", shared.ErrValidation)
 	}
+	// Older dead letters may omit the options. Bind those imports to the
+	// stored job even when the delivery no longer identifies its scan mode.
+	legacyImport := strings.TrimSpace(p.Options.Mode) == "" && (p.Job.Kind == importedSBOMKind || job.Kind == importedSBOMKind)
+	if (legacyImport || importedLicenseDelivery(p.Job, p.Options)) && !matchesImportedLicenseJob(job, p.Job, p.EngagementID) {
+		return fmt.Errorf("%w: imported license job identity changed", shared.ErrValidation)
+	}
 	if job.Status == ports.ScanSucceeded || job.Status == ports.ScanFailed {
 		return nil // already terminal
 	}
 	if cause == nil {
 		cause = errors.New("scan job dead-lettered after exhausting retries")
 	}
+	reason := truncateErr(cause)
+	if sealed := s.strandedScanReason(ctx, tenantID, job); sealed != strandedScanReasonDefault {
+		// Retries ran out after the native run was sealed. Keep the documented
+		// recovery action rather than the last delivery's error.
+		reason = sealed
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fin := s.clock.Now()
 	job.FinishedAt, job.Progress = &fin, 100
-	job.Status, job.Stage, job.Error = ports.ScanFailed, "dead-letter", truncateErr(cause)
+	job.Status, job.Stage, job.Error = ports.ScanFailed, "dead-letter", reason
 	if err := s.jobs.Save(ctx, job); err != nil {
 		return err
 	}
@@ -2532,6 +2847,12 @@ func (s *Service) SweepStaleScans(ctx context.Context, staleFor time.Duration) (
 	if err != nil {
 		return 0, fmt.Errorf("list stale scans: %w", err)
 	}
+	// The sweep owner may have snapshots disabled while another worker
+	// seals native runs. Read those runs without enabling local native writes.
+	var reader ports.AssessmentSnapshotRunReader = s.runProvenance
+	if reader == nil {
+		reader, _ = s.runs.(ports.AssessmentSnapshotRunReader)
+	}
 	n := 0
 	var failures []error
 	for _, staleJob := range stale {
@@ -2551,9 +2872,20 @@ func (s *Service) SweepStaleScans(ctx context.Context, staleFor time.Duration) (
 		}
 		reclaimed, candidateErr := func() (bool, error) {
 			defer release()
-			if fresh, gerr := s.jobs.GetJob(ctx, job.ID); gerr == nil && (fresh.Status == ports.ScanSucceeded || fresh.Status == ports.ScanFailed) {
+			// The enumerated copy may be stale: a completion can commit between the
+			// list and the lock. Finalize only from a record read under the lock, and
+			// leave a candidate that cannot be read for the next pass.
+			// A page of 100 serial checks must fit within the five-minute sweep interval.
+			readCtx, cancel := context.WithTimeout(ctx, s.jobReadTimeout())
+			defer cancel()
+			fresh, gerr := s.jobs.GetJob(readCtx, job.ID)
+			if gerr != nil {
+				return false, fmt.Errorf("read stranded scan job %s: %w", job.ID, gerr)
+			}
+			if fresh.Status != ports.ScanRunning {
 				return false, nil
 			}
+			job = fresh
 			if staleJob.TenantID.IsZero() {
 				return false, fmt.Errorf("%w: stranded scan owner tenant is missing", shared.ErrValidation)
 			}
@@ -2565,7 +2897,8 @@ func (s *Service) SweepStaleScans(ctx context.Context, staleFor time.Duration) (
 			}
 			// Maintenance also recovers hidden project analysis contexts. GetByID
 			// preserves tenant RLS without the public engagement visibility filter.
-			owner, err := s.engagements.GetByID(jobCtx, shared.ID(job.EngagementID))
+			readCtx = shared.WithTenant(readCtx, staleJob.TenantID)
+			owner, err := s.engagements.GetByID(readCtx, shared.ID(job.EngagementID))
 			if err != nil {
 				return false, fmt.Errorf("verify stranded scan owner: %w", err)
 			}
@@ -2573,8 +2906,50 @@ func (s *Service) SweepStaleScans(ctx context.Context, staleFor time.Duration) (
 				return false, fmt.Errorf("%w: stranded scan engagement tenant mismatch", shared.ErrNotFound)
 			}
 			fin := s.clock.Now()
+			runCtx := readCtx
+			var header ports.NativeScanRunSealReader
+			licenseCandidate := importedLicenseCandidate(job)
+			if licenseCandidate && !fin.Before(s.licenseRecoveryDeadline(job.StartedAt).Add(s.projectAnalysisCompletionTimeout)) {
+				header, _ = reader.(ports.NativeScanRunSealReader)
+				if header != nil {
+					// A slow lane read must leave time to check the original seal.
+					deadline, _ := readCtx.Deadline()
+					var cancelRun context.CancelFunc
+					runCtx, cancelRun = context.WithTimeout(readCtx, time.Until(deadline)*3/4)
+					defer cancelRun()
+				}
+			}
+			// Only a license candidate reads its run here, so a stalled run store cannot
+			// delay sweeping other jobs. Those keep the default reason.
+			reason := strandedScanReasonDefault
+			var sealedAt *time.Time
+			var readErr error
+			if licenseCandidate {
+				reason, sealedAt, readErr = readStrandedScanReason(runCtx, reader, staleJob.TenantID, job)
+			}
+			if readErr != nil && licenseCandidate && readCtx.Err() == nil && errors.Is(importedLicenseReadError(readErr), ports.ErrRetryable) {
+				if err := s.checkLicenseSweep(readCtx, header, job, fin, readErr); err != nil {
+					return false, fmt.Errorf("read scan run for stranded job %s: %w", job.ID, err)
+				}
+			}
+			if err := readCtx.Err(); err != nil {
+				return false, fmt.Errorf("read scan run for stranded job %s: %w", job.ID, err)
+			}
+			if licenseCandidate && sealedAt == nil && (s.runProvenance == nil || errors.Is(readErr, shared.ErrNotFound)) {
+				active, err := s.unsealedLicenseDeliveryActive(readCtx, job, fin)
+				if err != nil {
+					return false, fmt.Errorf("check delivery for stranded job %s: %w", job.ID, err)
+				}
+				if active {
+					return false, nil
+				}
+			}
+			// The first claim can arrive late. Redelivery reuses the original seal.
+			if sealedAt != nil && fin.Before(s.licenseSweepDeadline(job.StartedAt, *sealedAt)) {
+				return false, nil
+			}
 			job.FinishedAt, job.Progress = &fin, 100
-			job.Status, job.Stage, job.Error = ports.ScanFailed, "swept", "scan stranded running past staleFor with no live owner – reclaimed by sweeper"
+			job.Status, job.Stage, job.Error = ports.ScanFailed, "swept", reason
 			if err := s.jobs.Save(jobCtx, job); err != nil {
 				return false, fmt.Errorf("save swept scan job %s: %w", job.ID, err)
 			}
@@ -2592,6 +2967,135 @@ func (s *Service) SweepStaleScans(ctx context.Context, staleFor time.Duration) (
 	return n, errors.Join(failures...)
 }
 
+const (
+	strandedScanReasonDefault = "scan stranded running past staleFor with no live owner – reclaimed by sweeper"
+	// An imported license job whose deliveries kept failing after its native run was
+	// sealed. The run stays as recorded evidence; a new scan republishes the results.
+	strandedScanReasonSealedRun = "imported license publication was interrupted after its native run was sealed and did not resume; start a new license scan"
+	// Any other async scan whose deliveries kept failing after its native run was sealed.
+	strandedScanReasonSealedScanRun = "scan publication was interrupted after its native run was sealed and did not resume; start a new scan"
+)
+
+// A temporary read can release the run lock before the first native seal.
+// The last refund needs time to become claimable but cannot extend the admission window.
+func (s *Service) unsealedLicenseDeliveryActive(ctx context.Context, job ports.ScanJob, now time.Time) (bool, error) {
+	until := s.licenseRecoveryDeadline(job.StartedAt).Add(ports.RunLockReleaseTimeout + ports.DefaultJobBackoff + ports.DefaultJobPoll)
+	if !now.Before(until) {
+		return false, nil
+	}
+	// The standalone worker only receives the completer. A dispatch-only API only enqueues.
+	reader, ok := s.leasedCompleter.(ports.JobStatusReader)
+	if !ok {
+		reader, ok = s.jobQueue.(ports.JobStatusReader)
+	}
+	if !ok {
+		return false, nil
+	}
+	status, err := reader.JobStatus(ctx, ports.ImportedLicenseQueueID(job.ID))
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if errors.Is(err, shared.ErrNotFound) {
+		return false, nil
+	}
+	return status.Active, err
+}
+
+func (s *Service) checkLicenseSweep(ctx context.Context, reader ports.NativeScanRunSealReader, job ports.ScanJob, now time.Time, readErr error) error {
+	if reader == nil {
+		return readErr
+	}
+	seal, err := reader.NativeScanRunSealedAt(ctx, shared.ID(job.EngagementID), job.ID)
+	if errors.Is(err, shared.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return errors.Join(readErr, err)
+	}
+	if seal.IsZero() || now.Before(s.licenseSweepDeadline(job.StartedAt, seal)) {
+		return readErr
+	}
+	return nil
+}
+
+// strandedScanReason names a dead-lettered job's failure. A sealed license-only
+// import gets the license-specific recovery action. Any other async scan whose
+// native run is sealed gets the generic one.
+func (s *Service) strandedScanReason(ctx context.Context, tenantID shared.ID, job ports.ScanJob) string {
+	if s.runProvenance == nil {
+		return strandedScanReasonDefault
+	}
+	// Guidance is optional. Reserve time to save the original delivery failure.
+	budget := s.jobReadTimeout()
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)*3/4)
+	}
+	readCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	reason, _, _ := readStrandedScanReason(readCtx, s.runProvenance, tenantID, job)
+	return reason
+}
+
+// Older jobs may have no outcome plan. A required SCA engine rules out a license-only import.
+func importedLicenseCandidate(job ports.ScanJob) bool {
+	return job.Kind == importedSBOMKind && !slices.ContainsFunc(job.EngineOutcomes, func(o scanrun.EngineOutcome) bool {
+		return o.Engine == "sca" && o.Required
+	})
+}
+
+// readStrandedScanReason returns the seal time only for a license-only import,
+// the one kind whose sweep waits for a late first claim.
+func readStrandedScanReason(ctx context.Context, reader ports.AssessmentSnapshotRunReader, tenantID shared.ID, job ports.ScanJob) (string, *time.Time, error) {
+	if reader == nil {
+		return strandedScanReasonDefault, nil, nil
+	}
+	run, err := reader.GetScanRun(ctx, tenantID, job.ID)
+	if err != nil {
+		return strandedScanReasonDefault, nil, err
+	}
+	if run.TenantID != tenantID || run.ID != job.ID || run.EngagementID.String() != job.EngagementID ||
+		run.Provenance != scanrun.ProvenanceNative || !run.IsSealed() {
+		return strandedScanReasonDefault, nil, nil
+	}
+	if isLicenseOnlyImport(job, run.Lanes) {
+		return strandedScanReasonSealedRun, run.SealedAt, nil
+	}
+	return strandedScanReasonSealedScanRun, nil, nil
+}
+
+func isLicenseOnlyImport(job ports.ScanJob, lanes []scanrun.Lane) bool {
+	requiredSCA := func(o scanrun.EngineOutcome) bool {
+		return o.Engine == "sca" && o.Required
+	}
+	if !importedLicenseCandidate(job) {
+		return false
+	}
+	var license, inventory bool
+	for _, lane := range lanes {
+		if lane.LaneKey != lane.Producer || lane.SealedAt == nil || lane.SealedAt.IsZero() {
+			return false
+		}
+		switch lane.Producer {
+		case "license":
+			if license || slices.ContainsFunc(lane.EngineOutcomes, requiredSCA) {
+				return false
+			}
+			license = true
+		case "sca":
+			// License-only imports also record inventory in the sca lane.
+			if inventory || len(lane.EngineOutcomes) == 0 || slices.ContainsFunc(lane.EngineOutcomes, func(o scanrun.EngineOutcome) bool {
+				return o.Engine != "inventory" && o.Engine != "dependency_resolution"
+			}) {
+				return false
+			}
+			inventory = true
+		default:
+			return false
+		}
+	}
+	return license
+}
+
 // LatestJob returns the engagement's most recent scan job (for the status poll).
 func (s *Service) LatestJob(ctx context.Context, engagementID shared.ID) (ports.ScanJob, error) {
 	if s.jobs == nil {
@@ -2606,13 +3110,6 @@ func (s *Service) ScanJob(ctx context.Context, jobID string) (ports.ScanJob, err
 		return ports.ScanJob{}, fmt.Errorf("scan job: %w", shared.ErrNotFound)
 	}
 	return s.jobs.GetJob(ctx, jobID)
-}
-
-func (s *Service) LatestJobs(ctx context.Context, engagementIDs []shared.ID) (map[shared.ID]ports.ScanJob, error) {
-	if s.jobs == nil {
-		return map[shared.ID]ports.ScanJob{}, nil
-	}
-	return s.jobs.LatestForEngagements(ctx, engagementIDs)
 }
 
 // gateAndAudit enforces scope + the authorization window and records the
@@ -2644,6 +3141,16 @@ func (s *Service) gateAndAudit(ctx context.Context, actor string, engagementID s
 		Target:       engagement.Target{Kind: targetKind, Value: req.Value},
 		Metadata:     metadata,
 	})
+}
+
+const importedSBOMKind = "imported-sbom"
+
+func importedJobIdentity(record importedsbom.Record) (target, kind string) {
+	target = record.TargetRef
+	if strings.TrimSpace(target) == "" {
+		target = record.Filename
+	}
+	return target, importedSBOMKind
 }
 
 func (s *Service) gateImportedSBOMAndAudit(ctx context.Context, actor string, engagementID shared.ID, record importedsbom.Record, opts ScanOptions) (time.Time, error) {
@@ -2701,16 +3208,8 @@ func (s *Service) loadImportedSBOM(ctx context.Context, engagementID shared.ID, 
 	if strings.TrimSpace(target) == "" {
 		target = importedsbom.DefaultFilename
 	}
-	doc := &sbom.SBOM{
-		ID:               record.ID,
-		TargetRef:        target,
-		Source:           "imported-cyclonedx",
-		GeneratorVersion: parsed.GeneratorVersion,
-		Components:       parsed.Components,
-		Dependencies:     parsed.Dependencies,
-		Raw:              append([]byte(nil), record.RawJSON...),
-		Audit:            shared.Audit{CreatedAt: record.CreatedAt, UpdatedAt: record.CreatedAt},
-	}
+	doc := parsed.document(target, record.CreatedAt, record.RawJSON)
+	doc.ID = record.ID
 	return record, doc, true, nil
 }
 
@@ -2752,6 +3251,57 @@ func inventoryAdmissionFrom(ctx context.Context) (sbom.InventoryAdmission, bool)
 	return admission, ok && admission.Generation > 0
 }
 
+// A rejected import must never advance the current job's inventory generation.
+// Reserve the running slot first, then admit inventory in the same tenant transaction.
+func (s *Service) admitImportedScan(ctx context.Context, job ports.ScanJob) (sbom.InventoryAdmission, error) {
+	tenantID, ok := shared.TenantFrom(ctx)
+	if !ok {
+		return sbom.InventoryAdmission{}, fmt.Errorf("%w: tenant context is required for scan job", shared.ErrValidation)
+	}
+	var admission sbom.InventoryAdmission
+	reserved := false
+	admit := func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.jobs.CreateRunning(ctx, job); err != nil {
+			return fmt.Errorf("create scan job: %w", err)
+		}
+		reserved = true
+		admissionCtx, err := s.withInventoryAdmission(ctx, shared.ID(job.EngagementID), job.Target, job.StartedAt)
+		if err != nil {
+			return err
+		}
+		admission, _ = inventoryAdmissionFrom(admissionCtx)
+		return ctx.Err()
+	}
+	tx := s.admissionTx
+	if tx == nil {
+		tx = s.scanRunTransactions
+	}
+	if tx == nil {
+		tx = s.completionTx
+	}
+	if tx != nil {
+		err := tx.Run(ctx, tenantID, admit)
+		return admission, err
+	}
+	// Standalone stores cannot roll back the slot. Close only the record
+	// created by this request, even when its caller has already gone away.
+	err := admit(ctx)
+	if err != nil && reserved {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.projectAnalysisCompletionTimeout)
+		defer cancel()
+		finished := s.clock.Now()
+		job.Status, job.Stage, job.Error, job.FinishedAt = ports.ScanFailed, "admission", truncateErr(err), &finished
+		if saveErr := s.jobs.Save(cleanup, job); saveErr != nil {
+			return admission, errors.Join(err, fmt.Errorf("close rejected import: %w", saveErr))
+		}
+		s.observeOutcome("failed")
+	}
+	return admission, err
+}
+
 func (s *Service) withInventoryAdmission(ctx context.Context, engagementID shared.ID, target string, admittedAt time.Time) (context.Context, error) {
 	if s.scans == nil {
 		return ctx, nil
@@ -2767,6 +3317,10 @@ func (s *Service) withInventoryAdmission(ctx context.Context, engagementID share
 	return context.WithValue(ctx, inventoryAdmissionContextKey{}, admission), nil
 }
 
+// errProjectAnalysisPublicationUnavailable fails a Project analysis scan in a process that has no
+// Project analysis recorder wired.
+var errProjectAnalysisPublicationUnavailable = errors.New("project analysis publication is not configured in this process")
+
 // runScanJob runs the pipeline on a detached background context (the request that
 // started the scan has returned), advancing + finishing the job.
 func retryableScanInterruption(ctx context.Context, err error) error {
@@ -2777,16 +3331,77 @@ func retryableScanInterruption(ctx context.Context, err error) error {
 }
 
 func (s *Service) runScanJob(ctx context.Context, actor string, engagementID shared.ID, now time.Time, req ports.AcquireRequest, opts ScanOptions, job ports.ScanJob) error {
-	// Idempotency (audit): the durable queue is at-least-once, so a redelivery can
-	// re-invoke a scan a prior delivery already finished. Re-running is read-only (findings
-	// dedup by advisory+component+version) but would seal a DUPLICATE "scan" evidence link
-	// and write a phantom ScanRun row. If this engagement's latest job is THIS job and is
-	// already terminal, skip – the worker then Completes the job. (A newer scan started
-	// between deliveries masks this guard; the only cost there is the duplicate seal.)
-	if s.jobs != nil {
-		if latest, err := s.jobs.LatestForEngagement(ctx, engagementID); err == nil &&
-			latest.ID == job.ID && (latest.Status == ports.ScanSucceeded || latest.Status == ports.ScanFailed) {
+	// The run lease protects this job, even when a later CI import is now the
+	// engagement's latest job. A terminal delivery must never reopen it.
+	claim, claimed := ports.QueueClaimFrom(ctx)
+	var jobReadErr error
+	importedLicense := importedLicenseDelivery(job, opts)
+	if s.jobs != nil && importedLicense {
+		stored, err := s.readDeliveryJob(ctx, job.ID)
+		if err != nil && !claimed {
+			// Inline jobs have no queue to redeliver them. Recheck only the status
+			// under the lease before recording the original failure.
+			jobReadErr = fmt.Errorf("read imported license job %s: %w", job.ID, err)
+			for _, delay := range [...]time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond} {
+				if err == nil || !errors.Is(importedLicenseReadError(err), ports.ErrRetryable) {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(delay):
+				}
+				stored, err = s.readDeliveryJob(ctx, job.ID)
+			}
+		}
+		if err != nil {
+			if claimed {
+				err = importedLicenseReadError(err)
+			}
+			return fmt.Errorf("read imported license job %s: %w", job.ID, err)
+		}
+		if !matchesImportedLicenseJob(stored, job, engagementID.String()) {
+			return fmt.Errorf("%w: imported license job identity changed", shared.ErrValidation)
+		}
+		if stored.Status == ports.ScanSucceeded || stored.Status == ports.ScanFailed {
 			return nil
+		}
+		if stored.Status != ports.ScanRunning {
+			return fmt.Errorf("%w: invalid stored imported license job status", shared.ErrValidation)
+		}
+	} else if s.jobs != nil {
+		// Idempotency (audit): the durable queue is at-least-once, so a redelivery can
+		// re-invoke a scan a prior delivery already finished, or one the sweeper or the
+		// dead-letter hook already failed. Re-running would write progress over the terminal
+		// record, recover a sealed run into a success that drops the recorded reason, and
+		// project the lifecycle again. The guard reads the delivered job by its own id, so a
+		// newer scan for the same engagement cannot hide it, and a terminal job is skipped
+		// unchanged – the worker then Completes the delivery. A claimed delivery whose job
+		// read fails temporarily is released without spending an attempt, within the
+		// recovery window; a missing, denied or invalid record spends one. With no stored
+		// record there is nothing to protect and the scan runs.
+		current, err := s.readDeliveryJob(ctx, job.ID)
+		switch {
+		case err == nil:
+			if current.Status == ports.ScanSucceeded || current.Status == ports.ScanFailed {
+				return nil
+			}
+		case errors.Is(err, shared.ErrNotFound):
+			// No stored record to protect: run the scan.
+		default:
+			if claimed {
+				return fmt.Errorf("load scan job %s before execution: %w", job.ID, importedLicenseReadError(err))
+			}
+		}
+	}
+	if claimed && s.jobs != nil {
+		if s.completionTx == nil || s.leasedCompleter == nil {
+			return errAtomicCompletionUnavailable
+		}
+		if importedLicense {
+			if err := s.verifyLicenseClaim(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	if opts.ProjectAnalysis {
@@ -2825,12 +3440,32 @@ func (s *Service) runScanJob(ctx context.Context, actor string, engagementID sha
 		result *ScanResult
 		err    error
 	)
-	if imported, doc, ok, loadErr := s.loadImportedSBOMForRequest(executionCtx, engagementID, req, opts); loadErr != nil {
-		err = loadErr
-	} else if ok {
-		result, err = s.runImportedSBOMPipeline(executionCtx, actor, engagementID, now, imported, doc, opts, report, shared.ID(job.ID))
+	if jobReadErr != nil {
+		err = jobReadErr
+	} else if opts.ProjectAnalysis && s.projectAnalysisRecorder == nil {
+		// A Project analysis is published by the recorder; success without it would report a scan the
+		// Project never sees (#1559). Fail before running the pipeline rather than skip the publication.
+		err = errProjectAnalysisPublicationUnavailable
+	} else if job.Kind == importedSBOMKind || opts.ImportedSBOMSHA256 != "" {
+		// The active import can change while waiting. An older job without a digest cannot prove its input.
+		imported, doc, ok, loadErr := s.loadImportedSBOMForRequest(executionCtx, engagementID, req, opts)
+		target, kind := importedJobIdentity(imported)
+		switch {
+		case loadErr != nil:
+			err = loadErr
+			if claimed && importedLicense {
+				err = importedLicenseReadError(loadErr)
+			}
+		case !ok || opts.ImportedSBOMSHA256 == "" || imported.SHA256 != opts.ImportedSBOMSHA256 || job.Target != target || job.Kind != kind:
+			err = fmt.Errorf("%w: admitted SBOM is no longer available for this scan", shared.ErrConflict)
+		default:
+			result, err = s.runImportedSBOMPipeline(executionCtx, actor, engagementID, now, imported, doc, opts, report, &job)
+		}
 	} else {
 		result, err = s.runPipeline(executionCtx, actor, engagementID, now, req, opts, report, shared.ID(job.ID))
+	}
+	if claimed && importedLicense && (errors.Is(err, ports.ErrStaleLease) || errors.Is(err, ports.ErrRetryable)) {
+		return err
 	}
 	if retryErr := retryableScanInterruption(ctx, err); retryErr != nil {
 		// The worker lost this delivery (lease loss or process shutdown) before the
@@ -2842,6 +3477,13 @@ func (s *Service) runScanJob(ctx context.Context, actor string, engagementID sha
 	}
 
 	fin := s.clock.Now()
+	if claimed && s.jobs != nil {
+		done, completeErr := s.completeAtomically(ctx, engagementID, job, fin, result, err, opts, claim)
+		if done {
+			s.observeSyncTerminal(execStarted, err)
+		}
+		return completeErr
+	}
 	if err == nil && opts.ProjectAnalysis && s.projectAnalysisRecorder != nil {
 		// Detach from the request's cancellation but KEEP the tenant that runScanJob's ctx
 		// carries: the recorder reads the engagement through a tenant-scoped (RLS) repository,
@@ -2856,26 +3498,7 @@ func (s *Service) runScanJob(ctx context.Context, actor string, engagementID sha
 		cancel()
 	}
 
-	job.FinishedAt, job.Progress = &fin, 100
-	if result != nil {
-		job.EngineOutcomes = scanrun.CloneEngineOutcomes(result.EngineOutcomes)
-		job.EngineCoverage = scanrun.ComputeEngineCoverage(job.EngineOutcomes)
-	} else if err != nil {
-		job.EngineOutcomes = s.failedAttemptEngineOutcomes(job.EngineOutcomes, job.Stage, err)
-		job.EngineCoverage = scanrun.ComputeEngineCoverage(job.EngineOutcomes)
-	}
-	if err != nil {
-		job.Status, job.Stage, job.Error = ports.ScanFailed, "failed", truncateErr(err)
-		// A partial result is useful for diagnostics, but a completion snapshot is
-		// evidence of a successful scan only. Keeping one on this correction
-		// would let a failed project-analysis publication notify as completed.
-		job.NotificationSnapshot = notification.ScanSummary{}
-	} else {
-		job.Status, job.Stage = ports.ScanSucceeded, "done"
-		if result != nil {
-			job.NotificationSnapshot = result.notificationScanSummary(job.Target, job.Kind)
-		}
-	}
+	s.finishScanJob(&job, fin, result, err)
 	if s.jobs != nil {
 		// Detached from cancellation so the record still lands when the completion
 		// timeout above has fired. context.WithoutCancel retains ctx values,
@@ -2897,10 +3520,35 @@ func (s *Service) runScanJob(ctx context.Context, actor string, engagementID sha
 	return nil
 }
 
+// finishScanJob sets a scan job's terminal fields from the run's result and error.
+func (s *Service) finishScanJob(job *ports.ScanJob, fin time.Time, result *ScanResult, err error) {
+	job.FinishedAt, job.Progress = &fin, 100
+	if result != nil {
+		job.EngineOutcomes = scanrun.CloneEngineOutcomes(result.EngineOutcomes)
+		job.EngineCoverage = scanrun.ComputeEngineCoverage(job.EngineOutcomes)
+	} else if err != nil {
+		job.EngineOutcomes = s.failedAttemptEngineOutcomes(job.EngineOutcomes, job.Stage, err)
+		job.EngineCoverage = scanrun.ComputeEngineCoverage(job.EngineOutcomes)
+	}
+	if err != nil {
+		job.Status, job.Stage, job.Error = ports.ScanFailed, "failed", truncateErr(err)
+		// A partial result is useful for diagnostics, but a completion snapshot is
+		// evidence of a successful scan only. Keeping one on this correction
+		// would let a failed project-analysis publication notify as completed.
+		job.NotificationSnapshot = notification.ScanSummary{}
+	} else {
+		job.Status, job.Stage = ports.ScanSucceeded, "done"
+		if result != nil {
+			job.NotificationSnapshot = result.notificationScanSummary(job.Target, job.Kind)
+		}
+	}
+}
+
 // runPipeline is the read-only tool chain (acquire -> detect -> SBOM -> vulns ->
 // risk -> licenses -> findings -> persist). report() advances the progress bar.
-func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, engagementID shared.ID, now time.Time, record importedsbom.Record, doc *sbom.SBOM, opts ScanOptions, report func(stage string, pct int, events []ports.ScanDebugEvent), evidenceID shared.ID) (*ScanResult, error) {
-	ownershipSource, err := s.captureImportedOwnershipSource(ctx, actor, engagementID, record.TargetRef)
+func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, engagementID shared.ID, now time.Time, record importedsbom.Record, doc *sbom.SBOM, opts ScanOptions, report func(stage string, pct int, events []ports.ScanDebugEvent), job *ports.ScanJob) (*ScanResult, error) {
+	evidenceID := shared.ID(job.ID)
+	ownershipSource, err := s.captureImportedOwnershipSource(ctx, actor, engagementID, record.TargetRef, opts.Mode, job)
 	if err != nil {
 		return nil, err
 	}
@@ -2924,10 +3572,12 @@ func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, eng
 	var vulns []vulnerability.Vulnerability
 	var riskVersions map[string]string
 	var riskMatches map[string]int
+	var riskUnavailable map[string]string
 	var detectionSourceWarnings []string
 	var detectionProvenanceIncomplete bool
 	var detectionReadinessWarn string     // snapshotted readiness verdict (captured once, applied at result build)
 	var detectionReadinessIncomplete bool // true ⇒ no detection source had a usable DB for this scan
+	var withheld []ports.WithheldAdvisoryNotice
 	if opts.scansVulnerabilities() {
 		stage, pct = stageVulns, 55
 		report(stage, pct, trace.snapshot())
@@ -2954,6 +3604,15 @@ func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, eng
 			attempt.refreshEngineCoverage()
 			return attempt, readyErr
 		}
+		var withheldWarnings []string
+		var withheldErr error
+		withheld, withheldWarnings, withheldErr = s.withheldAdvisories(ctx, doc)
+		if withheldErr != nil {
+			attempt.recordEngineError("sca", withheldErr)
+			attempt.refreshEngineCoverage()
+			return attempt, withheldErr
+		}
+		srcWarnings = append(srcWarnings, withheldWarnings...)
 		raws = append(raws, srcRaws...)
 		detectionSourceWarnings = srcWarnings
 		step = trace.start(stageVulns, "correlate", "", "Correlate and deduplicate vulnerability findings", map[string]int{"raw_findings": len(raws)})
@@ -2971,17 +3630,14 @@ func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, eng
 		if s.riskEnricher != nil {
 			step = trace.start(stageRisk, "risk-enrichment", "risk-enricher", "Enrich vulnerabilities with risk signals", map[string]int{"vulnerabilities": len(vulns)})
 			r := s.riskEnricher.Enrich(ctx, vulns)
-			vulns, riskVersions, riskMatches = r.Vulns, r.Versions, r.Matches
+			vulns, riskVersions, riskMatches, riskUnavailable = r.Vulns, r.Versions, r.Matches, r.Unavailable
 			trace.succeed(step, "Risk enrichment completed", map[string]int{"vulnerabilities": len(vulns)})
 		}
 		vulnerability.SortByRisk(vulns)
 		attachDependencyPaths(doc, vulns)
 		classifyVulns(doc, vulns)
-		if len(srcWarnings) > 0 || detectionReadinessIncomplete || detectionProvenanceIncomplete {
-			attempt.partialEngine("sca", scanrun.ReasonUnavailable, nil)
-		} else {
-			attempt.completeEngine("sca")
-		}
+		attempt.settleVulnerabilityEngine(len(srcWarnings) > 0 || detectionReadinessIncomplete || detectionProvenanceIncomplete, false, withheld)
+		attempt.WithheldAdvisories = withheld
 		attempt.Vulnerabilities = vulns
 	}
 
@@ -3032,33 +3688,18 @@ func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, eng
 		toolVersions["imported-sbom-generator"] = doc.GeneratorVersion
 	}
 	toolVersions["imported-sbom"] = record.SpecVersion
-	grypeDB := ""
-	var sourceWarnings []string
-	for _, src := range s.sources {
-		p, ok := src.(ports.SourceProvenance)
-		if !ok {
-			continue
-		}
-		ver, db := p.Provenance()
-		if ver != "" {
-			toolVersions[src.Name()] = ver
-		}
-		if db != "" {
-			toolVersions[src.Name()+"-db"] = db
-			if src.Name() == "grype" {
-				grypeDB = db
-			}
-		}
-		if ver == "" && db == "" && len(doc.Components) > 0 {
-			sourceWarnings = append(sourceWarnings, fmt.Sprintf("detection source %q did not run (tool/DB missing or errored) – its vulnerabilities are NOT included", src.Name()))
-		}
-	}
+	grypeDB, sourceWarnings := recordSourceProvenance(s.sources, len(doc.Components), opts.scansVulnerabilities(), toolVersions)
 	admission, _ := inventoryAdmissionFrom(ctx)
 	snap := ports.ScanSnapshot{ToolVersions: toolVersions, VulnDBSnapshot: vulnDBSnapshot(s.prov.VulnDBSource, now), GrypeDBVersion: grypeDB,
 		InventoryAdmission: admission, InventoryCompleteness: inventoryCompletenessState(inventoryCompleteness.Confident),
 		InventoryAuthoritative: inventoryCompleteness.Confident, InventoryAuthorityReason: "server_validated_import_artifact"}
-	sourceWarnings = append(sourceWarnings, dbFreshnessWarnings(toolVersions, now, s.dbMaxAgeDays)...) // stale-DB freshness policy
-	sourceWarnings = append(sourceWarnings, detectionSourceWarnings...)                                // sources skipped by the non-strict degrade policy
+	// The freshness policy covers vulnerability/risk feeds, so it applies only when matching was selected.
+	if opts.scansVulnerabilities() {
+		sourceWarnings = append(sourceWarnings, dbFreshnessWarnings(toolVersions, now, s.dbMaxAgeDays)...)
+	}
+	sourceWarnings = append(sourceWarnings, riskUnavailableWarnings(riskUnavailable)...) // a risk feed that could not be read
+	sourceWarnings = append(sourceWarnings, detectionSourceWarnings...)                  // sources skipped by the non-strict degrade policy
+	sourceWarnings = append(sourceWarnings, withheldAdvisoryWarnings(withheld)...)       // catalog records withheld for a scanned package
 	manifest := buildManifest(toolVersions, snap.VulnDBSnapshot, grypeDB, doc)
 	manifest.SBOMSHA256 = record.SHA256
 	result := &ScanResult{
@@ -3076,6 +3717,7 @@ func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, eng
 		LicenseCoverageBreakdown: licenseCoverageBreakdown,
 		Manifest:                 manifest,
 		RiskMatches:              riskMatches,
+		RiskUnavailable:          riskUnavailable,
 		SourceWarnings:           sourceWarnings,
 		DebugEvents:              trace.snapshot(),
 		LineCoverage:             opts.LineCoverage,
@@ -3090,11 +3732,8 @@ func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, eng
 		result.partialEngine("dependency_resolution", scanrun.ReasonDependencyUnresolved, nil)
 	}
 	if opts.scansVulnerabilities() {
-		if len(detectionSourceWarnings) > 0 || detectionReadinessIncomplete || detectionProvenanceIncomplete {
-			result.partialEngine("sca", scanrun.ReasonUnavailable, nil)
-		} else {
-			result.completeEngine("sca")
-		}
+		result.settleVulnerabilityEngine(len(detectionSourceWarnings) > 0 || detectionReadinessIncomplete || detectionProvenanceIncomplete, false, withheld)
+		result.WithheldAdvisories = withheld
 	}
 	if opts.scansLicenses() {
 		result.completeEngine("licenses")
@@ -3125,12 +3764,45 @@ func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, eng
 	}
 	defer cancelPublication()
 	ctx = publicationCtx
+	if opts.Mode == ScanModeLicenses && !evidenceID.IsZero() {
+		// Without the admitted generation, SaveScan would create a fresh snapshot on every delivery.
+		if s.scans != nil && admission.Generation <= 0 {
+			return result, fmt.Errorf("%w: run %s: the delivery has no admitted inventory generation: %w", shared.ErrConflict, evidenceID, errSealedRunResumeRefused)
+		}
+		// The imported bytes and denied keys alone cannot prove enriched inventory or policy decisions.
+		facts, err := json.Marshal(struct {
+			SBOMSHA256        string
+			Scope             string
+			Generation        int64
+			Components        []sbom.Component
+			Licenses          []ports.LicenseFinding
+			ComponentLicenses []ComponentLicenseAudit
+		}{record.SHA256, admission.Scope, admission.Generation, doc.Components, lics, componentLicenses})
+		if err != nil {
+			return result, fmt.Errorf("marshal imported license facts: %w", err)
+		}
+		result.licenseFactsSHA256 = fmt.Sprintf("%x", sha256.Sum256(facts))
+	}
 	assessmentResult := s.copyAssessmentScanResult(result)
-	result.notificationSummary = notification.NewScanSummary(notificationTargetKey(record.TargetRef, ports.TargetUpload), ports.TargetUpload, result.EngineCoverage.Complete(), assessmentResult.Findings)
-	if s.results != nil {
-		if previousData, loadErr := s.results.LatestResult(ctx, engagementID); loadErr == nil {
+	// Notifications compare admitted jobs. The native run below still identifies the uploaded artifact.
+	result.notificationSummary = notification.NewScanSummary(notificationTargetKey(job.Target, job.Kind), job.Kind, result.EngineCoverage.Complete(), assessmentResult.Findings)
+	// Inline and queued jobs have an ID before publication. Older payloads
+	// lack the admitted artifact ID. They can recover verified evidence, but
+	// cannot prove that the current cache belongs to their upload.
+	claim, claimed := ports.QueueClaimFrom(ctx)
+	storedLicense := opts.Mode == ScanModeLicenses && (claimed || !evidenceID.IsZero())
+	cacheEligible := !storedLicense || (!opts.importedSBOMID.IsZero() && opts.importedSBOMID == record.ID)
+	var previousData []byte
+	var loadErr error
+	if s.results != nil && cacheEligible {
+		previousData, loadErr = s.results.LatestResult(ctx, engagementID)
+		if loadErr == nil {
 			var previous ScanResult
-			if json.Unmarshal(previousData, &previous) == nil {
+			// A source result hashes normalized components. Only the imported file
+			// digest can establish that cached facts belong to this document.
+			if json.Unmarshal(previousData, &previous) == nil && (opts.Mode != ScanModeLicenses ||
+				(record.SHA256 != "" && previous.Manifest.SBOMSHA256 == record.SHA256 &&
+					(previous.SBOM == nil || previous.SBOM.ID.IsZero() || previous.SBOM.ID == record.ID))) {
 				mergeCachedScanResult(result, previous, opts)
 			}
 		}
@@ -3142,13 +3814,39 @@ func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, eng
 	quarantineUnkeyedEntropySecrets(result)
 	s.attachCompliance(result)
 	result.ReproDigest = ReproDigest(result)
+	// A claim can be lost during cache composition, before the first evidence link.
+	if opts.Mode == ScanModeLicenses {
+		if err := s.verifyLicenseClaim(ctx); err != nil {
+			return result, err
+		}
+	}
 	evidenceRef, err := s.sealEvidenceFailClosedWithID(ctx, actor, engagementID, now, result, evidenceID)
 	if err != nil {
 		return result, err
 	}
-	assessmentRunID, err := s.persistAssessmentScanRun(ctx, engagementID, evidenceID, now, ports.AcquireRequest{Kind: ports.TargetUpload, Value: record.TargetRef}, assessmentResult, record.SHA256)
+	result.ScanID = evidenceRef.String()
+	runRequest := ports.AcquireRequest{Kind: ports.TargetUpload, Value: record.TargetRef}
+	// An imported license redelivery can find the run this job already sealed.
+	// Reuse it only when it verifies against this delivery, then republish the
+	// idempotent steps below.
+	resumed, err := s.resumeSealedAssessmentScanRun(ctx, importedLicenseRecovery, engagementID, evidenceID, now, runRequest, assessmentResult, record.SHA256)
 	if err != nil {
 		return result, err
+	}
+	// A worker can lose its first claim before sealing. Retry refunds the attempt
+	// but the next claim still advances the fence.
+	if resumed || (claimed && opts.Mode == ScanModeLicenses && claim.Fence > 1) {
+		// A lease can expire while reconstructing the result. Recheck before
+		// replaying any publication, and keep the final transaction fenced.
+		if err := s.verifyLicenseClaim(ctx); err != nil {
+			return result, err
+		}
+	}
+	assessmentRunID := evidenceID
+	if !resumed {
+		if assessmentRunID, err = s.persistAssessmentScanRun(ctx, engagementID, evidenceID, now, runRequest, assessmentResult, record.SHA256); err != nil {
+			return result, err
+		}
 	}
 	ctx = s.ownershipFindingContext(ctx, ownershipSource, "", result)
 	var inventoryPublication sbom.InventoryPublication
@@ -3177,26 +3875,101 @@ func (s *Service) runImportedSBOMPipeline(ctx context.Context, actor string, eng
 		if err := s.attributeFindings(ctx, engagementID, strings.TrimSpace(doc.TargetRef), result); err != nil {
 			s.logger().Warn("attribute SCA findings failed (best-effort)", "err", err)
 		}
-		// See runPipeline: re-apply persisted imported VEX after the rescan reset findings to open (#1064).
-		s.reapplyPersistedVEX(ctx, engagementID)
+		// Replaying a sealed license run must preserve decisions edited since the first delivery.
+		if !resumed {
+			s.reapplyPersistedVEX(ctx, engagementID)
+		}
 	}
 	if s.aiReviews != nil {
 		if err := s.aiReviews.RecordScan(ctx, engagementID, evidenceRef, result.Findings, result.AITriage); err != nil {
 			return result, fmt.Errorf("record AI-triage reviews: %w", err)
 		}
 	}
-	if s.results != nil {
-		if data, mErr := json.Marshal(result); mErr == nil {
-			_ = s.results.SaveResult(ctx, engagementID, data)
-		}
+	var admitted *importedsbom.Metadata
+	if storedLicense {
+		meta := record.Metadata()
+		admitted = &meta
+	}
+	if cacheEligible && (admitted == nil || !inventoryPublication.Superseded) {
+		s.publishScanResult(ctx, engagementID, job.ID, admitted, result, previousData, loadErr)
 	}
 	if err := s.ownershipSourceReady(ctx, ownershipSource); err != nil {
 		return result, err
 	}
 	if err := s.notifyAssessmentScanRun(ctx, engagementID, assessmentRunID); err != nil {
+		if job.Kind == importedSBOMKind && opts.Mode == ScanModeLicenses {
+			if claimed && errors.Is(err, ports.ErrAssessmentLifecycleRead) {
+				err = importedLicenseReadError(err)
+			}
+			return result, fmt.Errorf("%s: %w", strandedScanReasonSealedRun, err)
+		}
 		return result, err
 	}
 	return result, nil
+}
+
+// noteIaCUnprocessed records one misconfig pass's unprocessed rendered inputs under scope, keeping the
+// combined list within ports.MaxMisconfigUnprocessedInputs. The engine outcome counts stay exact.
+func (r *ScanResult) noteIaCUnprocessed(scope string, inputs []ports.MisconfigUnprocessedInput) {
+	for _, in := range inputs {
+		if len(r.IaCUnprocessedInputs) >= ports.MaxMisconfigUnprocessedInputs {
+			return
+		}
+		in.Scope = scope
+		r.IaCUnprocessedInputs = append(r.IaCUnprocessedInputs, in)
+	}
+}
+
+func (s *Service) verifyLicenseClaim(ctx context.Context) error {
+	claim, ok := ports.QueueClaimFrom(ctx)
+	if !ok || s.jobs == nil {
+		return nil
+	}
+	readCtx, cancel := context.WithTimeout(ctx, s.jobReadTimeout())
+	defer cancel()
+	if err := s.leasedCompleter.VerifyClaim(readCtx, claim.ID, claim.Fence); err != nil {
+		if errors.Is(err, ports.ErrStaleLease) {
+			return err
+		}
+		return fmt.Errorf("verify imported license claim: %w", temporaryLicenseRead{err})
+	}
+	return nil
+}
+
+func (s *Service) publishScanResult(ctx context.Context, engagementID shared.ID, jobID string, admitted *importedsbom.Metadata, result *ScanResult, expected []byte, readErr error) {
+	if s.results == nil {
+		return
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return
+	}
+	if admitted == nil {
+		_ = s.results.SaveResult(ctx, engagementID, data)
+		return
+	}
+	conditional, ok := s.results.(ports.ConditionalScanResultStore)
+	if !ok {
+		return
+	}
+	if readErr != nil && !errors.Is(readErr, shared.ErrNotFound) {
+		return
+	}
+	if admitted.EngagementID != engagementID || !s.isLatestScanJob(ctx, engagementID, jobID) {
+		return
+	}
+	if _, err := conditional.SaveResultIfUnchanged(ctx, *admitted, expected, readErr == nil, data); err != nil {
+		s.logger().Warn("conditional scan result was not published (best-effort cache)", "job_id", jobID, "err", err)
+	}
+}
+
+// isLatestScanJob reports whether jobID is still the assessment's newest scan job.
+func (s *Service) isLatestScanJob(ctx context.Context, engagementID shared.ID, jobID string) bool {
+	if s.jobs == nil {
+		return false
+	}
+	latest, err := s.jobs.LatestForEngagement(ctx, engagementID)
+	return err == nil && latest.ID == jobID
 }
 
 // assessFindingSLAs is an opt-in enrichment after finding persistence (the PostgreSQL SLA schema has
@@ -3490,31 +4263,19 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	// Content+version-addressed cache (opt-in): on an unchanged tree scanned with the same producer, reuse
 	// the cataloged SBOM and skip generation; a producer version bump makes the key miss (Trivy's
 	// analyzer-version invalidation). Best-effort – a miss/error just regenerates.
-	producerVer := sbomProducerVersion(s.prov.ToolVersions)
-	var doc *sbom.SBOM
-	var sbomGenErr error // non-nil ⇒ SBOM production failed; degrade to an empty inventory + INCOMPLETE
-	cacheHit := false
-	if s.sbomCache != nil {
-		if cached, ok, _ := s.sbomCache.Load(ctx, ws.Dir, producerVer); ok && cached != nil {
-			doc, cacheHit = cached, true
-		}
-	}
-	if doc == nil {
-		doc, err = s.sbomGen.Generate(ctx, ws.Dir)
-		if err != nil {
-			// Degrade, don't abort. An SBOM producer (syft) failing or being absent must NOT discard the
-			// source-only analyzers (secret / SAST / misconfig) — they run in-process, need no SBOM, and
-			// doctor advertises them as available with no external setup. Continue with an empty inventory
-			// and mark the scan INCOMPLETE (below) so the missing dependency/vuln/license coverage is
-			// explicit, never a silent clean result.
-			trace.fail(step, err)
-			sbomGenErr = err
-			doc = &sbom.SBOM{}
-		} else if s.sbomCache != nil {
-			// Store re-fingerprints ws.Dir; this assumes the generator did NOT mutate the workspace (Syft +
-			// the owned parsers read only), so the stored key matches the next clean scan's Load key.
-			_ = s.sbomCache.Store(ctx, ws.Dir, producerVer, doc) // best-effort; a store error never fails the scan
-		}
+	// The cache key names the producer that will run, resolved BEFORE the lookup. The provenance map
+	// cannot provide it: the generator's version is stamped there only after a successful generation,
+	// so a key built from it reads the same for every producer and serves one producer's inventory to
+	// another (#1638). An identity that cannot be established disables the cache for this scan, so a
+	// selected-but-unavailable producer fails visibly instead of being masked by a hit.
+	doc, cacheHit, sbomGenErr := s.loadOrGenerateSBOM(ctx, ws.Dir)
+	if sbomGenErr != nil {
+		// Degrade, don't abort. An SBOM producer (syft) failing or being absent must NOT discard the
+		// source-only analyzers (secret / SAST / misconfig) — they run in-process, need no SBOM, and
+		// doctor advertises them as available with no external setup. Continue with an empty inventory
+		// and mark the scan INCOMPLETE (below) so the missing dependency/vuln/license coverage is
+		// explicit, never a silent clean result.
+		trace.fail(step, sbomGenErr)
 	}
 	// Stamp the SBOM's creation time from the scan clock (an NTIA minimum element the producers don't set).
 	// Applied AFTER the cache block so it is the CURRENT scan's time on both a fresh generate and a cache hit
@@ -3530,6 +4291,15 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	var producerWarnings []string
 	if reporter, ok := s.sbomGen.(ports.SBOMWarningReporter); ok {
 		producerWarnings = reporter.SBOMWarnings()
+	}
+	// Warnings carried on the document belong to this generation only; a cached document has none to replay.
+	if doc != nil && !cacheHit {
+		producerWarnings = append(producerWarnings, doc.Warnings...)
+	}
+	if doc != nil {
+		if diagnostic := doc.BunPeers.Diagnostic(); diagnostic != "" {
+			producerWarnings = append(producerWarnings, diagnostic)
+		}
 	}
 	if sbomGenErr == nil {
 		trace.succeed(step, "SBOM generated", map[string]int{"components": countComponents(doc), "dependencies": len(doc.Dependencies), "cache_hit": boolToInt(cacheHit)})
@@ -3556,11 +4326,12 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	// Enrich the SBOM from manifests Syft under-uses: reconstruct
 	// Gemfile.lock dependency edges, recover Maven/Gradle deps Syft can't resolve
 	// from source (added BEFORE detection so they get vuln + license scanned), and
-	// refine scope via pnpm workspace attribution. Best-effort.
+	// refine scope via pnpm workspace attribution. Best-effort: what it left out makes the inventory partial.
+	var enrichmentWarnings []string
 	if s.sbomEnricher != nil {
 		before := countComponents(doc)
 		step = trace.start(stageSBOM, "sbom-enrichment", "manifest-enricher", "Enrich SBOM from manifests", map[string]int{"components": before})
-		s.sbomEnricher.Enrich(ctx, ws.Dir, doc)
+		enrichmentWarnings = s.sbomEnricher.Enrich(ctx, ws.Dir, doc).Warnings
 		trace.succeed(step, "SBOM enrichment completed", map[string]int{"components_before": before, "components": countComponents(doc)})
 	}
 	// Owned standalone-artifact cataloging (.msi product identity) over the workspace dir: the SBOM generator
@@ -3585,7 +4356,30 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	osUnsupportedDistro := ""
 	osApproximateDistro := ""
 	osCatalogFailed := false
-	inventoryPassIncomplete := false
+	inventoryPassIncomplete := len(enrichmentWarnings) > 0
+	// inventoryWarnings carries the cataloging gaps found here into the run's source warnings, which are
+	// assembled further down.
+	inventoryWarnings := enrichmentWarnings
+	// goStdlibUnassessed counts Go binaries in the image whose standard library could not be matched because
+	// their build information names no Go release; the vulnerability engine then reports partial coverage.
+	goStdlibUnassessed := 0
+	var goStdlibUnassessedPaths []string
+	var inventoryGaps []UnreadableCoverage
+	// A license-only rescan can retain findings from passes it did not run. A successful
+	// inventory replaces the workspace gap even on a cache hit: partial inventories are never cached.
+	var refreshedPasses []string
+	if sbomGenErr == nil {
+		refreshedPasses = append(refreshedPasses, "inventory")
+	}
+	// inventoryUnreadable is set when the SBOM producer skipped a directory or manifest it could not read. It
+	// keeps the components it did read, so the inventory is partial (analysis_incomplete, the reason an
+	// unreadable image root-filesystem entry already gives) rather than failed.
+	inventoryUnreadable := false
+	if gap := sbomUnreadable(doc); sbomGenErr == nil && !cacheHit && gap.Total > 0 {
+		inventoryUnreadable, inventoryPassIncomplete = true, true
+		coverage := newUnreadableCoverage("inventory", gap)
+		inventoryGaps = append(inventoryGaps, coverage)
+	}
 	if s.osPkgCataloger != nil && ws.RootFS != "" {
 		before := countComponents(doc)
 		step = trace.start(stageSBOM, "os-package-catalog", "ospkg-cataloger", "Catalog OS packages from image rootfs", map[string]int{"components": before})
@@ -3598,6 +4392,10 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 			osCatalogFailed = true
 		}
 		osPkgsCataloged = len(osRes.Components)
+		if osRes.InventoryWarning != "" && !slices.ContainsFunc(doc.Components, func(c sbom.Component) bool { return isOSPackage(c.PURL) }) {
+			inventoryWarnings = append(inventoryWarnings, osRes.InventoryWarning)
+			inventoryPassIncomplete = true
+		}
 		osPkgsAdded := mergeComponents(doc, osRes.Components)
 		if oerr == nil {
 			trace.succeed(step, "OS-package cataloging completed", map[string]int{"os_packages_added": osPkgsAdded})
@@ -3625,11 +4423,34 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	if s.instCataloger != nil && ws.RootFS != "" {
 		before := countComponents(doc)
 		step = trace.start(stageSBOM, "installed-package-catalog", "bincat-cataloger", "Catalog installed Go/Python packages from image rootfs", map[string]int{"components": before})
-		if instComps, ierr := s.instCataloger.CatalogInstalled(ctx, ws.RootFS); ierr != nil {
+		var instReport ports.InstalledCatalogReport
+		var ierr error
+		reporter, hasInstalledReport := s.instCataloger.(ports.InstalledPackageCatalogReporter)
+		if hasInstalledReport {
+			instReport, ierr = reporter.CatalogInstalledReport(ctx, ws.RootFS)
+		} else {
+			instReport.Components, ierr = s.instCataloger.CatalogInstalled(ctx, ws.RootFS)
+		}
+		switch {
+		case ierr != nil:
 			trace.fail(step, ierr)
 			inventoryPassIncomplete = true
-		} else {
-			trace.succeed(step, "Installed-package cataloging completed", map[string]int{"packages_added": mergeComponents(doc, instComps)})
+		default:
+			trace.succeed(step, "Installed-package cataloging completed", map[string]int{"packages_added": mergeComponents(doc, instReport.Components)})
+			goStdlibUnassessed, goStdlibUnassessedPaths = instReport.UnassessedGoStdlib, instReport.UnassessedGoStdlibPaths
+			// A catalog that stopped at a bound, or skipped entries it could not read, found real packages
+			// and did not look everywhere. The components stand; the claim of a complete inventory does not.
+			if instReport.Truncated || instReport.Unreadable > 0 {
+				inventoryPassIncomplete = true
+				warning := "the installed-package catalog did not cover the whole image root filesystem, so its inventory is a lower bound"
+				if len(instReport.TruncationReasons) > 0 {
+					warning += ": " + strings.Join(instReport.TruncationReasons, "; ")
+				}
+				if instReport.Unreadable > 0 {
+					warning += fmt.Sprintf("; %d root-filesystem entries could not be read", instReport.Unreadable)
+				}
+				inventoryWarnings = append(inventoryWarnings, warning)
+			}
 		}
 	}
 	// Owned SBOM producer over the materialized image ROOTFS (D7.1): an owned producer's scan of the OCI layout
@@ -3642,12 +4463,22 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	if doc != nil && doc.Source == "ownsbom" && ws.RootFS != "" && ws.RootFS != ws.Dir {
 		before := countComponents(doc)
 		step = trace.start(stageSBOM, "rootfs-manifest-catalog", "ownsbom-rootfs", "Catalog image rootfs manifests", map[string]int{"components": before})
-		if rootDoc, rerr := s.sbomGen.Generate(ctx, ws.RootFS); rerr != nil {
+		generate := s.sbomGen.Generate
+		if manifests, ok := s.sbomGen.(ports.RootFSManifestGenerator); ok && s.instCataloger != nil {
+			generate = manifests.GenerateRootFSManifests
+		}
+		if rootDoc, rerr := generate(ctx, ws.RootFS); rerr != nil {
 			trace.fail(step, rerr)
 			inventoryPassIncomplete = true
 		} else if rootDoc != nil {
+			refreshedPasses = append(refreshedPasses, "image_inventory")
 			added := mergeComponents(doc, rootDoc.Components)
 			doc.Dependencies = mergeDependencies(doc.Dependencies, rootDoc.Dependencies)
+			if gap := sbomUnreadable(rootDoc); gap.Total > 0 {
+				inventoryUnreadable, inventoryPassIncomplete = true, true
+				coverage := newUnreadableCoverage("image_inventory", gap)
+				inventoryGaps = append(inventoryGaps, coverage)
+			}
 			trace.succeed(step, "Rootfs manifest cataloging completed", map[string]int{"components_before": before, "components": countComponents(doc), "manifests_added": added})
 		}
 	}
@@ -3809,9 +4640,7 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 			trace.succeed(step, "JVM reachability tagged", map[string]int{"components": countComponents(doc), "tagged": n})
 		}
 	}
-	// Resolve transitive Go dependency EDGES via `go mod graph`, best-effort + opt-in: go.mod has no
-	// edge graph, so this adds pkg:golang edges between existing components. A non-Go target / no module
-	// cache / tool error adds nothing and never fails the scan (mirrors the other best-effort tool hooks).
+	// Resolve Go's build list and module graph offline. A failed or skipped resolution keeps the manifest.
 	if !opts.NoBuildExecution && s.graphResolver != nil {
 		step = trace.start(stageSBOM, "dependency-graph", "graph-resolver", "Resolve dependency graph edges", map[string]int{"components": countComponents(doc)})
 		resolved, rerr := s.graphResolver.ResolveEdges(ctx, ws.Dir, doc)
@@ -3819,6 +4648,18 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 			trace.fail(step, rerr)
 		} else {
 			trace.succeed(step, "Dependency graph resolution completed", map[string]int{"components": countComponents(doc), "resolved_edges": resolved})
+		}
+	}
+	if doc != nil && doc.GoModuleGraph == sbom.GoGraphManifestOnly {
+		switch {
+		case opts.NoBuildExecution:
+			doc.GoModuleGraph = sbom.GoGraphDisabled
+		case s.goToolchainUnavailable:
+			doc.GoModuleGraph = sbom.GoGraphUnavailable
+		case s.graphResolver == nil:
+			doc.GoModuleGraph = sbom.GoGraphDisabled
+		default:
+			doc.GoModuleGraph = sbom.GoGraphIncomplete
 		}
 	}
 	// Capture each JAR's artifact SHA-1 from the workspace (Syft computes it but omits it from CycloneDX),
@@ -3840,6 +4681,10 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	// Maven, once its full tree is resolved (mvn dependency:list), is no longer an under-reporting
 	// unresolved ecosystem – drop it from the completeness signal so the scan reads as complete.
 	unresolvedEco := ws.UnresolvedEcosystems
+	if doc != nil && doc.GoModuleGraph != "" && doc.GoModuleGraph != sbom.GoGraphComplete {
+		unresolvedEco = append(slices.Clone(unresolvedEco), "go")
+		producerWarnings = append(producerWarnings, "Go module graph "+doc.GoModuleGraph+". Only manifest inventory is available for Go dependencies.")
+	}
 	// A successful Maven/Gradle resolution produces the FULL versioned tree – a complete resolving
 	// source, equivalent to a lockfile. Drop the ecosystem from the unresolved set AND record a synthetic
 	// lockfile marker so completeness reads the scan as confident (no "transitive tree unresolved" or
@@ -3879,6 +4724,8 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	// Mark the project's own modules first-party, so advisories matched
 	// against their unresolvable versions become historical, not actionable.
 	sbom.ClassifyFirstParty(doc.Components, ws.LocalModules)
+	// Finalize image paths before a partial result or a license audit can retain the extraction root.
+	stampOwnedLayerIDs(ws, doc)
 	attempt.SBOM = doc
 	attempt.Completeness = computeCompleteness(doc, lockfiles, unresolvedEco)
 	if sbomGenErr != nil {
@@ -3886,7 +4733,13 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 		attempt.notRunEngine("dependency_resolution", scanrun.ReasonUpstreamFailure)
 	} else {
 		attempt.completeEngine("inventory")
-		if !attempt.Completeness.Confident && len(doc.Components) > 0 || len(unresolvedEco) > 0 {
+		if inventoryUnreadable {
+			attempt.partialEngine("inventory", scanrun.ReasonAnalysisIncomplete, nil)
+		}
+		// A required bun.lock archive the inventory cannot represent is unresolved required coverage even
+		// when every retained component is pinned and the graph is clean, so it ORs in outside the
+		// component guard: an empty-but-omitting inventory must stay partial too.
+		if !attempt.Completeness.Confident && len(doc.Components) > 0 || len(unresolvedEco) > 0 || doc.BunPeers.HasMissingRequired() || doc.UnresolvedRequiredSelection || doc.BunArchiveOmissions > 0 {
 			attempt.partialEngine("dependency_resolution", scanrun.ReasonDependencyUnresolved, nil)
 		} else {
 			attempt.completeEngine("dependency_resolution")
@@ -3896,10 +4749,12 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	var vulns []vulnerability.Vulnerability
 	var riskVersions map[string]string
 	var riskMatches map[string]int
+	var riskUnavailable map[string]string
 	var detectionSourceWarnings []string
 	var detectionProvenanceIncomplete bool
 	var detectionReadinessWarn string     // snapshotted readiness verdict (captured once, applied at result build)
 	var detectionReadinessIncomplete bool // true ⇒ no detection source had a usable DB for this scan
+	var withheld []ports.WithheldAdvisoryNotice
 	if opts.scansVulnerabilities() && sbomGenErr == nil {
 		stage, pct = stageVulns, 55
 		activeEngine = "sca"
@@ -3927,11 +4782,15 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 		if readyErr != nil {
 			return nil, readyErr
 		}
-		if len(srcWarnings) > 0 || detectionReadinessIncomplete || detectionProvenanceIncomplete {
-			attempt.partialEngine("sca", scanrun.ReasonUnavailable, nil)
-		} else {
-			attempt.completeEngine("sca")
+		var withheldWarnings []string
+		var withheldErr error
+		withheld, withheldWarnings, withheldErr = s.withheldAdvisories(ctx, doc)
+		if withheldErr != nil {
+			return nil, withheldErr
 		}
+		srcWarnings = append(srcWarnings, withheldWarnings...)
+		attempt.settleVulnerabilityEngine(len(srcWarnings) > 0 || detectionReadinessIncomplete || detectionProvenanceIncomplete, goStdlibUnassessed > 0, withheld)
+		attempt.WithheldAdvisories = withheld
 		activeEngine = ""
 		raws = append(raws, srcRaws...)
 		detectionSourceWarnings = srcWarnings
@@ -3955,7 +4814,7 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 		if s.riskEnricher != nil {
 			step = trace.start(stageRisk, "risk-enrichment", "risk-enricher", "Enrich vulnerabilities with risk signals", map[string]int{"vulnerabilities": len(vulns)})
 			r := s.riskEnricher.Enrich(ctx, vulns)
-			vulns, riskVersions, riskMatches = r.Vulns, r.Versions, r.Matches
+			vulns, riskVersions, riskMatches, riskUnavailable = r.Vulns, r.Versions, r.Matches, r.Unavailable
 			counts := map[string]int{"vulnerabilities": len(vulns)}
 			for k, v := range riskMatches {
 				counts[k+"_matches"] = v
@@ -4041,6 +4900,13 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	// a result is reproducible/explainable ("why did this differ from last month?").
 	grypeDB := ""
 	var sourceWarnings []string
+	sourceWarnings = append(sourceWarnings, inventoryWarnings...)
+	if goStdlibUnassessed > 0 && opts.scansVulnerabilities() {
+		sourceWarnings = append(sourceWarnings, goStdlibUnassessedWarning(goStdlibUnassessed, goStdlibUnassessedPaths))
+	}
+	for _, gap := range inventoryGaps {
+		sourceWarnings = append(sourceWarnings, gap.warning())
+	}
 	// A build-system resolver that ERRORED (vs "not this ecosystem") leaves the transitive tree
 	// uncaptured. The scan is already flagged INCOMPLETE, but surface WHY so the operator can act
 	// (e.g. unreachable private repo, missing mvn, un-resolvable parent POM) instead of guessing.
@@ -4076,6 +4942,14 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 		sourceWarnings = append(sourceWarnings, fmt.Sprintf(
 			"image rootfs NOT materialized – OS packages NOT owned-cataloged (result may under-report OS vulns): %s", ws.RootFSNote))
 	}
+	// A multi-platform index scanned for one platform leaves the others unexamined. Say which, so a clean
+	// result for linux/amd64 is never read as a clean result for the linux/arm64 image beside it.
+	if w := unscannedPlatformsWarning(ws.Image); w != "" {
+		sourceWarnings = append(sourceWarnings, w)
+	}
+	if w := ImageIndexPlatformWarning(ws.Image); w != "" {
+		sourceWarnings = append(sourceWarnings, w)
+	}
 	// OS packages were cataloged but their distro release could not be resolved, was deliberately unsupported,
 	// or was resolved only by approximation. osCoverageWarnings turns those signals into structured warnings so
 	// none of the states ever reads as a clean OS posture (a hostile image cannot suppress its own OS vulns by
@@ -4084,39 +4958,22 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	if osCatalogFailed {
 		sourceWarnings = append(sourceWarnings, "OS-package cataloging was incomplete; scan results may under-report OS vulnerabilities")
 	}
-	for _, src := range s.sources {
-		p, ok := src.(ports.SourceProvenance)
-		if !ok {
-			continue
-		}
-		ver, db := p.Provenance()
-		if ver != "" {
-			toolVersions[src.Name()] = ver
-		}
-		if db != "" {
-			toolVersions[src.Name()+"-db"] = db
-			if src.Name() == "grype" {
-				grypeDB = db
-			}
-		}
-		// A source that EXPOSES provenance but reports it empty after a scan over a non-empty
-		// SBOM did not run (today only Grype degrades silently this way – its binary/DB missing;
-		// OSV + the owned store fail the scan loudly instead, so they need no such flag). Surface
-		// it so a silently-degraded source can't read as "0 vulns / clean" – a real "missing
-		// vulns" cause. Grype resets its provenance every scan, so this can't false-negative on a
-		// stale prior success.
-		if ver == "" && db == "" && len(doc.Components) > 0 {
-			sourceWarnings = append(sourceWarnings, fmt.Sprintf(
-				"detection source %q did not run (tool/DB missing or errored) – its vulnerabilities are NOT included", src.Name()))
-		}
-	}
+	var provenanceWarnings []string
+	// Matching runs only over a generated SBOM; OS packages cataloged after a producer failure were never matched.
+	grypeDB, provenanceWarnings = recordSourceProvenance(s.sources, len(doc.Components), opts.scansVulnerabilities() && sbomGenErr == nil, toolVersions)
+	sourceWarnings = append(sourceWarnings, provenanceWarnings...)
 	snap := ports.ScanSnapshot{
 		ToolVersions:   toolVersions,
 		VulnDBSnapshot: vulnDBSnapshot(s.prov.VulnDBSource, now),
 		GrypeDBVersion: grypeDB,
 	}
-	sourceWarnings = append(sourceWarnings, dbFreshnessWarnings(toolVersions, now, s.dbMaxAgeDays)...) // stale-DB freshness policy
-	sourceWarnings = append(sourceWarnings, detectionSourceWarnings...)                                // sources skipped by the non-strict degrade policy
+	// The freshness policy covers vulnerability/risk feeds, so it applies only when matching ran.
+	if opts.scansVulnerabilities() && sbomGenErr == nil {
+		sourceWarnings = append(sourceWarnings, dbFreshnessWarnings(toolVersions, now, s.dbMaxAgeDays)...)
+	}
+	sourceWarnings = append(sourceWarnings, riskUnavailableWarnings(riskUnavailable)...) // a risk feed that could not be read
+	sourceWarnings = append(sourceWarnings, detectionSourceWarnings...)                  // sources skipped by the non-strict degrade policy
+	sourceWarnings = append(sourceWarnings, withheldAdvisoryWarnings(withheld)...)       // catalog records withheld for a scanned package
 	manifest := buildManifest(toolVersions, snap.VulnDBSnapshot, grypeDB, doc)
 	manifest.SourcePackage = publicSourcePackage(req.SourcePackage)
 
@@ -4138,7 +4995,9 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 		LicenseCoverageBreakdown: licenseCoverageBreakdown,
 		Manifest:                 manifest,
 		RiskMatches:              riskMatches,
+		RiskUnavailable:          riskUnavailable,
 		SourceWarnings:           append(append([]string(nil), producerWarnings...), sourceWarnings...),
+		UnreadableCoverage:       inventoryGaps,
 		Image:                    ws.Image,
 		DebugEvents:              trace.snapshot(),
 		LineCoverage:             opts.LineCoverage,
@@ -4158,17 +5017,16 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 		}
 	} else {
 		result.completeEngine("inventory")
-		if len(unresolvedEco) > 0 || (!result.Completeness.Confident && len(doc.Components) > 0) {
+		// The same omission rule as the attempt above: an omitted required archive keeps dependency
+		// resolution partial outside the component guard.
+		if len(unresolvedEco) > 0 || (!result.Completeness.Confident && len(doc.Components) > 0) || doc.BunPeers.HasMissingRequired() || doc.UnresolvedRequiredSelection || doc.BunArchiveOmissions > 0 {
 			result.partialEngine("dependency_resolution", scanrun.ReasonDependencyUnresolved, nil)
 		} else {
 			result.completeEngine("dependency_resolution")
 		}
 		if opts.scansVulnerabilities() {
-			if len(detectionSourceWarnings) > 0 || detectionReadinessIncomplete || detectionProvenanceIncomplete {
-				result.partialEngine("sca", scanrun.ReasonUnavailable, nil)
-			} else {
-				result.completeEngine("sca")
-			}
+			result.settleVulnerabilityEngine(len(detectionSourceWarnings) > 0 || detectionReadinessIncomplete || detectionProvenanceIncomplete, goStdlibUnassessed > 0, withheld)
+			result.WithheldAdvisories = withheld
 		}
 		if opts.scansLicenses() {
 			result.completeEngine("licenses")
@@ -4177,7 +5035,13 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	osCoverageIncomplete := applyOSCoverageCompleteness(&result.Completeness, osUnsupportedDistro, osDistroUnresolved)
 	if inventoryPassIncomplete {
 		result.Completeness.Confident = false
-		const inventoryGap = "image inventory cataloging was incomplete; package coverage is not exhaustive"
+		if inventoryUnreadable {
+			inventoryWarnings = append(inventoryWarnings, unreadableInventoryNote)
+		}
+		inventoryGap := strings.Join(inventoryWarnings, "; ")
+		if inventoryGap == "" {
+			inventoryGap = "image inventory cataloging was incomplete; package coverage is not exhaustive"
+		}
 		if result.Completeness.Warning == "" {
 			result.Completeness.Warning = inventoryGap
 		} else {
@@ -4215,7 +5079,6 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	}
 	// Container-image layer attribution (Epic D): join each vuln to the layer that introduced
 	// its component, and classify base vs application layers. No-op for non-image scans.
-	stampOwnedLayerIDs(ws, doc)
 	attributeImageLayers(result.Image, doc, result.Vulnerabilities)
 	// Capture the OS distribution from the SBOM's OS-package PURLs and flag it if End-of-Life
 	// (no security updates) as of the scan time – a posture signal for container/host scans (Epic E).
@@ -4245,30 +5108,60 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 				case rerr != nil:
 					result.failEngine("sast", scanrun.ReasonEngineError)
 					return result, fmt.Errorf("analyze source (sast): %w", rerr)
-				case report.Truncated || report.UnscannedFiles > 0:
+				case report.Truncated || report.UnscannedFiles > 0 || report.Unreadable.Total > 0:
 					result.partialEngine("sast", scanrun.ReasonTruncated, map[scanrun.EngineMeasure]int64{
 						scanrun.MeasureFindings: int64(len(report.Findings)), scanrun.MeasureFilesSkipped: int64(report.SkippedFiles),
 						scanrun.MeasureFilesUnscanned: int64(report.UnscannedFiles), scanrun.MeasureSourceBudgetBytes: report.SourceBudget,
+						scanrun.MeasureFilesSeen: int64(report.RetainedFiles), scanrun.MeasureFilesParsed: int64(report.EvaluatedFiles),
 					})
+					result.ResultAccounting = append(result.ResultAccounting, sastResultAccounting(report, false))
 				default:
-					result.completeEngineWithCounts("sast", map[scanrun.EngineMeasure]int64{scanrun.MeasureFindings: int64(len(report.Findings)), scanrun.MeasureFilesSkipped: int64(report.SkippedFiles)})
+					result.completeEngineWithCounts("sast", map[scanrun.EngineMeasure]int64{
+						scanrun.MeasureFindings: int64(len(report.Findings)), scanrun.MeasureFilesSkipped: int64(report.SkippedFiles),
+						scanrun.MeasureFilesSeen: int64(report.RetainedFiles), scanrun.MeasureFilesParsed: int64(report.EvaluatedFiles),
+					})
+					result.ResultAccounting = append(result.ResultAccounting, sastResultAccounting(report, true))
 				}
 				sastRaws = report.Findings
+				result.SASTLanguageCoverage = report.Languages
+				result.SourceWarnings = append(result.SourceWarnings, sastLanguageWarnings(report.Languages)...)
 				if report.Truncated {
 					result.SourceWarnings = append(result.SourceWarnings, "static analysis incomplete or truncated; SAST findings are a lower bound")
 				}
-				if report.SkippedFiles > 0 {
-					result.SourceWarnings = append(result.SourceWarnings, fmt.Sprintf("static analysis skipped %d vendored, minified or generated file(s)", report.SkippedFiles))
+				// The summary follows the accounting verdict, not Truncated alone: an unreadable path or an
+				// unscanned file makes the row incomplete too, and the JSON row and the human line must agree.
+				// The unreadable and unscanned warnings below still name the paths and the budget separately.
+				// A complete row that reached the limit gets no warning: any source warning marks the run
+				// partial, and that row is complete. The CLI prints its line as a note instead.
+				if n := len(result.ResultAccounting); n > 0 && result.ResultAccounting[n-1].Engine == "sast" && !result.ResultAccounting[n-1].Complete {
+					result.SourceWarnings = append(result.SourceWarnings, "static analysis "+result.ResultAccounting[n-1].Summary())
+				}
+				if report.Unreadable.Total > 0 {
+					result.noteUnreadable("sast", report.Unreadable)
+				}
+				if w := report.SkippedWarning(); w != "" {
+					result.SourceWarnings = append(result.SourceWarnings, w)
 				}
 				// A file the walk reached but could not hold is a different thing from one it deliberately
 				// skipped, and it is the one that makes a clean-looking report wrong: every rule reports nothing
 				// for source that was never retained. On a 2.1 GB monorepo holding 163 MiB of source against the
 				// 64 MiB budget, most of the tree is in this state, so the count and the budget are both named.
-				if report.UnscannedFiles > 0 {
+				if n := report.UnscannedFiles - report.OversizedFiles.Total; n > 0 {
 					result.SourceWarnings = append(result.SourceWarnings, fmt.Sprintf(
 						"static analysis did not scan %d file(s): the retained-source budget of %d MiB was already full, so no rule ran over them. "+
 							"Raise SYNAPSE_SAST_SOURCE_BUDGET_BYTES to cover the tree (it trades memory for coverage)",
-						report.UnscannedFiles, report.SourceBudget>>20))
+						n, report.SourceBudget>>20))
+				}
+				if report.OversizedFiles.Total > 0 {
+					result.SourceWarnings = append(result.SourceWarnings, report.OversizedWarning())
+				}
+				// The walk stops at a fixed entry cap so a ten-million-entry build tree cannot pin the stage.
+				// Files past the cap were neither scanned nor counted, so the unscanned count above is a
+				// lower bound and the warning says so.
+				if report.EntryCapReached {
+					result.SourceWarnings = append(result.SourceWarnings, fmt.Sprintf(
+						"static analysis stopped walking the tree after %d entries, so files past that point were neither scanned nor counted "+
+							"and the unscanned-file count is a lower bound", report.EntryCap))
 				}
 			} else {
 				sastRaws, err = s.sastAnalyzer.AnalyzeSource(ctx, ws.Dir)
@@ -4313,13 +5206,16 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 			case serr != nil:
 				result.failEngine("secrets", scanrun.ReasonEngineError)
 				return result, fmt.Errorf("scan secrets: %w", serr)
-			case secretReport.Truncated:
+			case secretReport.Truncated || secretReport.Unreadable.Total > 0:
 				result.partialEngine("secrets", scanrun.ReasonTruncated, map[scanrun.EngineMeasure]int64{scanrun.MeasureFindings: int64(len(secretReport.Findings))})
 			default:
 				result.completeEngineWithCounts("secrets", map[scanrun.EngineMeasure]int64{scanrun.MeasureFindings: int64(len(secretReport.Findings))})
 			}
 			if secretReport.Truncated {
 				result.SourceWarnings = append(result.SourceWarnings, "secret scan incomplete or truncated; secret findings are a lower bound")
+			}
+			if secretReport.Unreadable.Total > 0 {
+				result.noteUnreadable("secrets", secretReport.Unreadable)
 			}
 			result.Findings = append(result.Findings, buildSecretFindings(engagementID, secretReport.Findings, now, s.minSeverity, s.includeTestSecrets)...)
 			// Git-history secret scan (opt-in): catch a secret committed then removed, which the working-tree scan
@@ -4372,18 +5268,21 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 				} else {
 					rootfsReport, rerr := s.secretScanner.ScanFiles(ctx, ws.RootFS)
 					if rerr != nil {
-						result.mergeEnginePassError("secrets", rerr)
+						result.mergeEnginePassError("secrets", rerr, nil)
 						result.SourceWarnings = append(result.SourceWarnings, "image-filesystem secret scan skipped: "+rerr.Error())
 						if errors.Is(rerr, context.Canceled) {
 							return result, rerr
 						}
-					} else if rootfsReport.Truncated {
+					} else if rootfsReport.Truncated || rootfsReport.Unreadable.Total > 0 {
 						result.mergeEnginePass("secrets", scanrun.EngineCompleted, scanrun.CoveragePartial, scanrun.ReasonTruncated, map[scanrun.EngineMeasure]int64{scanrun.MeasureFindings: int64(len(rootfsReport.Findings))})
 					} else {
 						result.mergeEnginePass("secrets", scanrun.EngineCompleted, scanrun.CoverageComplete, scanrun.ReasonNone, map[scanrun.EngineMeasure]int64{scanrun.MeasureFindings: int64(len(rootfsReport.Findings))})
 					}
 					if rootfsReport.Truncated {
 						result.SourceWarnings = append(result.SourceWarnings, "image-filesystem secret scan incomplete or truncated; secret findings are a lower bound")
+					}
+					if rootfsReport.Unreadable.Total > 0 {
+						result.noteUnreadable("image_secrets", rootfsReport.Unreadable)
 					}
 					result.Findings = append(result.Findings, buildSecretFindings(engagementID, rootfsReport.Findings, now, s.minSeverity, s.includeTestSecrets)...)
 				}
@@ -4411,6 +5310,11 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 				var misReport ports.MisconfigScanReport
 				misReport, merr = reporter.ScanConfigsReport(ctx, ws.Dir)
 				misRaws = misReport.Findings
+				result.noteIaCUnprocessed("", misReport.UnprocessedInputs)
+				if misReport.Unreadable.Total > 0 {
+					result.partialEngine("iac", scanrun.ReasonTruncated, map[scanrun.EngineMeasure]int64{scanrun.MeasureFindings: int64(len(misReport.Findings)), scanrun.MeasureUnrenderedCharts: int64(misReport.UnrenderedCharts)})
+					result.noteUnreadable("iac", misReport.Unreadable)
+				}
 				if misReport.Truncated {
 					result.partialEngine("iac", scanrun.ReasonTruncated, map[scanrun.EngineMeasure]int64{scanrun.MeasureFindings: int64(len(misReport.Findings)), scanrun.MeasureUnrenderedCharts: int64(misReport.UnrenderedCharts)})
 					result.SourceWarnings = append(result.SourceWarnings,
@@ -4424,6 +5328,36 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 						warning += ": " + strings.Join(misReport.ChartRenderReasons, "; ")
 					}
 					result.SourceWarnings = append(result.SourceWarnings, warning)
+				}
+				// A capability that could not evaluate its input leaves that input unassessed. The raw
+				// manifests behind it were still scanned, so coverage is partial rather than failed, and the
+				// difference between "nothing wrong" and "nothing applied" reaches the caller.
+				if misReport.UnassessedInputs > 0 {
+					// Keep the chart count from the branch above: updateEngine replaces counts, and a scan that
+					// left both charts and overlays unrendered must report both, as its named inputs do.
+					counts := map[scanrun.EngineMeasure]int64{scanrun.MeasureFindings: int64(len(misReport.Findings)), scanrun.MeasureFilesUnscanned: int64(misReport.UnassessedInputs)}
+					if misReport.UnrenderedCharts > 0 {
+						counts[scanrun.MeasureUnrenderedCharts] = int64(misReport.UnrenderedCharts)
+					}
+					result.partialEngine("iac", scanrun.ReasonAnalysisIncomplete, counts)
+					warning := fmt.Sprintf("%d infrastructure-as-code input(s) were NOT evaluated by the capability that owns them",
+						misReport.UnassessedInputs)
+					if len(misReport.UnassessedReasons) > 0 {
+						warning += ": " + strings.Join(misReport.UnassessedReasons, "; ")
+					}
+					result.SourceWarnings = append(result.SourceWarnings, warning)
+				}
+				// An attribute whose effective value the bounded evaluator could not establish is a place a
+				// rule read source text rather than a value, or skipped a Kubernetes field. Coverage stays complete, because the evaluation
+				// contract is documented and these are inside it, but the reader is told where it stopped.
+				if n := len(misReport.UnresolvedInputs); n > 0 {
+					shown := misReport.UnresolvedInputs
+					if len(shown) > maxUnresolvedInputsReported {
+						shown = shown[:maxUnresolvedInputsReported]
+					}
+					result.SourceWarnings = append(result.SourceWarnings, fmt.Sprintf(
+						"%d infrastructure-as-code attribute(s) did not resolve to a value, so the rules did not fully evaluate them: %s",
+						n, strings.Join(shown, "; ")))
 				}
 			} else {
 				misRaws, merr = s.misconfig.ScanConfigs(ctx, ws.Dir)
@@ -4464,15 +5398,38 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 						rootfsReport.Findings, rerr = s.misconfig.ScanConfigs(ctx, ws.RootFS)
 					}
 					counts := map[scanrun.EngineMeasure]int64{scanrun.MeasureFindings: int64(len(rootfsReport.Findings)), scanrun.MeasureUnrenderedCharts: int64(rootfsReport.UnrenderedCharts)}
+					result.noteIaCUnprocessed(ports.MisconfigScopeImageFilesystem, rootfsReport.UnprocessedInputs)
+					if rootfsReport.UnassessedInputs > 0 {
+						counts[scanrun.MeasureFilesUnscanned] = int64(rootfsReport.UnassessedInputs)
+						warning := fmt.Sprintf("%d image-filesystem infrastructure-as-code input(s) were NOT evaluated by the capability that owns them", rootfsReport.UnassessedInputs)
+						if len(rootfsReport.UnassessedReasons) > 0 {
+							warning += ": " + strings.Join(rootfsReport.UnassessedReasons, "; ")
+						}
+						result.SourceWarnings = append(result.SourceWarnings, warning)
+					}
+					if rootfsReport.Unreadable.Total > 0 {
+						result.noteUnreadable("image_iac", rootfsReport.Unreadable)
+					}
+					if n := len(rootfsReport.UnresolvedInputs); n > 0 {
+						shown := rootfsReport.UnresolvedInputs
+						if len(shown) > maxUnresolvedInputsReported {
+							shown = shown[:maxUnresolvedInputsReported]
+						}
+						result.SourceWarnings = append(result.SourceWarnings, fmt.Sprintf(
+							"%d image-filesystem infrastructure-as-code attribute(s) did not resolve to a value, so the rules did not fully evaluate them: %s",
+							n, strings.Join(shown, "; ")))
+					}
 					switch {
 					case rerr != nil:
-						result.mergeEnginePassError("iac", rerr)
+						result.mergeEnginePassError("iac", rerr, counts)
 						result.SourceWarnings = append(result.SourceWarnings, "image-filesystem misconfig scan skipped: "+rerr.Error())
 						if errors.Is(rerr, context.Canceled) {
 							return result, rerr
 						}
-					case rootfsReport.Truncated || rootfsReport.UnrenderedCharts > 0:
+					case rootfsReport.Truncated || rootfsReport.UnrenderedCharts > 0 || rootfsReport.Unreadable.Total > 0:
 						result.mergeEnginePass("iac", scanrun.EngineCompleted, scanrun.CoveragePartial, scanrun.ReasonTruncated, counts)
+					case rootfsReport.UnassessedInputs > 0:
+						result.mergeEnginePass("iac", scanrun.EngineCompleted, scanrun.CoveragePartial, scanrun.ReasonAnalysisIncomplete, counts)
 					case !hasMisconfigReport:
 						result.mergeEnginePass("iac", scanrun.EngineCompleted, scanrun.CoverageUnknown, scanrun.ReasonLegacyReporter, counts)
 					default:
@@ -4516,13 +5473,26 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 			case errors.Is(qerr, context.Canceled):
 				result.updateEngine("code_quality", scanrun.EngineCancelled, scanrun.CoverageUnknown, scanrun.ReasonCancelled, nil)
 				return result, qerr
+			case codequality.OnlyCheckFailures(qerr):
+				// A structural, complexity or bug check failed; the rule engine, duplication and every other
+				// check still produced findings, and the grades that need the failed check are qualified as
+				// failed. Keep that report and record the engine as partial instead of discarding the scan.
+				qerr = nil
+				result.partialEngine("code_quality", scanrun.ReasonEngineError, nil)
+				result.SourceWarnings = append(result.SourceWarnings, codeQualityCheckFailureWarning(report.ASTCoverage))
 			case qerr != nil:
 				result.failEngine("code_quality", scanrun.ReasonEngineError)
 				return result, fmt.Errorf("analyze code quality: %w", qerr)
-			case report.Truncated:
+			case report.Truncated || report.Unreadable.Total > 0:
 				result.partialEngine("code_quality", scanrun.ReasonTruncated, nil)
+			case codeQualityChecksMissing(report.Rating):
+				result.partialEngine("code_quality", codeQualityChecksReason(report.Rating), nil)
 			default:
 				result.completeEngine("code_quality")
+			}
+			if qerr == nil {
+				refreshedPasses = append(refreshedPasses, "code_quality")
+				report.Unreadable = result.noteUnreadable("code_quality", report.Unreadable)
 			}
 			result.CodeQuality = &report
 			result.Findings = append(result.Findings, buildCodeQualityFindings(engagementID, report.Findings, now)...)
@@ -4558,9 +5528,19 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	// (LLM Tier-1.5) reachability claims. A no-coverage/un-buildable target (e.g. non-Go, or no module
 	// cache) returns an error here – IGNORED: reachability is an enhancement, so the prior tier stands and
 	// the scan is never failed (mirrors the best-effort sbom/risk enrichers). Runs while ws.Dir still exists.
+	var use packageUse
+	if opts.scansVulnerabilities() && s.recordsImportReachability() {
+		use = s.packageUseIn(ctx, ws.Dir, result.Findings, result.Vulnerabilities, result.SBOM)
+	}
 	if opts.scansVulnerabilities() && s.reachability != nil {
-		if subs := reachabilitySubjects(result.Findings, result.Vulnerabilities); len(subs) > 0 {
-			_, _ = s.reachability.Record(ctx, engagementID, ws.Dir, subs)
+		if subs := goReachabilitySubjects(result.Findings, result.Vulnerabilities); len(subs) > 0 {
+			_, _ = s.reachability.Record(ctx, engagementID, ws.Dir, use.mark(subs))
+		}
+	}
+
+	if opts.scansVulnerabilities() && s.jsCallgraphReachability != nil {
+		if subs := jsCallgraphSubjects(result.Findings, result.Vulnerabilities); len(subs) > 0 {
+			_, _ = s.jsCallgraphReachability.Record(ctx, engagementID, ws.Dir, use.mark(subs))
 		}
 	}
 
@@ -4588,7 +5568,7 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	// IGNORED (the prior tier stands; never a false "not reachable"). Runs while ws.Dir still exists.
 	if opts.scansVulnerabilities() && s.pyReachability != nil {
 		if subs := pyReachabilitySubjects(result.Findings, result.Vulnerabilities, result.SBOM); len(subs) > 0 {
-			_, _ = s.pyReachability.Record(ctx, engagementID, ws.Dir, subs)
+			_, _ = s.pyReachability.Record(ctx, engagementID, ws.Dir, use.mark(subs))
 		}
 	}
 
@@ -4596,7 +5576,7 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	// incomplete negative is filtered by the recorder and therefore leaves the Tier-1 judgment standing.
 	if opts.scansVulnerabilities() && s.pySymbolReachability != nil {
 		if subs := pySymbolReachabilitySubjects(result.Findings, result.Vulnerabilities, result.SBOM); len(subs) > 0 {
-			_, _ = s.pySymbolReachability.Record(ctx, engagementID, ws.Dir, subs)
+			_, _ = s.pySymbolReachability.Record(ctx, engagementID, ws.Dir, use.mark(subs))
 		}
 	}
 	// Tier-2 Rust affected-symbol reachability (raise-only): raise a finding whose vulnerable crate function
@@ -4616,7 +5596,7 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 				continue
 			}
 			if subs := ecosystemReachabilitySubjects(result.Findings, result.Vulnerabilities, result.SBOM, eco.prefix); len(subs) > 0 {
-				_, _ = recorder.Record(ctx, engagementID, ws.Dir, subs)
+				_, _ = recorder.Record(ctx, engagementID, ws.Dir, use.mark(subs))
 			}
 		}
 	}
@@ -4642,7 +5622,7 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	// is IGNORED here: reachability is an enhancement, so the prior tier stands and the scan never fails.
 	if opts.scansVulnerabilities() && s.jsReachability != nil {
 		if subs := jsReachabilitySubjects(result.Findings, result.Vulnerabilities, result.SBOM); len(subs) > 0 {
-			_, _ = s.jsReachability.RecordWithSBOM(ctx, engagementID, ws.Dir, result.SBOM, subs)
+			_, _ = s.jsReachability.RecordWithSBOM(ctx, engagementID, ws.Dir, result.SBOM, use.mark(subs))
 		}
 	}
 
@@ -4652,7 +5632,7 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	// leaves both records, with the stronger one superseding.
 	if opts.scansVulnerabilities() && s.jsSymbolReachability != nil {
 		if subs := jsSymbolReachabilitySubjects(result.Findings, result.Vulnerabilities, result.SBOM); len(subs) > 0 {
-			_, _ = s.jsSymbolReachability.RecordWithSBOM(ctx, engagementID, ws.Dir, result.SBOM, subs)
+			_, _ = s.jsSymbolReachability.RecordWithSBOM(ctx, engagementID, ws.Dir, result.SBOM, use.mark(subs))
 		}
 	}
 
@@ -4834,7 +5814,7 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 		if previousData, loadErr := s.results.LatestResult(ctx, engagementID); loadErr == nil {
 			var previous ScanResult
 			if json.Unmarshal(previousData, &previous) == nil {
-				mergeCachedScanResult(result, previous, opts)
+				mergeCachedScanResult(result, previous, opts, refreshedPasses...)
 			}
 		}
 	}
@@ -4854,9 +5834,26 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 	if err != nil {
 		return nil, err
 	}
-	assessmentRunID, err := s.persistAssessmentScanRun(ctx, engagementID, evidenceID, now, req, assessmentResult, "")
+	result.ScanID = evidenceRef.String()
+	// An async redelivery after an interruption can find the run this job already
+	// sealed under its job ID. Reuse it only when it verifies against this delivery,
+	// then republish the steps below. A synchronous scan has no job ID and
+	// always persists a fresh run.
+	resumed, err := s.resumeSealedAssessmentScanRun(ctx, scanPipelineRecovery, engagementID, evidenceID, now, req, assessmentResult, "")
 	if err != nil {
 		return nil, err
+	}
+	if resumed && s.scans != nil && snap.InventoryAdmission.Generation <= 0 {
+		// SaveScan replays the first delivery's SBOM snapshot by the generation
+		// StartScan admitted and the payload carries. Without one it admits a fresh
+		// generation and writes a second snapshot, so such a payload cannot resume.
+		return nil, fmt.Errorf("%w: run %s: the delivery has no admitted inventory generation: %w", shared.ErrConflict, evidenceID, scanPipelineRecovery.refused)
+	}
+	assessmentRunID := evidenceID
+	if !resumed {
+		if assessmentRunID, err = s.persistAssessmentScanRun(ctx, engagementID, evidenceID, now, req, assessmentResult, ""); err != nil {
+			return nil, err
+		}
 	}
 
 	ctx = s.ownershipFindingContext(ctx, ownershipSource, ws.Dir, result)
@@ -4899,8 +5896,11 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 		}
 		// A rescan's Upsert reset these findings to open; re-apply the engagement's persisted imported VEX
 		// so a prior not_affected/fixed decision survives the rescan (#1064). Best-effort and safe: a failure
-		// leaves findings un-suppressed.
-		s.reapplyPersistedVEX(ctx, engagementID)
+		// leaves findings un-suppressed. A resumed delivery skips it: the first delivery
+		// already applied them, and applying again would undo an operator edit made since.
+		if !resumed {
+			s.reapplyPersistedVEX(ctx, engagementID)
+		}
 	}
 	if s.aiReviews != nil {
 		if err := s.aiReviews.RecordScan(ctx, engagementID, evidenceRef, result.Findings, result.AITriage); err != nil {
@@ -4908,8 +5908,10 @@ func (s *Service) runPipeline(ctx context.Context, actor string, engagementID sh
 		}
 	}
 	// Cache the full result so the UI can re-display it after a reload (best-effort;
-	// a cache-write failure must not fail an otherwise-successful scan).
-	if s.results != nil {
+	// a cache-write failure must not fail an otherwise-successful scan). A resumed
+	// delivery skips the cache: a scan that started after it may already have
+	// written a newer result, and the conditional write is bound to imported SBOMs.
+	if s.results != nil && !resumed {
 		if data, mErr := json.Marshal(result); mErr == nil {
 			_ = s.results.SaveResult(ctx, engagementID, data)
 		}
@@ -4961,17 +5963,33 @@ func (s *Service) captureProjectComparison(ctx context.Context, engagementID sha
 		result.Comparison = projectanalysis.Comparison{Reason: projectanalysis.UnavailableNoComparableBase}
 		return
 	}
+	inventory := map[string]struct{}{}
+	if result.CodeQuality != nil {
+		for _, file := range result.CodeQuality.Inventory.Files {
+			inventory[file.Path] = struct{}{}
+		}
+	}
+	measured := func(path string) bool { _, found := inventory[path]; return found }
 	baseFiles := make(map[string][]byte)
-	for _, change := range changes {
-		if change.OldPath == "" || change.Binary || change.Status == projectanalysis.FileStatusAdded {
+	for i, change := range changes {
+		const submodule = "160000"
+		var data []byte
+		if change.OldPath != "" && sourcepolicy.RetainPath(change.OldPath) && !change.Binary && change.ModeOld != submodule {
+			data, err = s.comparisonSource.FileAtRevision(ctx, sourceDir, result.Comparison.MergeBase, change.OldPath)
+			if err != nil {
+				result.Comparison = projectanalysis.Comparison{Reason: projectanalysis.UnavailableCaptureFailed}
+				return
+			}
+			change.BaseMeasured = s.comparisonSource.IsCodeFile(change.OldPath, data)
+		}
+		if !projectanalysis.ChangeShown(change, measured) {
+			changes[i] = change.WithoutText()
 			continue
 		}
-		data, err := s.comparisonSource.FileAtRevision(ctx, sourceDir, result.Comparison.MergeBase, change.OldPath)
-		if err != nil {
-			result.Comparison = projectanalysis.Comparison{Reason: projectanalysis.UnavailableCaptureFailed}
-			return
+		changes[i] = change
+		if data != nil {
+			baseFiles[change.OldPath] = data
 		}
-		baseFiles[change.OldPath] = data
 	}
 	engagement, err := s.engagements.GetByID(ctx, engagementID)
 	if err != nil || engagement.ProjectID.IsZero() || strings.TrimSpace(analysisID) == "" {
@@ -4980,11 +5998,12 @@ func (s *Service) captureProjectComparison(ctx context.Context, engagementID sha
 	}
 	manifest, err := s.sourceArtifacts.CaptureBase(ctx, engagement.TenantID, engagement.ProjectID, analysisID, baseFiles)
 	if err != nil {
-		s.logger().Warn("project source snapshot unavailable", "analysis_id", analysisID, "stage", "base", "reason", projectanalysis.UnavailableCaptureFailed)
+		s.logger().Warn("project source snapshot unavailable", "analysis_id", analysisID, "stage", "base", "reason", projectanalysis.UnavailableCaptureFailed, "cause", sourceCaptureCause(err))
 		result.Comparison = projectanalysis.Comparison{Reason: projectanalysis.UnavailableCaptureFailed}
 		return
 	}
 	result.FileChanges, result.Comparison.BaseManifest = changes, manifest
+	result.LiteralDiffPaths = true
 }
 
 func comparisonFromWorkspace(req ports.AcquireRequest, ws *ports.Workspace) projectanalysis.Comparison {
@@ -4995,6 +6014,28 @@ func comparisonFromWorkspace(req ports.AcquireRequest, ws *ports.Workspace) proj
 		return projectanalysis.Comparison{Reason: projectanalysis.UnavailableNoComparableBase}
 	}
 	return projectanalysis.Comparison{Available: true, BaseRef: req.BaseRef, BaseCommit: ws.BaseCommit, MergeBase: ws.MergeBase}
+}
+
+// sourceCaptureCause names the class of a capture error for the log. The error text itself can carry
+// workspace paths, so only the matching domain sentinel, or the context's end, is logged.
+func sourceCaptureCause(err error) string {
+	for _, known := range []struct {
+		err   error
+		cause string
+	}{
+		{context.Canceled, "canceled"},
+		{context.DeadlineExceeded, "deadline"},
+		{projectanalysis.ErrSourceTransient, "transient"},
+		{projectanalysis.ErrSourceLimit, "limit"},
+		{projectanalysis.ErrSourceUnsupported, "unsupported"},
+		{projectanalysis.ErrSourceIntegrity, "integrity"},
+		{shared.ErrConflict, "conflict"},
+	} {
+		if errors.Is(err, known.err) {
+			return known.cause
+		}
+	}
+	return "other"
 }
 
 func (s *Service) captureProjectSource(ctx context.Context, engagementID shared.ID, analysisID, sourceDir string, result *ScanResult) {
@@ -5016,7 +6057,7 @@ func (s *Service) captureProjectSource(ctx context.Context, engagementID shared.
 	}
 	capture, err := s.sourceArtifacts.Capture(ctx, engagement.TenantID, engagement.ProjectID, analysisID, sourceDir)
 	if err != nil {
-		s.logger().Warn("project source snapshot unavailable", "analysis_id", analysisID, "stage", "head", "reason", projectanalysis.UnavailableCaptureFailed)
+		s.logger().Warn("project source snapshot unavailable", "analysis_id", analysisID, "stage", "head", "reason", projectanalysis.UnavailableCaptureFailed, "cause", sourceCaptureCause(err))
 		capture = projectanalysis.SourceCapture{Capabilities: unavailableSourceCapabilities(projectanalysis.UnavailableCaptureFailed)}
 	}
 	result.SourceCapture = &capture
@@ -5029,7 +6070,7 @@ func unavailableSourceCapabilities(reason projectanalysis.UnavailableReason) pro
 	}
 }
 
-func mergeCachedScanResult(current *ScanResult, previous ScanResult, opts ScanOptions) {
+func mergeCachedScanResult(current *ScanResult, previous ScanResult, opts ScanOptions, refreshedPasses ...string) {
 	if current == nil || opts.Mode == ScanModeFull {
 		return
 	}
@@ -5043,9 +6084,34 @@ func mergeCachedScanResult(current *ScanResult, previous ScanResult, opts ScanOp
 		current.Manifest = previous.Manifest
 		current.Manifest.SourcePackage = source
 		current.RiskMatches = previous.RiskMatches
+		current.RiskUnavailable = previous.RiskUnavailable
 		current.Findings = mergeFindingsByKind(previous.Findings, current.Findings, true)
 		current.AnalysisCoverage = cloneAnalysisCoverage(previous.AnalysisCoverage)
 		preservedVulnerabilities = len(previous.Vulnerabilities) > 0 || hasFindingKind(previous.Findings, false)
+		if preservedVulnerabilities || len(previous.SASTLanguageCoverage) > 0 {
+			current.SASTLanguageCoverage = cloneSASTLanguageCoverage(previous.SASTLanguageCoverage)
+		}
+		if preservedVulnerabilities || len(previous.ResultAccounting) > 0 {
+			current.ResultAccounting = append([]ResultAccounting(nil), previous.ResultAccounting...)
+		}
+		// Without findings, carry only stored warnings that match a coverage row or an
+		// incomplete accounting row. The broader annotation merge would also restore unrelated warnings.
+		if !preservedVulnerabilities {
+			for _, warning := range sastLanguageWarnings(previous.SASTLanguageCoverage) {
+				if slices.Contains(previous.SourceWarnings, warning) {
+					appendSourceWarningOnce(current, warning)
+				}
+			}
+			for _, row := range current.ResultAccounting {
+				if row.Engine != "sast" || row.Complete {
+					continue
+				}
+				warning := "static analysis " + row.Summary()
+				if slices.Contains(previous.SourceWarnings, warning) {
+					appendSourceWarningOnce(current, warning)
+				}
+			}
+		}
 		preserved = preservedVulnerabilities
 	}
 	if !opts.scansLicenses() {
@@ -5064,7 +6130,7 @@ func mergeCachedScanResult(current *ScanResult, previous ScanResult, opts ScanOp
 	current.IncludesPreviousResults = true
 	current.ScanMode = ScanModeFull
 	current.refreshEngineCoverage()
-	mergeCachedAnnotations(current, previous, preservedVulnerabilities)
+	mergeCachedAnnotations(current, previous, preservedVulnerabilities, refreshedPasses)
 }
 
 // engineOutcomePlan records the capabilities selected for this execution before
@@ -5124,12 +6190,28 @@ func (s *Service) engineOutcomePlan(opts ScanOptions, imported, sourceApplicable
 	addRequested("code_quality", opts.CodeQuality, s.codeQuality != nil, sourceApplicable)
 	_, historySupported := s.secretScanner.(ports.SecretHistoryScanner)
 	addRequested("secret_history", opts.scansVulnerabilities() && s.secretHistory, historySupported, sourceApplicable)
-	// Semantic engines stay optional until configured, then become selected
-	// security work whose absence or truncation affects coverage.
-	addRequested("taint_go", opts.scansVulnerabilities() && s.taint != nil, s.taint != nil, sourceApplicable)
-	addRequested("taint_python", opts.scansVulnerabilities() && s.pythonTaint != nil, s.pythonTaint != nil, sourceApplicable)
-	addRequested("taint_javascript", opts.scansVulnerabilities() && s.jsTaint != nil, s.jsTaint != nil, sourceApplicable)
-	addRequested("taint_java", opts.scansVulnerabilities() && s.javaTaint != nil, s.javaTaint != nil, sourceApplicable)
+	// Semantic engines are selected by the operator, not by whether this process managed to build their
+	// adapter. A selected engine that could not be built reports unavailable, and one this entry point does
+	// not support at all reports not applicable with its reason. Neither becomes a silent not_selected.
+	addSemantic := func(engine string, pick func(TaintSelection) bool, adapter ports.TaintScanner) {
+		selected, supported := s.taintSelected(adapter != nil, pick)
+		switch {
+		case !sourceApplicable:
+			add(engine, false, false)
+		case !opts.scansVulnerabilities() || !selected:
+			add(engine, false, true)
+		case !supported:
+			plan = append(plan, scanrun.EngineOutcome{Engine: engine, Required: false, Execution: scanrun.EngineNotRun, Coverage: scanrun.CoverageNotApplicable, Reason: scanrun.ReasonNotApplicable})
+		case adapter == nil:
+			plan = append(plan, scanrun.EngineOutcome{Engine: engine, Required: true, Execution: scanrun.EngineNotRun, Coverage: scanrun.CoverageUnknown, Reason: scanrun.ReasonUnavailable})
+		default:
+			add(engine, true, true)
+		}
+	}
+	addSemantic("taint_go", func(t TaintSelection) bool { return t.Go }, s.taint)
+	addSemantic("taint_python", func(t TaintSelection) bool { return t.Python }, s.pythonTaint)
+	addSemantic("taint_javascript", func(t TaintSelection) bool { return t.JavaScript }, s.jsTaint)
+	addSemantic("taint_java", func(t TaintSelection) bool { return t.Java }, s.javaTaint)
 	return plan
 }
 
@@ -5216,7 +6298,7 @@ func (r *ScanResult) mergeEnginePass(engine string, execution scanrun.EngineExec
 	r.updateEngine(engine, execution, coverage, reason, combined)
 }
 
-func (r *ScanResult) mergeEnginePassError(engine string, err error) {
+func (r *ScanResult) mergeEnginePassError(engine string, err error, counts map[scanrun.EngineMeasure]int64) {
 	execution, reason := scanrun.EngineFailed, scanrun.ReasonEngineError
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -5224,7 +6306,7 @@ func (r *ScanResult) mergeEnginePassError(engine string, err error) {
 	case budgetExpired(err):
 		execution, reason = scanrun.EngineTimedOut, scanrun.ReasonDeadlineExceeded
 	}
-	r.mergeEnginePass(engine, execution, scanrun.CoveragePartial, reason, nil)
+	r.mergeEnginePass(engine, execution, scanrun.CoveragePartial, reason, counts)
 }
 
 func (r *ScanResult) completeEngine(engine string) {
@@ -5458,6 +6540,8 @@ type scanPublicationValues struct {
 
 func (c scanPublicationValues) Value(key any) any { return c.values.Value(key) }
 
+const scanPublicationTimeout = 10 * time.Second
+
 // scanPublicationContext ends the service-owned execution budget at the persistence
 // boundary. Its bounded publication window cannot revive caller cancellation.
 func scanPublicationContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
@@ -5472,7 +6556,7 @@ func scanPublicationContext(ctx context.Context) (context.Context, context.Cance
 	if err := parent.Err(); err != nil {
 		return ctx, noop, err
 	}
-	publication, cancel := context.WithTimeout(scanPublicationValues{Context: parent, values: ctx}, 10*time.Second)
+	publication, cancel := context.WithTimeout(scanPublicationValues{Context: parent, values: ctx}, scanPublicationTimeout)
 	return publication, cancel, nil
 }
 
@@ -5511,7 +6595,19 @@ func cloneAnalysisCoverage(items []ports.AnalysisCoverage) []ports.AnalysisCover
 	return out
 }
 
-func mergeCachedAnnotations(current *ScanResult, previous ScanResult, preservePrevious bool) {
+func cloneSASTLanguageCoverage(rows []ports.SASTLanguageCoverage) []ports.SASTLanguageCoverage {
+	if len(rows) == 0 {
+		return nil
+	}
+	out := append([]ports.SASTLanguageCoverage(nil), rows...)
+	for i := range out {
+		out[i].AvailableProperties = append([]string(nil), out[i].AvailableProperties...)
+		out[i].Properties = append([]string(nil), out[i].Properties...)
+	}
+	return out
+}
+
+func mergeCachedAnnotations(current *ScanResult, previous ScanResult, preservePrevious bool, refreshedPasses []string) {
 	keys := make(map[string]struct{}, len(current.Findings))
 	for _, item := range current.Findings {
 		keys[item.DedupKey] = struct{}{}
@@ -5525,7 +6621,13 @@ func mergeCachedAnnotations(current *ScanResult, previous ScanResult, preservePr
 		current.AITriageBudget = previous.AITriageBudget
 	}
 	if preservePrevious {
-		current.SourceWarnings = mergeStrings(current.SourceWarnings, previous.SourceWarnings)
+		priorWarnings := slices.DeleteFunc(slices.Clone(previous.SourceWarnings), generatedUnreadableWarning)
+		current.SourceWarnings = mergeStrings(current.SourceWarnings, priorWarnings)
+		for _, gap := range previous.storedUnreadableCoverage() {
+			if !slices.Contains(refreshedPasses, gap.Pass) && !hasUnreadablePass(current.UnreadableCoverage, gap.Pass) {
+				current.noteUnreadable(gap.Pass, gap.UnreadablePaths)
+			}
+		}
 		current.ExpiredSuppressions = mergeStrings(current.ExpiredSuppressions, previous.ExpiredSuppressions)
 		current.MalformedSuppressions = mergeStrings(current.MalformedSuppressions, previous.MalformedSuppressions)
 	}
@@ -5752,10 +6854,13 @@ func classifyVulns(doc *sbom.SBOM, vulns []vulnerability.Vulnerability) {
 	reachByCV := make(map[string]string, len(doc.Components))
 	for _, c := range doc.Components {
 		if c.FirstParty {
-			firstParty[c.Name] = true
+			firstParty[c.Name+"\x00"+c.Version] = true
 		}
 		if c.Scope != "" {
-			scopeByCV[c.Name+"\x00"+c.Version] = c.Scope
+			// Components that share a name and version (two PURL spellings of one package) are one match for a
+			// vulnerability; their order in the SBOM must not decide its scope.
+			key := c.Name + "\x00" + c.Version
+			scopeByCV[key] = sbom.MergeScope(scopeByCV[key], c.Scope)
 		}
 		if c.Reachability != "" {
 			reachByCV[c.Name+"\x00"+c.Version] = c.Reachability
@@ -5769,9 +6874,11 @@ func classifyVulns(doc *sbom.SBOM, vulns []vulnerability.Vulnerability) {
 	prodReach := sbom.ProductionReachable(doc.Dependencies)
 	graphProdReachByCV := make(map[string]*bool, len(doc.Components))
 	for _, c := range doc.Components {
-		if r, ok := prodReach[sbom.ComponentID(c.Name, c.Version, c.PURL)]; ok {
-			reachable := r
-			graphProdReachByCV[c.Name+"\x00"+c.Version] = &reachable
+		if r, ok := prodReach[c.DependencyID()]; ok {
+			key := c.Name + "\x00" + c.Version
+			if existing := graphProdReachByCV[key]; existing == nil || r {
+				graphProdReachByCV[key] = new(r)
+			}
 		}
 	}
 	for i := range vulns {
@@ -5796,7 +6903,7 @@ func classifyVulns(doc *sbom.SBOM, vulns []vulnerability.Vulnerability) {
 				v.FixState = "unknown"
 			}
 		}
-		if firstParty[v.Component] {
+		if firstParty[v.Component+"\x00"+v.Version] {
 			v.FirstParty = true
 		}
 		v.Scope = scopeByCV[v.Component+"\x00"+v.Version]
@@ -5826,29 +6933,24 @@ func attachDependencyPaths(doc *sbom.SBOM, vulns []vulnerability.Vulnerability) 
 		return
 	}
 	idByNV := make(map[string]string, len(doc.Components))
-	componentIDs := make(map[string]bool, len(doc.Components))
 	for _, c := range doc.Components {
-		id := sbom.ComponentID(c.Name, c.Version, c.PURL)
-		idByNV[c.Name+"@"+c.Version] = id
-		componentIDs[id] = true
+		idByNV[c.Name+"@"+c.Version] = sbom.ComponentID(c.Name, c.Version, c.PURL)
 	}
+	// A parser can split one package version into several graph nodes; the facts combine every copy and
+	// name each node by its package. One index serves every finding: the reverse edges are read once, and
+	// each finding walks only the ancestors of its own component.
+	graph := sbom.NewPackageGraph(doc.Components)
+	index := sbom.NewDependencyIndex(doc.Dependencies)
 	for i := range vulns {
 		id := idByNV[vulns[i].Component+"@"+vulns[i].Version]
 		if id == "" {
 			continue
 		}
-		path := sbom.PathToRoot(doc.Dependencies, id)
-		vulns[i].Path = path
-		vulns[i].Direct = sbom.IsDirect(doc.Dependencies, componentIDs, id) // no COMPONENT depends on it: the one canonical rule
-		// The complete set of direct deps that introduce this component (Path is only one of them), so
-		// remediation lists every parent to bump for a transitive vuln reachable through several. Computed
-		// via the remediation solver (D3.8), the single source of truth for the minimal-upgrade set that
-		// also feeds each finding's DirectBumps; ok=false (not in graph / cycle-only) leaves it empty.
-		if plan, ok := remediation.Solve(doc.Dependencies, id, vulns[i].FixedVersion); ok {
-			vulns[i].Introducers = plan.DirectBumps
-		} else {
-			vulns[i].Introducers = nil // absent / cycle-only: no clean bump set (mirrors the prior unconditional assign; never a stale value)
-		}
+		// Direct: no COMPONENT depends on it, the one canonical rule. Introducers: the complete set of direct
+		// deps that introduce this component (Path is only one of them), so remediation lists every parent to
+		// bump for a transitive vuln reachable through several, combined across split copies, empty
+		// when the component is absent or only in a cycle.
+		vulns[i].Path, vulns[i].Direct, vulns[i].Introducers = graph.ReachIndexed(index, id)
 	}
 }
 
@@ -5856,10 +6958,32 @@ func attachDependencyPaths(doc *sbom.SBOM, vulns []vulnerability.Vulnerability) 
 // A scan of source WITHOUT a lockfile leaves versions unresolved, so a low/zero
 // vulnerability count must not be read as "clean" – never silently
 // under-report (a trust signal).
+// resolvedTreeSuffix marks a resolving source the scan produced itself by resolving a lockfile-less
+// manifest (npm-resolved-tree, pypi-resolved-tree, ...), as opposed to a lockfile it read.
+const resolvedTreeSuffix = "-resolved-tree"
+
 func computeCompleteness(doc *sbom.SBOM, lockfiles, unresolvedEco []string) ports.Completeness {
-	total := len(doc.Components)
+	total := 0
 	resolved, osPkgs, appTotal, appResolved := 0, 0, 0, 0
+	// Go build metadata (debug/buildinfo) embedded in an executable lists every module linked into that
+	// binary with the exact version it was built from. For those modules it answers what dependency
+	// resolution asks, which versions shipped, as authoritatively as a lockfile, and it does so whether
+	// or not the image also carries an OS package database. It records no requirement edges, so it
+	// supports versions, not the graph; the notice below says so when the graph is absent.
+	goBuild, goBuildOutsideGraph := 0, 0
+	// uncoveredApp counts, by PURL type, the application components Go build metadata does not vouch
+	// for. Beside a Go binary a lockfile counts only when it resolves each of these ecosystems.
+	uncoveredApp := map[string]int{}
+	linked := dependencyGraphNodes(doc.Dependencies)
 	for _, c := range doc.Components {
+		// A GitHub Action a workflow uses is pinned by tag or commit, not by a lockfile, and a SHA pin is
+		// the safest form there is. Counting it here marked a fully locked repository incomplete because its
+		// workflows pin actions by SHA (#1665). Actions are reported; they do not measure dependency
+		// resolution.
+		if strings.HasPrefix(c.PURL, "pkg:githubactions/") {
+			continue
+		}
+		total++
 		pinned := isPinnedVersion(c.Version)
 		if pinned {
 			resolved++
@@ -5872,6 +6996,14 @@ func computeCompleteness(doc *sbom.SBOM, lockfiles, unresolvedEco []string) port
 		if pinned {
 			appResolved++
 		}
+		if pinned && len(c.GoBinaryOccurrences) > 0 {
+			goBuild++
+			if !linked[c.DependencyID()] {
+				goBuildOutsideGraph++
+			}
+			continue
+		}
+		uncoveredApp[purlType(c.PURL)]++
 	}
 	c := ports.Completeness{Lockfiles: lockfiles, ComponentsTotal: total, ComponentsResolved: resolved}
 	// Confidence is judged on the APPLICATION (non-OS) components ONLY. OS packages are read
@@ -5887,18 +7019,52 @@ func computeCompleteness(doc *sbom.SBOM, lockfiles, unresolvedEco []string) port
 	// the resolving source so the scan is not mislabeled "INCOMPLETE – provide a lockfile"
 	// (nonsensical for a container).
 	osScan := osPkgs > 0
-	if osScan { // osPackageDB is synthetic – produced only here, so no need to dedup against lockfiles
-		c.Lockfiles = append(append([]string{}, lockfiles...), osPackageDB)
+	// Both sources are synthetic, produced only here, so there is nothing to dedup against lockfiles.
+	if goBuild > 0 {
+		c.Lockfiles = append(append([]string{}, c.Lockfiles...), goBuildMetadata)
 	}
-	// Confident when a resolving source exists (a manifest lockfile, or the OS DB), the APP
-	// components are well-resolved, and no app build system is left unresolved (Gradle/Maven
-	// without a lockfile under-reports that ecosystem's transitive tree – honesty fix).
-	c.Confident = (len(lockfiles) > 0 || osScan) && appRatio >= 0.8 && len(unresolvedEco) == 0
+	if osScan {
+		c.Lockfiles = append(append([]string{}, c.Lockfiles...), osPackageDB)
+	}
+	// Go build metadata vouches only for the modules it records. It makes the scan's resolving source
+	// only when every application component carries it; a pinned PyPI or npm component beside a Go
+	// binary still needs its own lockfile, so one ecosystem's evidence never stands in for another's.
+	goBuildCoversApp := goBuild > 0 && goBuild == appTotal
+	// The OS package database records installed OS packages only. Beside Go build metadata that leaves an
+	// application component uncovered, it must not stand in for that component: an npm or PyPI component
+	// next to a Go binary needs its own evidence whether or not the image also has a dpkg database. Without
+	// Go build metadata the OS database keeps its existing role for container scans.
+	osResolvesApp := osScan && (goBuild == 0 || goBuildCoversApp)
+	// The same rule binds a manifest lockfile. Without Go build metadata any lockfile keeps its existing
+	// role. Beside it, a go.sum resolves Go modules and says nothing about an npm component, so the
+	// lockfiles present must resolve every ecosystem the build metadata leaves uncovered.
+	missingEco, missingComponents := lockfileMissingEcosystems(lockfiles, uncoveredApp)
+	lockfileResolvesApp := len(lockfiles) > 0 && (goBuild == 0 || goBuildCoversApp || len(missingEco) == 0)
+	// Confident when a resolving source exists (a manifest lockfile for the application ecosystems, the
+	// OS DB, or Go build metadata for every application component), the APP components are
+	// well-resolved, and no app build system is left unresolved (Gradle/Maven without a lockfile
+	// under-reports that ecosystem's transitive tree – honesty fix).
+	c.Confident = (lockfileResolvesApp || osResolvesApp || goBuildCoversApp) && appRatio >= 0.8 && len(unresolvedEco) == 0
+	for _, source := range lockfiles {
+		if eco, ok := strings.CutSuffix(source, resolvedTreeSuffix); ok {
+			c.ResolvedAtScan = append(c.ResolvedAtScan, eco)
+		}
+	}
 	switch {
 	case len(unresolvedEco) > 0:
 		c.Warning = fmt.Sprintf("Unresolved build system(s) present: %s. Their dependencies are NOT fully captured "+
 			"(the transitive tree wasn't resolved from source), so this result is INCOMPLETE – a low finding count does NOT mean clean. %s",
 			strings.Join(unresolvedEco, ", "), unresolvedRemediation(unresolvedEco))
+		// Beside a lone bun.lockb the npm resolver supplies the versions. The reader has to know those are
+		// npm's resolution today, not what the unread lockfile pinned.
+		if len(c.ResolvedAtScan) > 0 {
+			c.Warning += " " + resolvedAtScanNotice(c.ResolvedAtScan)
+		}
+	case c.Confident && len(c.ResolvedAtScan) > 0:
+		// The versions are pinned, so the result is confident about what it scanned. What it scanned is
+		// today's resolution of the manifest's ranges, which a reader must not take for the shipped build
+		// (#1665).
+		c.Warning = resolvedAtScanNotice(c.ResolvedAtScan)
 	case c.Confident:
 	case total == 0:
 		// Two different situations reach zero components, and the message used to assert only the first.
@@ -5917,10 +7083,112 @@ func computeCompleteness(doc *sbom.SBOM, lockfiles, unresolvedEco []string) port
 		c.Warning = fmt.Sprintf("No application lockfile found; only %d of %d application components have pinned versions. "+
 			"Those dependencies are unresolved, so this result is INCOMPLETE for the application – a low vulnerability count does "+
 			"NOT mean clean. Provide a lockfile (package-lock.json, yarn.lock, Gemfile.lock, poetry.lock, go.sum, ...) for a complete scan.", appResolved, appTotal)
+	case goBuild > 0 && len(lockfiles) > 0 && !lockfileResolvesApp:
+		// A lockfile is present but records a different ecosystem. Saying "no lockfile" would be false;
+		// naming the ecosystem without one tells the operator which file is missing.
+		c.Warning = fmt.Sprintf("%d application component(s) beside the Go build metadata belong to %s, and no lockfile "+
+			"present records that ecosystem (found: %s), so dependencies they pull in may be under-reported.",
+			missingComponents, strings.Join(missingEco, ", "), strings.Join(lockfiles, ", "))
+	case resolved == total:
+		// Every version is pinned, so none is unresolved. What is missing is a record of how the
+		// application components were resolved, which is what an operator has to supply.
+		c.Warning = fmt.Sprintf("All %d components have pinned versions, but no lockfile, package database or build "+
+			"metadata records how the %d application component(s) were resolved, so dependencies they pull in may be "+
+			"under-reported.", total, appTotal-goBuild)
 	default:
 		c.Warning = fmt.Sprintf("Only %d of %d components have pinned versions; some dependencies are unresolved and may be under-reported.", resolved, total)
 	}
+	if c.Confident && goBuildOutsideGraph > 0 {
+		c.Warning = strings.TrimSpace(c.Warning + " " + goBuildGraphNotice(goBuildOutsideGraph))
+	}
 	return c
+}
+
+// goBuildMetadata is the synthetic resolving source recorded when Go build metadata embedded in a
+// scanned executable supplied module versions.
+const goBuildMetadata = "go-build-metadata"
+
+// lockfileEcosystem returns the PURL type a resolving source covers: a recognised lockfile basename,
+// a synthetic resolver marker, or "<ecosystem>-resolved-tree". It returns "" when the source is not
+// known, so an unknown source never vouches for a component.
+func lockfileEcosystem(source string) string {
+	name := strings.ToLower(strings.TrimSpace(source))
+	switch name {
+	case "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock":
+		return "npm"
+	case "gemfile.lock":
+		return "gem"
+	case "poetry.lock", "pipfile.lock", "uv.lock":
+		return "pypi"
+	case "go.sum":
+		return "golang"
+	case "cargo.lock":
+		return "cargo"
+	case "composer.lock":
+		return "composer"
+	case "gradle.lockfile", "maven-dependency-tree", "gradle-dependency-tree", "maven-local-repository":
+		return "maven"
+	}
+	eco, ok := strings.CutSuffix(name, resolvedTreeSuffix)
+	if !ok || eco == "" {
+		return ""
+	}
+	// Resolver ecosystem names match their PURL type except these two.
+	switch eco {
+	case "rubygems":
+		return "gem"
+	case "go":
+		return "golang"
+	}
+	return eco
+}
+
+// lockfileMissingEcosystems returns, sorted, the ecosystems in want that no source in lockfiles
+// resolves, and how many components they hold. A component with no PURL type is reported as
+// "unknown"; no lockfile resolves it.
+func lockfileMissingEcosystems(lockfiles []string, want map[string]int) ([]string, int) {
+	have := make(map[string]bool, len(lockfiles))
+	for _, source := range lockfiles {
+		if eco := lockfileEcosystem(source); eco != "" {
+			have[eco] = true
+		}
+	}
+	var missing []string
+	components := 0
+	for eco, count := range want {
+		if have[eco] {
+			continue
+		}
+		components += count
+		if eco == "" {
+			eco = "unknown"
+		}
+		missing = append(missing, eco)
+	}
+	sort.Strings(missing)
+	return missing, components
+}
+
+// goBuildGraphNotice says what Go build metadata does not record: which module requires which.
+func goBuildGraphNotice(modules int) string {
+	return fmt.Sprintf("Versions for %d Go module(s) come from build metadata embedded in the scanned executables. "+
+		"It records each linked module and its exact version, not which module requires which, so dependency "+
+		"paths for those modules are not reported.", modules)
+}
+
+// dependencyGraphNodes returns every graph node that appears in an edge, as parent or child.
+func dependencyGraphNodes(deps []sbom.Dependency) map[string]bool {
+	nodes := make(map[string]bool)
+	for _, d := range deps {
+		if len(d.DependsOn) == 0 {
+			continue
+		}
+		nodes[d.Ref] = true
+		for _, child := range d.DependsOn {
+			nodes[child] = true
+		}
+	}
+	return nodes
 }
 
 // osPackageDB is the synthetic "resolving source" recorded for a container/OS scan, where the
@@ -6023,6 +7291,14 @@ func removeEcosystem(unresolvedEco []string, name string) []string {
 	return out
 }
 
+// resolvedAtScanNotice says that the versions of the named ecosystems came from resolving manifest
+// ranges during the scan rather than from a committed lockfile.
+func resolvedAtScanNotice(ecosystems []string) string {
+	return fmt.Sprintf("Versions for %s were resolved at scan time from the manifest's version ranges, not read "+
+		"from a committed lockfile. They describe what those ranges resolve to today, which may differ from what was "+
+		"built and shipped. Commit a lockfile for a reproducible result.", strings.Join(ecosystems, ", "))
+}
+
 // unresolvedRemediation gives ECOSYSTEM-ACCURATE guidance for turning an incomplete scan into a
 // complete one. Maven has no lockfile, so the generic "write a lockfile" advice (correct for Gradle)
 // misleads a Maven user – the fix there is to scan a built artifact or resolve the tree first. This is
@@ -6037,12 +7313,22 @@ func unresolvedRemediation(unresolvedEco []string) string {
 		return false
 	}
 	var tips []string
+	if has("go") {
+		tips = append(tips, "Go – enable the Go module graph resolver with a local toolchain and a populated module cache")
+	}
 	if has("maven") {
 		tips = append(tips, "Maven has no lockfile – scan a BUILT artifact (`mvn package`, then scan the produced JAR or `target/`), "+
 			"or resolve the tree first (`mvn dependency:copy-dependencies -DoutputDirectory=target/deps`) and scan that directory")
 	}
 	if has("gradle") {
 		tips = append(tips, "Gradle – generate a lockfile (`gradle dependencies --write-locks`) then re-scan")
+	}
+	if has("bun") {
+		// The acquirer reports bun only for a bun.lockb that no bun.lock covers, beside it or at the root of
+		// a workspace listing its directory. Bun has written the text lockfile by default since 1.2; this
+		// flag writes it from an older project's binary one.
+		tips = append(tips, "Bun – bun.lockb is Bun's binary lockfile, which Synapse cannot read; write the text lockfile "+
+			"with `bun install --save-text-lockfile`, commit bun.lock, or delete a leftover bun.lockb in a workspace member, then re-scan")
 	}
 	if len(tips) == 0 {
 		tips = append(tips, "provide a resolved lockfile or a built artifact, then re-scan")
@@ -6062,12 +7348,19 @@ func unresolvedRemediation(unresolvedEco []string) string {
 // internally), one with no Location, one whose Location is not under the rootfs, or one whose file is unmapped
 // is left unchanged, so this only fills the gap the owned path leaves and never overrides a stronger source.
 func stampOwnedLayerIDs(ws *ports.Workspace, doc *sbom.SBOM) {
-	if ws == nil || doc == nil || ws.RootFS == "" || len(ws.RootFSLayers) == 0 {
+	if ws == nil || doc == nil || ws.RootFS == "" {
 		return
+	}
+	if ws.Image != nil && doc.TargetRef == ws.Dir {
+		doc.TargetRef = ws.Image.Reference
 	}
 	prefix := ws.RootFS + string(os.PathSeparator)
 	for i := range doc.Components {
 		c := &doc.Components[i]
+		if len(c.GoBinaryOccurrences) > 0 {
+			stampGoBinaryLocations(c, prefix, ws.RootFSLayers)
+			continue
+		}
 		if c.LayerID != "" || c.Location == "" || !strings.HasPrefix(c.Location, prefix) {
 			continue
 		}
@@ -6075,6 +7368,46 @@ func stampOwnedLayerIDs(ws *ports.Workspace, doc *sbom.SBOM) {
 			c.LayerID = id
 		}
 	}
+}
+
+// Only observed files join to layers. The extractor can retain keys for deleted files.
+func stampGoBinaryLocations(c *sbom.Component, prefix string, layers map[string]string) {
+	imagePath := func(location string) string {
+		if rel, ok := strings.CutPrefix(location, prefix); ok {
+			return "/" + filepath.ToSlash(rel)
+		}
+		return location
+	}
+	if rel, ok := strings.CutPrefix(c.Location, prefix); ok && c.LayerID == "" {
+		c.LayerID = layers[filepath.ToSlash(rel)]
+	}
+	c.Location = imagePath(c.Location)
+	paths := make([]string, 0, len(c.Locations)+1+len(c.GoBinaryOccurrences))
+	if c.Location != "" {
+		paths = append(paths, c.Location)
+	}
+	for _, loc := range c.Locations {
+		if loc != "" {
+			paths = append(paths, imagePath(loc))
+		}
+	}
+	for i := range c.GoBinaryOccurrences {
+		file := &c.GoBinaryOccurrences[i]
+		if rel, ok := strings.CutPrefix(file.Location, prefix); ok {
+			rel = filepath.ToSlash(rel)
+			file.Location = "/" + rel
+			file.LayerID = layers[rel]
+		}
+		paths = append(paths, file.Location)
+	}
+	slices.Sort(paths)
+	c.Locations = slices.Compact(paths)
+	slices.SortStableFunc(c.GoBinaryOccurrences, func(a, b sbom.GoBinaryOccurrence) int {
+		return strings.Compare(a.Location, b.Location)
+	})
+	c.GoBinaryOccurrences = slices.CompactFunc(c.GoBinaryOccurrences, func(a, b sbom.GoBinaryOccurrence) bool {
+		return a.Location == b.Location
+	})
 }
 
 func attributeImageLayers(img *sbom.ImageInfo, doc *sbom.SBOM, vulns []vulnerability.Vulnerability) {
@@ -6143,6 +7476,7 @@ func isPinnedVersion(v string) bool {
 var credInErr = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@`)
 
 type scanEvidencePayload struct {
+	LicenseFactsSHA256      string                   `json:"license_facts_sha256,omitempty"`
 	SBOMSHA256              string                   `json:"sbom_sha256"`
 	Findings                []string                 `json:"findings"`
 	Suppressed              []string                 `json:"suppressed,omitempty"`
@@ -6156,8 +7490,18 @@ type scanEvidencePayload struct {
 	ExecutionMode           string                   `json:"execution_mode,omitempty"`
 	IncludesPreviousResults bool                     `json:"includes_previous_results,omitempty"`
 	EngineOutcomes          []scanrun.EngineOutcome  `json:"engine_outcomes,omitempty"`
+	Image                   *scanEvidenceImage       `json:"image,omitempty"`
 	SealedAt                string                   `json:"sealed_at"`
 	Actor                   string                   `json:"actor"`
+}
+
+// scanEvidenceImage seals which image platform a scan actually ran against, so swapping a
+// multi-arch manifest's platform after the fact is detectable in the evidence chain.
+type scanEvidenceImage struct {
+	Reference   string `json:"reference,omitempty"`
+	Platform    string `json:"platform,omitempty"`
+	Digest      string `json:"digest,omitempty"`
+	IndexDigest string `json:"index_digest,omitempty"`
 }
 
 // scanEvidenceAIFinding seals every input the gate policy reads. Sealing a dedup key alone would not
@@ -6258,7 +7602,25 @@ func scanEvidenceContent(actor string, now time.Time, result *ScanResult) ([]byt
 	if len(aiTriage) > 0 {
 		policyVersion = aiTriagePolicyVersion
 	}
+	// Image metadata joins the sealed set only when a scan actually ran against an image, so
+	// non-image scans keep sealing byte-identical evidence and empty fields stay out (omitempty).
+	var image *scanEvidenceImage
+	if result.Image != nil {
+		reference := strings.TrimSpace(result.Image.Reference)
+		platform := strings.TrimSpace(result.Image.PlatformString())
+		digest := strings.TrimSpace(result.Image.Digest)
+		indexDigest := strings.TrimSpace(result.Image.IndexDigest)
+		if reference != "" || platform != "" || digest != "" || indexDigest != "" {
+			image = &scanEvidenceImage{
+				Reference:   reference,
+				Platform:    platform,
+				Digest:      digest,
+				IndexDigest: indexDigest,
+			}
+		}
+	}
 	return json.Marshal(scanEvidencePayload{
+		LicenseFactsSHA256:      result.licenseFactsSHA256,
 		SBOMSHA256:              result.Manifest.SBOMSHA256,
 		Findings:                keys,
 		Suppressed:              suppressed,
@@ -6272,6 +7634,7 @@ func scanEvidenceContent(actor string, now time.Time, result *ScanResult) ([]byt
 		ExecutionMode:           result.ExecutionMode,
 		IncludesPreviousResults: result.IncludesPreviousResults,
 		EngineOutcomes:          outcomes,
+		Image:                   image,
 		SealedAt:                now.UTC().Format(time.RFC3339),
 		Actor:                   actor,
 	})
@@ -6300,7 +7663,24 @@ func (s *Service) sealEvidence(ctx context.Context, actor string, engagementID s
 		link, err = s.evidence.SealWithID(ctx, evidenceID, engagementID, "scan", content, actor)
 	}
 	if err != nil {
+		var lookup evidenceuc.ReservedLookupError
+		if _, claimed := ports.QueueClaimFrom(ctx); claimed && result.licenseFactsSHA256 != "" &&
+			errors.As(err, &lookup) && !errors.Is(err, evidence.ErrChainBroken) {
+			err = importedLicenseReadError(err)
+		}
 		return "", fmt.Errorf("seal scan evidence: %w", err)
+	}
+	// A delivery may have committed this link before it could seal the native run.
+	if result.licenseFactsSHA256 != "" {
+		if want := evidence.ComputeHash(link); want == "" || want != link.Hash {
+			return "", fmt.Errorf("%w: run %s: stored scan evidence hash does not verify: %w", shared.ErrConflict, evidenceID, errSealedRunResumeRefused)
+		}
+		var original struct {
+			LicenseFactsSHA256 string `json:"license_facts_sha256"`
+		}
+		if err := json.Unmarshal(link.Content, &original); err != nil || original.LicenseFactsSHA256 != result.licenseFactsSHA256 {
+			return "", fmt.Errorf("%w: run %s: cannot verify the original license facts: %w", shared.ErrConflict, evidenceID, errSealedRunResumeRefused)
+		}
 	}
 	return link.ID, nil
 }
@@ -6332,16 +7712,12 @@ func (s *Service) ReportInsight(ctx context.Context, engagementID shared.ID) (po
 			LicenseUnknown:          res.LicenseCoverage.Unknown,
 			LicensePct:              res.LicenseCoverage.Pct,
 			Confident:               res.Completeness.Confident,
-			CompletenessNote:        res.Completeness.Warning,
+			CompletenessNote:        reportCompletenessNote(res.Completeness.Warning),
+			CoverageWarnings:        reportCoverageWarnings(res.SourceWarnings, res.storedUnreadableCoverage()),
 			EngineOutcomes:          scanrun.CloneEngineOutcomes(res.EngineOutcomes),
 			EngineCoverage:          coverage,
 			ExecutionMode:           res.ExecutionMode,
 			IncludesPreviousResults: res.IncludesPreviousResults,
-			ReproScore:              res.Manifest.ReproScore,
-			PinnedInputs:            res.Manifest.PinnedInputs,
-			UnpinnedInputs:          res.Manifest.UnpinnedInputs,
-			VulnDBSnapshot:          res.VulnDBSnapshot,
-			GrypeDBVersion:          res.Manifest.GrypeDBVersion,
 
 			ThirdPartyFindings:   res.FindingQuality.ThirdParty,
 			FirstPartyHistorical: res.FindingQuality.FirstPartyHistorical,
@@ -6355,15 +7731,23 @@ func (s *Service) ReportInsight(ctx context.Context, engagementID shared.ID) (po
 			ExampleTest:          res.FindingQuality.ExampleTest,
 			PriorityCounts:       res.FindingQuality.ByPriority,
 		}
+		projectReportInputs(&ins, &res)
 	}
 	// Always verify the evidence chain – recon-only and manual engagements seal
 	// evidence too. A verification ERROR fails closed (not silently read as "no
 	// evidence"), so the report gate can block a custody chain it could not prove.
-	ev, err := s.VerifyEvidence(ctx, engagementID)
+	if s.evidence == nil {
+		ins.EvidenceIntact = true
+		return ins, nil
+	}
+	ev, exhibits, err := s.evidence.VerifyForReport(ctx, engagementID)
 	if err != nil {
 		return ports.ReportInsight{}, fmt.Errorf("verify evidence for report: %w", err)
 	}
+	ins.VerifiedExhibits = exhibits
 	ins.EvidenceIntact = ev.Intact
+	// DAST phase rows come from the same verified chain, so they cannot drift from it.
+	ins.DASTPhases, ins.DASTPhasesOmitted = dastworkflow.ReportPhases(ev.Items)
 	ins.EvidenceHead = ev.Head
 	ins.EvidenceCount = ev.Verified
 	if ev.Attestation != nil {
@@ -6371,6 +7755,114 @@ func (s *Service) ReportInsight(ctx context.Context, engagementID shared.ID) (po
 		ins.EvidenceKeyID = ev.Attestation.KeyID
 	}
 	return ins, nil
+}
+
+var reportGrypeSchema = regexp.MustCompile(`^schema-v?[0-9]+(\.[0-9]+)*$`)
+
+func reportGrypeVersion(version string) bool {
+	schema, built, ok := strings.Cut(version, "@")
+	if !ok || len(version) > 80 || !reportGrypeSchema.MatchString(schema) {
+		return false
+	}
+	_, valid := parseFlexibleDate(built)
+	return valid
+}
+
+// The manifest lists potential inputs even on runs that never used them.
+// Only a successful source step can establish current execution. Grype can
+// silently skip a run, so it also needs a recorded version or a positive result.
+func projectReportInputs(ins *ports.ReportInsight, res *ScanResult) {
+	outcomes, err := scanrun.CanonicalEngineOutcomes(res.EngineOutcomes)
+	if err != nil || !slices.ContainsFunc(outcomes, func(o scanrun.EngineOutcome) bool {
+		return o.Engine == "sca" && o.Execution != scanrun.EngineNotRun
+	}) {
+		return
+	}
+	for _, name := range res.Manifest.PinnedInputs {
+		if slices.Contains(ins.PinnedInputs, name) {
+			continue
+		}
+		switch name {
+		case sbomGeneratorKey, "kev-catalog", "epss", "correlation", "sbom":
+			ins.PinnedInputs = append(ins.PinnedInputs, name)
+		}
+	}
+	for _, event := range res.DebugEvents {
+		if event.Stage != stageVulns || event.Tool != event.Step || event.Status != ports.ScanDebugSucceeded || event.Counts["components"] <= 0 || slices.Contains(ins.DetectionSources, event.Tool) {
+			continue
+		}
+		switch event.Tool {
+		case "advisory-store":
+			if res.Manifest.ToolVersions["advisory-store-db"] == "" && res.ToolVersions["advisory-store-db"] == "" && event.Counts["raw_findings"] <= 0 {
+				continue
+			}
+		case "grype":
+			pinned := reportGrypeVersion(res.Manifest.GrypeDBVersion)
+			if !pinned && res.ToolVersions["grype"] == "" && res.Manifest.ToolVersions["grype"] == "" && event.Counts["raw_findings"] <= 0 {
+				continue
+			}
+			if pinned {
+				ins.GrypeDBVersion = res.Manifest.GrypeDBVersion
+				ins.PinnedInputs = append(ins.PinnedInputs, "grype-db")
+			} else {
+				ins.UnpinnedInputs = append(ins.UnpinnedInputs, "grype-db")
+			}
+		case "osv":
+			// A successful step with only distribution packages or no PURLs issued no query.
+			if event.Counts["raw_findings"] <= 0 && (res.SBOM == nil || !slices.ContainsFunc(res.SBOM.Components, func(c sbom.Component) bool {
+				return c.PURL != "" && !isOSPackagePURL(c.PURL)
+			})) {
+				continue
+			}
+			ins.UnpinnedInputs = append(ins.UnpinnedInputs, "osv.dev")
+			if value, ok := strings.CutPrefix(res.VulnDBSnapshot, "osv.dev@"); ok {
+				if _, err := time.Parse(time.RFC3339, value); err == nil {
+					ins.VulnDBSnapshot = res.VulnDBSnapshot
+				}
+			}
+		default:
+			continue
+		}
+		ins.DetectionSources = append(ins.DetectionSources, event.Tool)
+	}
+	if total := len(ins.PinnedInputs) + len(ins.UnpinnedInputs); total > 0 {
+		ins.ReproScore = len(ins.PinnedInputs) * 100 / total
+	}
+}
+
+// reportCoverageWarnings selects the existing persisted coverage messages for report
+// consumers. Other source diagnostics can contain internal tool or filesystem errors.
+func reportCoverageWarnings(warnings []string, gaps []UnreadableCoverage) []string {
+	var out []string
+	for _, warning := range warnings {
+		if strings.HasPrefix(warning, "the installed-package catalog did not cover ") ||
+			strings.HasPrefix(warning, "Gemfile.lock: ") ||
+			strings.HasPrefix(warning, "infrastructure-as-code scan hit its file cap,") ||
+			warning == stageBudgetWarning("infrastructure-as-code scan") ||
+			warning == stageBudgetWarning("secret scan") ||
+			warning == "secret scan incomplete or truncated; secret findings are a lower bound" ||
+			warning == "git-history secret scan incomplete or truncated; secret findings are a lower bound" ||
+			warning == "image-filesystem secret scan incomplete or truncated; secret findings are a lower bound" {
+			out = append(out, warning)
+			continue
+		}
+		count, message, _ := strings.Cut(warning, " ")
+		if n, err := strconv.Atoi(count); err != nil || n <= 0 {
+			continue
+		}
+		message = strings.TrimPrefix(message, "image-filesystem ")
+		if strings.HasPrefix(message, "infrastructure-as-code input(s) were NOT evaluated ") ||
+			strings.HasPrefix(message, "infrastructure-as-code attribute(s) did not resolve ") ||
+			strings.HasPrefix(message, "Helm chart(s) could not be rendered,") {
+			out = append(out, warning)
+		}
+	}
+	for _, gap := range gaps {
+		if warning := newUnreadableCoverage(gap.Pass, gap.UnreadablePaths).warning(); warning != "" {
+			out = append(out, warning)
+		}
+	}
+	return out
 }
 
 // EvidenceReport is the engagement's evidence ledger plus its verification status.

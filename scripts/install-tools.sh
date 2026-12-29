@@ -15,8 +15,10 @@
 set -euo pipefail
 
 # ---- pinned versions (override via env) ----
-SYFT_VERSION="${SYFT_VERSION:-v1.45.1}"   # matches deploy/Dockerfile
-GRYPE_VERSION="${GRYPE_VERSION:-v0.115.0}"
+# Same tags deploy/Dockerfile builds. These fetch anchore's published binaries, which carry anchore's
+# own dependency versions; the container images rebuild the same tags with a patched x/net and brotli.
+SYFT_VERSION="${SYFT_VERSION:-v1.57.0}"
+GRYPE_VERSION="${GRYPE_VERSION:-v0.121.2}"
 SUBFINDER_VERSION="${SUBFINDER_VERSION:-v2.6.6}"
 HTTPX_VERSION="${HTTPX_VERSION:-v1.6.9}"
 NAABU_VERSION="${NAABU_VERSION:-v2.3.3}"
@@ -59,12 +61,31 @@ install_anchore grype "$GRYPE_VERSION"
 if [ "$uname_s" = "Linux" ]; then
   if have bwrap; then
     say "bubblewrap already present: $(command -v bwrap)"
-  elif have apt-get; then say "installing bubblewrap (apt)";  sudo apt-get update -qq && sudo apt-get install -y bubblewrap
-  elif have dnf;     then say "installing bubblewrap (dnf)";  sudo dnf install -y bubblewrap
-  elif have pacman;  then say "installing bubblewrap (pacman)"; sudo pacman -S --noconfirm bubblewrap
-  elif have apk;     then say "installing bubblewrap (apk)";   sudo apk add bubblewrap
-  else warn "could not detect a package manager for bubblewrap – install it manually"
+  else
+    elevate=()
+    if (( EUID != 0 )); then
+      if ! have sudo; then
+        warn "Installing bubblewrap requires root. Install bubblewrap as root or make sudo available." >&2
+        exit 1
+      fi
+      elevate=(sudo)
+    fi
+    say "installing bubblewrap"
+    if have apt-get; then
+      "${elevate[@]}" apt-get update -qq
+      "${elevate[@]}" apt-get install -y bubblewrap
+    elif have dnf; then
+      "${elevate[@]}" dnf install -y bubblewrap
+    elif have pacman; then
+      "${elevate[@]}" pacman -S --noconfirm bubblewrap
+    elif have apk; then
+      "${elevate[@]}" apk add bubblewrap
+    else
+      warn "No supported package manager found. Install bubblewrap manually." >&2
+      exit 1
+    fi
   fi
+  bwrap --version
 else
   warn "bubblewrap is Linux-only; on ${uname_s} the sandbox + live recon stay disabled (fail-closed, by design)"
 fi

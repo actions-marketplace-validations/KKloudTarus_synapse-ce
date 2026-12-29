@@ -60,6 +60,8 @@ func (r *rule) skip(line string) bool { return r.skipFn != nil && r.skipFn(line)
 // means language-agnostic (every file).
 func (r *rule) appliesTo(ext string) bool { return r.exts == nil || r.exts[ext] }
 
+var dynamicHTTPURLRe = regexp.MustCompile(`(?i)http\.(Get|Post|Head)\s*\(\s*[A-Za-z_$][\w$]*`)
+
 // credentialShapedRuleIDs are the rules whose only evidence is a credential-shaped assignment. A
 // localization catalogue produces that shape for every language it ships: `"Password": "Password"` in a
 // Laravel lang file is a UI label, and one such string turned into 26 HIGH findings on one real
@@ -121,9 +123,10 @@ var rubyExts = map[string]bool{".rb": true, ".rake": true, ".ru": true, ".gemspe
 var vbExts = map[string]bool{".vb": true}
 var phpExts = map[string]bool{".php": true, ".phtml": true, ".inc": true, ".php5": true, ".module": true, ".phar": true}
 
-// tfExts / dartExts gate the langpack rules for Terraform and Dart.
+// tfExts / dartExts / swiftExts gate the langpack rules for Terraform, Dart and Swift.
 var tfExts = map[string]bool{".tf": true, ".tfvars": true}
 var dartExts = map[string]bool{".dart": true}
+var swiftExts = map[string]bool{".swift": true}
 
 // jsxExts gate rules that only make sense in JSX/TSX markup. A plain .js file may contain a
 // `class = "..."` assignment that has nothing to do with a React prop.
@@ -158,6 +161,102 @@ func commentOnlyLine(line string) bool {
 	l := strings.TrimSpace(line)
 	return strings.HasPrefix(l, "//") || strings.HasPrefix(l, "#") || strings.HasPrefix(l, "*") ||
 		strings.HasPrefix(l, "/*") || strings.HasPrefix(l, "--")
+}
+
+// ssrfFetchCallRe is the ssrf-fetch-user-url sink: the global fetch or an axios request whose first
+// argument is a variable, a url, or a request field.
+var ssrfFetchCallRe = regexp.MustCompile(`(?i)(?:(?:^|[^.\w])fetch|axios\.(?:get|post|put|request))\s*\(\s*([A-Za-z_$][\w$]*|url\b|req\.(body|query|params)|.*\burl\b)`)
+
+// fetchDeclarationRe matches a function or method DECLARED with the name fetch: a declaration keyword
+// (Go func, including a method receiver; Python def; JavaScript function and generator; Kotlin fun;
+// Swift func; Rust fn) or, for a class method, leading modifiers such as async or static. Group 1 is
+// everything before the name, so a replacement can rename the declaration and keep the rest.
+var fetchDeclarationRe = regexp.MustCompile(`(?i)(\b(?:func(?:\s*\([^)]*\))?|def|function\s*\*?|fun|fn)\s+|^\s*(?:(?:export|async|static|public|private|protected|override|readonly)\s+)+)fetch\b`)
+
+// skipFetchDeclaration keeps ssrf-fetch-user-url on fetch CALLS. `func fetch(url string)` declares a
+// function and fetches nothing, but its parameter list matches the sink shape. Every declared
+// fetch on the line is renamed, and the line is skipped only when no call remains, so a declaration
+// that also calls fetch in its one-line body is still reported.
+func skipFetchDeclaration(line string) bool {
+	if commentOnlyLine(line) {
+		return true
+	}
+	if !fetchDeclarationRe.MatchString(line) {
+		return false
+	}
+	return !ssrfFetchCallRe.MatchString(fetchDeclarationRe.ReplaceAllString(line, "${1}declared_fetch"))
+}
+
+// genericSSRFRequestRe is the generic-ssrf-request-url sink: an outbound request API whose argument
+// list carries request-controlled URL data.
+var genericSSRFRequestRe = regexp.MustCompile(`(?i)(requests\.(get|post|put|request)|http\.Get|http\.Post|RestTemplate\.(getFor|exchange|postFor)|file_get_contents|curl_exec|URI\.open)\s*\([^;\n]*(request\.|req\.|params\[|r\.URL\.Query|c\.Query|\$_(GET|POST|REQUEST)|url)`)
+
+// ssrfSinkDeclarationRe matches a declaration that reuses a generic SSRF sink name: a PHP function
+// (namespaced code may redeclare file_get_contents or curl_exec) or a Ruby singleton method.
+var ssrfSinkDeclarationRe = regexp.MustCompile(`(?i)(\b(?:function|def)\s+(?:self\.)?)(file_get_contents|curl_exec|URI\.open)\b`)
+
+// skipSSRFSinkDeclaration keeps generic-ssrf-request-url on calls, the same way
+// skipFetchDeclaration does for fetch.
+func skipSSRFSinkDeclaration(line string) bool {
+	if commentOnlyLine(line) {
+		return true
+	}
+	if !ssrfSinkDeclarationRe.MatchString(line) {
+		return false
+	}
+	return !genericSSRFRequestRe.MatchString(ssrfSinkDeclarationRe.ReplaceAllString(line, "${1}declared_sink"))
+}
+
+// skipUnlessStringPrefix keeps a literal-prefix rule (u"", f"", b"", r"") on actual prefixes. The
+// regex alone matches the letter wherever it sits, including as the last character INSIDE a
+// literal, which reported `subprocess.run(["date", "-u"])` as a redundant u prefix (#1638). This
+// walks the line's quoting so the letter counts only when it opens a literal from outside one.
+func skipUnlessStringPrefix(prefixes string) func(string) bool {
+	return func(line string) bool {
+		if commentOnlyLine(line) {
+			return true
+		}
+		return !hasStringLiteralPrefix(line, prefixes)
+	}
+}
+
+// hasStringLiteralPrefix reports whether any string literal on the line is introduced by one of
+// prefixes. A character inside a literal never counts, and a prefix letter that continues an
+// identifier (`menu"` in a dict, `value_u"`) never counts either.
+func hasStringLiteralPrefix(line, prefixes string) bool {
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if c == '\\' { // an escape consumes the next byte, so a quote inside stays inside
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if !strings.ContainsRune(prefixes, rune(c)) {
+			continue
+		}
+		if i+1 >= len(line) || (line[i+1] != '\'' && line[i+1] != '"') {
+			continue
+		}
+		if i > 0 && isIdentifierByte(line[i-1]) {
+			continue // part of a longer identifier, not a literal prefix
+		}
+		return true
+	}
+	return false
+}
+
+func isIdentifierByte(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 func commentOrTestPlaceholder(line string) bool {
@@ -510,7 +609,10 @@ func skipURLQueryOnly(line string) bool {
 
 // credentialAssignmentRe captures the identifier and the quoted value of a credential-shaped
 // assignment: `MetricNewSecret = "new_secret"`, `cookieSecret: "..."`, `app.config['SECRET_KEY'] = '...'`.
-var credentialAssignmentRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.]*)["']?\s*\]?\s*[:=]\s*["']([^"'\s]{6,})["']`)
+// The identifier may carry a hyphen: real configuration writes `"api-key": "..."`, and the credential
+// rule matches it. A capture that stopped at the hyphen yielded `key`, which the vocabulary filter then
+// excluded, so a hyphenated credential beside an endpoint was skipped entirely.
+var credentialAssignmentRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*\]?\s*[:=]\s*["']([^"'\s]{6,})["']`)
 
 // labelIdentifierMarkers are identifier fragments that describe a metric, an enum member, a pattern set
 // or a category. A secret concept named by such an identifier is a label, not credential material.
@@ -527,30 +629,66 @@ func skipCommentPlaceholderOrLabelSecret(line string) bool {
 	if skipCommentOrPlaceholderSecret(line) {
 		return true
 	}
-	m := credentialAssignmentRe.FindStringSubmatch(line)
-	if m == nil {
-		return false
+	// A line can carry more than one assignment, and the exclusions describe ONE of them. Reading only
+	// the first let an unrelated endpoint beside a real credential suppress the finding. Only the
+	// assignments whose identifier the credential rule itself keys on are judged, so an ordinary
+	// neighbour such as `region = "us-east-1"` neither suppresses a credential nor invalidates an
+	// endpoint exclusion.
+	var judged int
+	for _, m := range credentialAssignmentRe.FindAllStringSubmatch(line, -1) {
+		if !credentialIdentifierRe.MatchString(m[1]) {
+			continue
+		}
+		judged++
+		if !assignmentIsLabelOrEndpoint(m[1], m[2]) {
+			return false
+		}
 	}
-	ident := strings.ToLower(m[1])
+	return judged > 0
+}
+
+// credentialIdentifierRe is the identifier vocabulary the hardcoded-credential rule keys on. The
+// exclusions describe those assignments and no others.
+var credentialIdentifierRe = regexp.MustCompile(`(?i)(?:password|passwd|pwd|api[_-]?key|secret|access[_-]?token|auth[_-]?token)`)
+
+// assignmentIsLabelOrEndpoint reports whether one assignment names a concept or an endpoint rather than
+// embedding a credential.
+func assignmentIsLabelOrEndpoint(identifier, value string) bool {
+	ident := strings.ToLower(identifier)
 	for _, marker := range labelIdentifierMarkers {
 		if strings.Contains(ident, marker) {
 			return true
 		}
 	}
-	return versionedLabelValueRe.MatchString(m[2])
+	if versionedLabelValueRe.MatchString(value) {
+		return true
+	}
+	// A secret-like key is not evidence on its own: an endpoint mapping such as
+	// `secrets_manager_host = "secretsmanager.ap-southeast-1.amazonaws.com"` names a service, it
+	// does not embed a credential (#1638). The value shape decides, so a real literal credential
+	// assigned to the same key in the same file still reports.
+	return endpointValueRe.MatchString(value)
 }
+
+// endpointValueRe matches a value that is a hostname or a URL rather than a credential: dot
+// separated DNS labels ending in an alphabetic TLD, optionally with a scheme, port or path. A
+// credential of that shape would have to be lower-case alphanumerics and dots only, which no key,
+// token or base64 blob is.
+var endpointValueRe = regexp.MustCompile(`^(?:[a-z][a-z0-9+.-]*://)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.[a-z]{2,}(?::\d{1,5})?(?:/[^"'\s]*)?$`)
 
 func builtinRules() []rule {
 	core := []rule{
 		{
 			id: "weak-hash-md5", cwe: "CWE-327", severity: shared.SeverityMedium, title: "Weak hash: MD5",
-			desc: "MD5 is cryptographically broken; use SHA-256+ for integrity/signatures and a salted KDF (bcrypt/scrypt/argon2) for passwords.",
-			re:   regexp.MustCompile(`(?i)(crypto/md5|hashlib\.md5\(|md5\.new\(|MessageDigest\.getInstance\(\s*"MD5"|CryptoJS\.MD5)`),
+			desc:   "MD5 is cryptographically broken; use SHA-256+ for integrity/signatures and a salted KDF (bcrypt/scrypt/argon2) for passwords.",
+			re:     regexp.MustCompile(`(?i)(crypto/md5|hashlib\.md5\(|md5\.new\(|MessageDigest\.getInstance\(\s*"MD5"|CryptoJS\.MD5)`),
+			skipFn: skipNonSecurityHash, // hashlib.md5(..., usedforsecurity=False) declares a non-security digest
 		},
 		{
 			id: "weak-hash-sha1", cwe: "CWE-327", severity: shared.SeverityMedium, title: "Weak hash: SHA-1",
-			desc: "SHA-1 is collision-vulnerable; use SHA-256 or stronger.",
-			re:   regexp.MustCompile(`(?i)(crypto/sha1|hashlib\.sha1\(|sha1\.new\(|MessageDigest\.getInstance\(\s*"SHA-?1")`),
+			desc:   "SHA-1 is collision-vulnerable; use SHA-256 or stronger.",
+			re:     regexp.MustCompile(`(?i)(crypto/sha1|hashlib\.sha1\(|sha1\.new\(|MessageDigest\.getInstance\(\s*"SHA-?1")`),
+			skipFn: skipNonSecurityHash,
 		},
 		{
 			id: "weak-cipher", cwe: "CWE-327", severity: shared.SeverityHigh, title: "Weak cipher: DES/3DES/RC4",
@@ -659,9 +797,25 @@ func builtinRules() []rule {
 		},
 		{
 			id: "generic-command-injection-sink", cwe: "CWE-78", severity: shared.SeverityHigh, title: "Command execution sink receives dynamic input",
-			desc:   "A command execution API appears to receive request/user-controlled or dynamically concatenated input. Avoid shell execution; use argv arrays and strict allowlists.",
-			re:     regexp.MustCompile(`(?i)(os\.system|subprocess\.(run|Popen|call|check_output)|Runtime\.getRuntime\(\)\.exec|ProcessBuilder|system|shell_exec|passthru)\s*\([^;\n]*(\+|%|\$\{|f["']|request\.|req\.|params\[|\$_(GET|POST|REQUEST)|shell\s*=\s*True)`),
-			skipFn: commentOnlyLine,
+			desc: "A command execution API appears to receive request/user-controlled or dynamically concatenated input. Avoid shell execution; use argv arrays and strict allowlists.",
+			re:   genericCommandInjectionRe,
+			// A value passed through shlex.quote, shlex.join or pipes.quote is one shell token the
+			// shell cannot split or expand, so a command built only from literals and quoted
+			// operands is not injection. skipShellQuotedCommand removes the quoted operands and
+			// re-checks the shape, so an unquoted operand on the same line is still reported. A
+			// non-constant executable= or env= keeps the line reported.
+			skipFn: skipShellQuotedCommand,
+		},
+		{
+			id: "python-quoted-option-injection", cwe: "CWE-88", severity: shared.SeverityMedium, title: "Shell-quoted value can still be read as an option",
+			desc: "A non-constant value passed through shlex.quote, shlex.join or pipes.quote reaches a command argument that the program still parses as an option. Quoting stops the shell from splitting the value, but `--upload-pack=...` still reaches git as one option. Put `--` before the operand or give it a fixed `./` prefix, and validate it against an allowlist.",
+			re:   quotedOptionSinkRe,
+			// The command-injection skip above treats a quoted operand as safe from the shell. It is
+			// not safe from the program: after the shell removes the quotes, a value starting with a
+			// dash is parsed as an option. quotedOptionInjection reports only that position, and
+			// leaves any line generic-command-injection-sink reports to that rule.
+			skipFn: skipUnlessQuotedOption,
+			exts:   pyExts,
 		},
 		{
 			id: "go-command-dynamic", cwe: "CWE-78", severity: shared.SeverityHigh, title: "Go command execution receives dynamic input",
@@ -707,20 +861,25 @@ func builtinRules() []rule {
 			// Hash#fetch, so every `user_map.fetch(key)` was reported as SSRF. The rule stays
 			// language-agnostic (server-side JS runs under several extensions) and the browser
 			// gate in the scan loop drops DOM-context files.
-			re:     regexp.MustCompile(`(?i)(?:(?:^|[^.\w])fetch|axios\.(?:get|post|put|request))\s*\(\s*([A-Za-z_$][\w$]*|url\b|req\.(body|query|params)|.*\burl\b)`),
-			skipFn: commentOnlyLine,
+			// A declaration named fetch (`func fetch(url string)`, `def fetch(url):`) satisfies the
+			// same shape, so skipFetchDeclaration drops a line whose only match is a declaration.
+			re:     ssrfFetchCallRe,
+			skipFn: skipFetchDeclaration,
 		},
 		{
 			id: "generic-ssrf-request-url", cwe: "CWE-918", severity: shared.SeverityHigh, title: "Server-side request uses request-controlled URL",
-			desc:   "An outbound HTTP/file fetch appears to use request-controlled URL data. Apply URL allowlists, private-network blocking, and redirect controls.",
-			re:     regexp.MustCompile(`(?i)(requests\.(get|post|put|request)|http\.Get|http\.Post|RestTemplate\.(getFor|exchange|postFor)|file_get_contents|curl_exec|URI\.open)\s*\([^;\n]*(request\.|req\.|params\[|r\.URL\.Query|c\.Query|\$_(GET|POST|REQUEST)|url)`),
-			skipFn: commentOnlyLine,
+			desc: "An outbound HTTP/file fetch appears to use request-controlled URL data. Apply URL allowlists, private-network blocking, and redirect controls.",
+			// A PHP wrapper declared as `function file_get_contents($url)` (legal inside a namespace)
+			// or a Ruby `def URI.open(url)` names the sink without calling it.
+			re:     genericSSRFRequestRe,
+			skipFn: skipSSRFSinkDeclaration,
 		},
 		{
 			id: "go-ssrf-dynamic-url", cwe: "CWE-918", severity: shared.SeverityHigh, title: "Go server-side request uses dynamic URL",
 			desc:   "A Go outbound HTTP request appears to use a dynamic URL. Validate scheme/host, block private networks/metadata IPs, and apply allowlists.",
-			re:     regexp.MustCompile(`(?i)http\.(Get|Post|Head)\s*\(\s*[A-Za-z_$][\w$]*`),
+			re:     dynamicHTTPURLRe,
 			skipFn: commentOnlyLine,
+			exts:   goExts,
 		},
 		{
 			id: "react-dangerous-html", cwe: "CWE-79", severity: shared.SeverityHigh, title: "React renders unsanitized HTML",

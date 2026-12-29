@@ -46,6 +46,8 @@ tags:
   - name: assessment-comparisons
     description: Immutable ancestry-aware Snapshot comparisons and append-only match review
   - name: findings
+  - name: evidence
+    description: Hash-chained, append-only engagement evidence
   - name: ticketing
     description: Manual links and governed Jira Cloud or Data Center creation
   - name: document-publishing
@@ -97,6 +99,64 @@ paths:
         content: {application/json: {schema: {$ref: '#/components/schemas/FindingCommentInput'}}}
       responses:
         '201': {description: Comment created, content: {application/json: {schema: {$ref: '#/components/schemas/FindingComment'}}}}
+  /api/v1/engagements/{id}/evidence:
+    parameters:
+    - $ref: '#/components/parameters/EngagementId'
+    post:
+      tags: [evidence]
+      operationId: captureEvidence
+      summary: Capture a manual artifact into the engagement evidence chain
+      description: >-
+        Operate permission. Stores the bytes content-addressed and appends one sealed, hash-chained
+        link plus one evidence.captured audit event. Send Idempotency-Key to make a retry safe after
+        a lost response: the key is scoped to the engagement, the authenticated submitter and this
+        operation. A repeat with the same key, kind, filename, note and bytes returns the original
+        link with status 200 and Idempotency-Replayed true, keeps the first capture time, and adds no
+        second link or audit event. A repeat with any of those fields changed is a 409 and stores
+        nothing. The key is reserved before any bytes are stored, and a keyed capture reports
+        success only after its audit event is recorded. A replay is acknowledged only while the
+        stored artifact is readable: a missing object is restored from the retried bytes, and an
+        object whose bytes no longer match their hash is a 409 and is left in place. A 503 means a
+        concurrent request holds the key, the audit event is not recorded yet, or the stored artifact
+        could not be read or restored; retry with the same key. The key is retained
+        for the life of the evidence record it created. Without the header every request records a
+        separate observation, even for identical bytes.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        description: Client operation identity, 1 to 128 visible ASCII characters (0x21 to 0x7E). Send it at most once.
+        schema: {type: string, minLength: 1, maxLength: 128, pattern: '^[!-~]{1,128}$'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CaptureEvidenceInput'}
+      responses:
+        '201':
+          description: Artifact captured and sealed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceLink'}
+        '200':
+          description: Retry of an earlier keyed capture with identical data; the original link
+          headers:
+            Idempotency-Replayed:
+              description: Present and true when the original capture was replayed.
+              schema: {type: string, enum: ['true']}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/EvidenceLink'}
+        '400': {description: 'Invalid JSON, invalid base64, empty artifact, or an invalid or repeated Idempotency-Key'}
+        '403': {description: Operate permission required}
+        '404': {description: Engagement not found in the caller tenant}
+        '409': {description: 'Idempotency-Key was already used for a different capture, or the replayed capture names a stored artifact that failed integrity verification'}
+        '503':
+          description: Keyed capture not settled; a concurrent request holds the key, the audit event is not recorded yet, or the stored artifact could not be read or restored. Retry with the same Idempotency-Key.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema: {type: string}
   /api/v1/ticket-mappings:
     parameters:
       - name: scope
@@ -510,7 +570,11 @@ paths:
     post:
       tags: [ticketing]
       summary: Submit a previewed Jira ticket command
-      description: Human triage permission. Rechecks preview digest and creates a durable immutable intent before worker dispatch. Request keys are tenant/integration scoped.
+      description: >
+        Requires human triage permission. The API rechecks the preview digest and records an
+        immutable intent even when the ticket worker's readiness is unknown. Request keys are
+        scoped to the tenant and integration. Read the finding's ticket links and intents to
+        check the outcome.
       requestBody:
         required: true
         content:
@@ -518,7 +582,7 @@ paths:
             schema: {$ref: "#/components/schemas/TicketSubmitInput"}
       responses:
         '202':
-          description: Successful tenant-scoped ticket operation
+          description: Intent accepted. The worker may still need to process it.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/TicketIntent"}
@@ -539,7 +603,7 @@ paths:
     post:
       tags: [ticketing]
       summary: Submit up to fifty previewed finding tickets
-      description: Human triage permission. Returns one intent or stable error code per item; partial success is explicit.
+      description: Human triage permission. Returns one intent or stable error code per item; partial success is explicit. Per-item error_code values are validation, not_found, conflict, permission_denied and unavailable. Policy refusals use permission_denied without exposing raw error text. Route-level permission denial returns HTTP 403.
       requestBody:
         required: true
         content:
@@ -1640,14 +1704,18 @@ paths:
       tags: [platform]
       summary: List optional subsystems and whether this deployment enables them
       description: >
-        Every optional subsystem registers its routes only when its `SYNAPSE_*` switch is on, so a
-        disabled subsystem and a broken one both answer 404. This endpoint reports, per subsystem, a
-        stable key, a human name, whether it is enabled, and the environment variable that controls
-        it, so a client can render "disabled" rather than a dead link. It returns configuration
-        booleans and variable NAMES only, never a configured value, and is gated at the view floor.
-        The `legacy_alert_webhook` entry is enabled while the deprecated SYNAPSE_ALERT_WEBHOOK_URL is
-        set; the console uses it to warn that incident.created rules and the legacy webhook both
-        deliver. The URL itself is never returned.
+        Each entry reports the subsystem's key, display name, effective configuration and readiness.
+        `enabled` alone does not guarantee that the API serves the routes or that a worker can
+        perform the action. Without a worker observation, enabled notifications, document publishing
+        and PostgreSQL-backed ticketing report `unknown` with source `none` and no observation time
+        or age. A development API that starts its own ticket runner can report `available` with
+        source `this_process`, an observation time and an age. Disabled capabilities report
+        `unavailable` with source `configuration`.
+        The analysis helpers `synapse_ast`, `helm` and `kustomize` are checked once, when an API that
+        runs scans itself starts. Their readiness covers that API process only. An API that sends scans to
+        synapse-worker checks no helper and reports an enabled one as `unknown`.
+        Any authenticated role can read this catalog. It names configuration variables without
+        exposing their values, host paths or worker identities.
       responses:
         "200":
           description: The deployment's capability catalog
@@ -1660,6 +1728,49 @@ paths:
                   capabilities:
                     type: array
                     items: {$ref: "#/components/schemas/Capability"}
+                    example:
+                      - key: fleet
+                        name: Agent fleet transport
+                        enabled: true
+                        switch: SYNAPSE_FLEET_ENABLED
+                        readiness:
+                          state: available
+                          source: this_process
+                          reason: Wired in this API process at startup.
+                          observed_at: "2026-10-03T09:00:00Z"
+                          observed_age_seconds: 2
+                      - key: sla
+                        name: SLA governance
+                        enabled: false
+                        switch: SYNAPSE_SLA_ENABLED
+                        readiness:
+                          state: unavailable
+                          source: configuration
+                          reason: Switched off by configuration.
+                      - key: notifications
+                        name: Tenant notifications
+                        enabled: true
+                        switch: SYNAPSE_NOTIFICATIONS_ENABLED
+                        readiness:
+                          state: unknown
+                          source: none
+                          reason: Work runs on synapse-worker; this server records no worker readiness.
+                      - key: ticketing
+                        name: Ticketing
+                        enabled: true
+                        switch: SYNAPSE_TICKETING_ENABLED
+                        readiness:
+                          state: unknown
+                          source: none
+                          reason: Work runs on synapse-worker; this server records no worker readiness.
+                      - key: docpublish
+                        name: Documentation publishing
+                        enabled: true
+                        switch: ""
+                        readiness:
+                          state: unknown
+                          source: none
+                          reason: Work runs on synapse-worker; this server records no worker readiness.
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
 
@@ -1925,6 +2036,36 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /api/v1/engagements/{id}/recon/runs/{rid}/results:
+    parameters:
+    - $ref: "#/components/parameters/EngagementId"
+    - name: rid
+      in: path
+      required: true
+      schema: {type: string}
+    get:
+      tags: [engagements]
+      operationId: getReconRunResults
+      summary: Read a recon run's results from its sealed tool output
+      description: >
+        Re-parses the tool output sealed into the evidence chain and returns the results inside the
+        engagement's current scope. Nothing is executed and no network operation happens. A URL result
+        carries the recorded HTTP status and, separately, the certificate verdict that record supports:
+        `verified` only when the record states verification succeeded, `failed` when it states a
+        certificate failure, otherwise `unchecked`. A successful status never implies trust. When no
+        sealed output can be read, `available` is false and `reason` says why, so an absent observation is
+        never shown as an empty result set. Only parsed fields are returned, never raw headers, bodies or
+        certificate fields.
+      responses:
+        "200":
+          description: Results read back from sealed output
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ReconRunResults'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
   /api/v1/engagements/{id}/dast/runs/{rid}:
     parameters:
     - $ref: "#/components/parameters/EngagementId"
@@ -1940,7 +2081,13 @@ paths:
         Returns the status of a governed DAST verification probe executed as a worker job (#823). The run
         route enqueues the probe and answers 202 with a queued run; this route polls it to completion. The
         record is secret-free: it carries the verdict class, the observed HTTP status, and the
-        sealed-evidence id, never the probe body or any request or response content.
+        sealed-evidence id, never the probe body or any request or response content. `outcome` resolves
+        a run whose record does not say how it ended (still running, or failed as `interrupted` or
+        `dead_lettered`) from the run's custody evidence: the approval consumption receipt and the
+        verdict sealed under the run's stable ids. An interrupted run without a receipt is failed only when
+        the stored approval is unconsumed or consumed by another run; an approval consumed without a bound
+        run is legacy custody and stays unresolved. The read has no side effects and returns the same
+        receipt id on every call, including after a restart.
       responses:
         "200":
           description: DAST verification run status
@@ -2077,8 +2224,90 @@ paths:
           application/sarif+json:
             schema: {type: object}
       responses:
-        "200": {description: Ingest summary}
+        "200":
+          description: Ingest summary
+          headers:
+            X-Synapse-Import-Run-Id:
+              description: >-
+                The durable import receipt this request was recorded under. Re-posting the same document
+                into the same engagement returns the same run. Absent when the deployment has no run
+                ledger. The response body is unchanged either way.
+              required: false
+              schema: {type: string}
         "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /api/v1/engagements/{id}/imported-findings:
+    parameters:
+    - $ref: "#/components/parameters/EngagementId"
+    get:
+      tags: [findings]
+      operationId: listImportedFindings
+      summary: List the findings that uploaded documents contain
+      description: View permission. All values come from the uploaded documents and are not verified.
+      responses:
+        "200":
+          description: Imported findings of the engagement
+          content: {application/json: {schema: {type: array, items: {$ref: "#/components/schemas/ImportedFinding"}}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /api/v1/engagements/{id}/imported-findings/{observationId}/binding:
+    parameters:
+    - $ref: "#/components/parameters/EngagementId"
+    - name: observationId
+      in: path
+      required: true
+      schema: {type: string}
+      description: The imported finding the decision is made on.
+    post:
+      tags: [findings]
+      summary: Approve an imported observation onto a canonical finding
+      description: >-
+        Records that a person decided this external observation and the canonical finding describe one
+        issue. The deduplicator's match on file and line is a candidate, not a decision, and the
+        imported-finding read reports it as such until this route is called. Re-posting the same finding
+        is idempotent. Naming a different finding while one is bound is 409 unless expected_version names
+        the version being replaced, and a stale expected_version is 409 too.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [finding_id, reason]
+              properties:
+                finding_id: {type: string}
+                reason:
+                  type: string
+                  maxLength: 2000
+                  description: Why these two describe one issue. Stored with the decision; it cannot be rewritten later.
+                expected_version:
+                  type: integer
+                  description: The version being replaced. Omit for a first adoption.
+      responses:
+        "200": {description: The binding now in force}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /api/v1/engagements/{id}/observation-bindings:
+    parameters:
+    - $ref: "#/components/parameters/EngagementId"
+    get:
+      tags: [findings]
+      summary: List approved observation-to-finding bindings
+      description: >-
+        Every version, newest decision first. Superseded versions are kept on purpose: a decision that
+        turned out to be wrong is only auditable against the one it replaced. The version in force has
+        current true and no superseded_at.
+      responses:
+        "200": {description: Binding versions}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
@@ -2471,11 +2700,27 @@ paths:
                       results: {type: array, items: {type: object}}
                   gate_info: {type: object}
                   issues: {type: object}
-                  new_code: {type: object}
+                  new_code:
+                    type: object
+                    properties:
+                      added_checks:
+                        type: array
+                        items: {type: string}
+                        description: Checks this analysis completed and its baseline did not, so existing problems they find count as new. Omitted when empty.
+                      dropped_checks:
+                        type: array
+                        items: {type: string}
+                        description: Checks only the baseline completed, so their issues are missing without being fixed. Omitted when empty.
                   delta: {type: object, nullable: true}
                   measures: {type: object, additionalProperties: {type: number}}
                   coverage: {type: object, nullable: true}
                   duplication: {type: object}
+                  duplication_available:
+                    type: boolean
+                    description: 'True when the analysis measured overall duplication, including a report with no eligible code lines (a measured 0). False when no duplication report was supplied; `duplication` is the zero report in both cases, so read this field to tell them apart.'
+                  changed_lines_only:
+                    type: boolean
+                    description: 'True when the pipeline kept only the findings on changed lines (`--base`). Such an analysis stays in the history but is never a baseline or the Project state. Omitted otherwise.'
                   rating: {type: object}
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthorized"}
@@ -2558,6 +2803,10 @@ paths:
       - name: include_generated
         in: query
         schema: {type: boolean, default: false}
+      - name: include_withheld
+        in: query
+        description: Also list the changed files that the project does not show, with the reason `withheld`
+        schema: {type: boolean, default: false}
       - name: changed
         in: query
         schema: {type: boolean}
@@ -2622,7 +2871,7 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409": {description: Source artifact integrity mismatch}
-        "410": {description: Comparison data was not retained or is unavailable}
+        "410": {description: Comparison data was not retained or the file is not source code}
         "413": {description: Diff content exceeds retained limits}
         "415": {description: Binary or unsupported diff content}
         "503": {description: Source artifact storage is temporarily unavailable}
@@ -2740,8 +2989,8 @@ paths:
                           unavailable_reason: changed_line_metrics_not_available}
                         security_hotspots_reviewed: {availability: unavailable, value: null,
                           unavailable_reason: security_hotspots_not_available}
-                        coverage: {availability: unavailable, value: null, unavailable_reason: changed_line_metrics_not_available}
-                        duplications: {availability: unavailable, value: null, unavailable_reason: changed_line_metrics_not_available}
+                        coverage: {availability: available, value: 100, unavailable_reason: null}
+                        duplications: {availability: available, value: 50, unavailable_reason: null}
                 notAnalyzed:
                   value:
                     state: not_analyzed
@@ -3020,6 +3269,13 @@ paths:
         in: query
         description: Target path in the snapshot. Empty returns the project root.
         schema: {type: string, default: ""}
+      - name: branch
+        in: query
+        description: >
+          Read the latest analysis of this branch. Omitted or empty reads the latest analysis of any
+          branch. A branch without an analysis returns state not_analyzed. A cursor is valid only for
+          the branch it was issued for.
+        schema: {type: string}
       - name: limit
         in: query
         description: Number of children to return.
@@ -3437,7 +3693,9 @@ paths:
         DAST use: server-side scope authorization, a recorded human approver (a machine identity is
         refused), and a blast-radius check on the executed effect. The action id is server-minted. A
         second-approval requirement answers 202. The default executor performs no host effect; a real
-        host executor is a deliberate, review-gated extension.
+        host executor is a deliberate, review-gated extension. An approved action that reaches dispatch
+        while the tenant's response halt is persisted answers 409: the action is cancelled and no
+        execution attempt exists. A storage failure while recording that cancellation answers 500.
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: '#/components/schemas/ResponseActionRequest'}}}
@@ -3448,6 +3706,8 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalServerError'}
 
   /api/v1/blueteam/response/{id}/decide:
     parameters: [{name: id, in: path, required: true, schema: {type: string}, description: The response action id to decide}]
@@ -3458,7 +3718,18 @@ paths:
       description: >
         Records the reviewer's decision. Approval resumes the exact pending action; a response awaiting
         independent post-condition verification remains pending and returns 202. The reviewer is the
-        authenticated principal, never a request field.
+        authenticated principal, never a request field. An approval that reaches dispatch while the
+        tenant's response halt is persisted answers 409 (code conflict, not retryable), and repeating
+        the approval also answers 409. The fence refusal shows only that this request started no
+        attempt, so the message describes this request's outcome and checks the attempt journal before
+        saying more. For a pending action with no journaled execution attempt, the action is
+        cancelled; a storage failure while recording that cancellation, or while reading the journal,
+        answers 500, never the halt conflict. If an overlapping request already journaled an attempt
+        for the action, that attempt and the stored action are left unchanged and the message names
+        the attempt's state. For a pending reversal of an applied action, this request journals no
+        rollback attempt and does not change the action's state, as on the revert route; it is not
+        cancelled. The message says no rollback attempt exists only when the journal holds none, and
+        otherwise names the rollback attempt it found.
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: '#/components/schemas/ResponseDecisionRequest'}}}
@@ -3481,7 +3752,11 @@ paths:
       description: >
         Reverses an applied action through the same admission gate and audit — a reversal is a
         first-class governed action. Only an applied action can be reverted, and the target must match
-        the action's target.
+        the action's target. A reversal that reaches dispatch while the tenant's response halt is
+        persisted answers 409: this request journals no rollback attempt and does not change the
+        action's state. The message says no rollback attempt exists only when the journal holds none;
+        if an overlapping request already journaled one, the message names its state and it is left
+        unchanged.
       requestBody:
         required: true
         content: {application/json: {schema: {$ref: '#/components/schemas/ResponseRevertRequest'}}}
@@ -3491,6 +3766,8 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '500': {$ref: '#/components/responses/InternalServerError'}
 
   /api/v1/blueteam/response:
     get:
@@ -3507,6 +3784,23 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
 
+  /api/v1/blueteam/response/halt:
+    get:
+      tags: [blueteam]
+      operationId: getResponseHaltStatus
+      summary: Read the stored response halt state
+      description: >-
+        Requires the `view` capability. Reads the durable response dispatch fence and the commands still
+        awaiting independent verification without changing either, so both stay visible after a restart.
+        A read that fails answers 503 with dispatch_halt `unknown` (or verification_known false): the
+        route never asserts a halt, or its absence, that storage did not confirm. Registered when the
+        governed response service is wired.
+      responses:
+        '200': {description: The stored response halt state, content: {application/json: {schema: {$ref: '#/components/schemas/ResponseHaltStatus'}}}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '503': {description: Part of the stored state could not be read; the body carries only what was confirmed, content: {application/json: {schema: {$ref: '#/components/schemas/ResponseHaltStatus'}}}}
+
   /api/v1/assets/{assetID}/packages:
     parameters: [{$ref: '#/components/parameters/HostAssetId'}]
     get:
@@ -3522,24 +3816,6 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
-
-  /api/v1/alerts/test:
-    post:
-      tags: [fleet]
-      operationId: testAlert
-      summary: Deliver a test alert to every configured alert sink
-      deprecated: true
-      description: >
-        Sends a synthetic `alert.test` alert through the configured sinks (the webhook set by
-        SYNAPSE_ALERT_WEBHOOK_URL) so an operator can prove the alert path works before relying on it.
-        The test alert bypasses the severity floor. Registered only when alerting is configured.
-        Deprecated with SYNAPSE_ALERT_WEBHOOK_URL and removed in 0.4.0; incident.created notification
-        rules replace the legacy webhook. Requires the manage_integrations permission.
-      responses:
-        '200': {description: At least one sink acknowledged, content: {application/json: {schema: {$ref: '#/components/schemas/AlertTestResult'}}}}
-        '401': {$ref: '#/components/responses/Unauthorized'}
-        '403': {$ref: '#/components/responses/Forbidden'}
-        '502': {description: No sink acknowledged the alert, content: {application/json: {schema: {$ref: '#/components/schemas/AlertTestResult'}}}}
 
   /api/v1/me/contacts:
     get:
@@ -4754,7 +5030,7 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
-        '500': {description: The halt did not fully succeed; the partial result names the orders still in flight, content: {application/json: {schema: {$ref: '#/components/schemas/OffensiveHaltResult'}}}}
+        '500': {description: 'The halt did not fully succeed; the partial result names the orders still in flight. response_halt.dispatch_halt can still be confirmed when the only shortfall is a response command awaiting independent verification.', content: {application/json: {schema: {$ref: '#/components/schemas/OffensiveHaltResult'}}}}
 
   /api/v1/ai-triage/reviews/{rid}/claim:
     parameters: [{$ref: '#/components/parameters/AITriageReviewId'}]
@@ -5250,6 +5526,75 @@ paths:
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
 
+  /api/v1/fleet/certificate/prepare:
+    post:
+      tags: [fleet]
+      operationId: prepareFleetCertificate
+      summary: Issue a pending client certificate for the authenticated agent
+      description: Requires the active leaf on the configured mTLS host. The current fingerprint stays active.
+      security:
+      - fleetClientCertificate: []
+      parameters:
+      - $ref: '#/components/parameters/FleetProtocolVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false}
+      responses:
+        '200':
+          description: Public replacement leaf for the current key, agent and tenant
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [certificate_pem]
+                properties:
+                  certificate_pem: {type: string}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: The configured lifetime would not extend expiry}
+        '429': {description: Fleet rate limit reached}
+        '503': {description: Renewal unavailable}
+
+  /api/v1/fleet/certificate/activate:
+    post:
+      tags: [fleet]
+      operationId: activateFleetCertificate
+      summary: Confirm the replacement through a new mTLS connection
+      description: Present the staged leaf via mTLS and the previous public certificate in the body. Retrying the same accepted replacement confirms its fingerprint.
+      security:
+      - fleetClientCertificate: []
+      parameters:
+      - $ref: '#/components/parameters/FleetProtocolVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [previous_certificate_pem]
+              properties:
+                previous_certificate_pem: {type: string}
+      responses:
+        '200':
+          description: Active certificate fingerprint, computed over the DER leaf
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fingerprint]
+                properties:
+                  fingerprint: {type: string, pattern: '^[0-9a-f]{64}$', example: '76f3584205982f913372cb8180e7881b61c39f8a28ad37e3119d334c0c30d81a'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {description: The active fingerprint changed}
+        '429': {description: Fleet rate limit reached}
+        '503': {description: Renewal unavailable}
+
   /api/v1/fleet/keys:
     post:
       tags: [fleet]
@@ -5319,7 +5664,12 @@ paths:
       tags: [fleet]
       operationId: ingestFleetDetectionBatch
       summary: Verify and ingest an independently signed agent detection batch
-      description: Accepts only V2 batches. Verifies authenticated agent identity, key lifecycle, signature, exact membership, causal durable telemetry, privacy-policy attribution, and per-detection content digests before exactly-once evidence sealing.
+      description: >
+        Requires the attributed batch_v2 and items_v2 envelope. Checks the authenticated agent,
+        key lifecycle, signature, engagement ownership, exact membership and content digests.
+        Sealing requires durable causal telemetry and matching privacy-policy attribution.
+        Missing and cross-tenant engagements both return 403 before admission. A failed engagement
+        lookup or reconciliation of a submitted detection returns a retryable 500 with a generic body.
       security:
       - fleetAgentAuth: []
       parameters:
@@ -5331,7 +5681,7 @@ paths:
             schema: {$ref: '#/components/schemas/AgentDetectionBatchRequest'}
       responses:
         '200':
-          description: The complete batch was admitted or idempotently skipped
+          description: The batch was admitted. Acknowledge the queue only when the receipt confirms every signed ID.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/AgentDetectionBatchResult'}
@@ -5339,6 +5689,7 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/Forbidden'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '500': {$ref: '#/components/responses/InternalServerError'}
 
   /api/v1/fleet/privacy-policies/active:
     get:
@@ -6030,6 +6381,11 @@ paths:
       tags: [integrations]
       operationId: startIntegrationOperation
       summary: Queue a connection test, discovery, or poll operation
+      description: >
+        Requires `manage_integrations`. A provider with `test_connection` supports a test on a
+        disabled, unarchived connection even when worker readiness is unknown. Follow the returned
+        operation ID until the test succeeds for the current connection and credential revisions
+        before enabling the connection.
       requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/StartIntegrationOperationRequest'}}}}
       responses:
         '202': {description: Durable operation accepted, content: {application/json: {schema: {$ref: '#/components/schemas/IntegrationOperation'}}}}
@@ -6266,10 +6622,12 @@ paths:
       operationId: retroHuntFleetAssetTimeline
       summary: Re-hunt the endpoint timeline window around a pivot time
       description: >
-        Read-only analysis: pivots to the transitions in [around - before_seconds, around +
-        after_seconds] on the asset, optionally focused on one entity. Fail-closed on a missing pivot,
-        a negative look-back or look-forward, or a zero-width window. Truncated is honest: the service
-        queries one entry past the effective limit so a capped window is always reported as partial.
+        Pivots to the transitions in [around - before_seconds, around + after_seconds] on the asset,
+        optionally focused on one entity. It writes nothing, but it runs a query over a caller-chosen
+        window, so it requires the operate permission, like the process report and the behaviour
+        re-baseline. Fail-closed on a missing pivot, a negative look-back or look-forward, or a
+        zero-width window. Truncated is honest: the service queries one entry past the effective limit
+        so a capped window is always reported as partial.
       security:
       - bearerAuth: []
       requestBody:
@@ -7024,6 +7382,13 @@ paths:
       tags: [assessment-cycles]
       operationId: archiveAssessmentCycle
       summary: Archive an Assessment Cycle with optimistic concurrency
+      description: >-
+        Archiving is for a Cycle that never went through the governed closure: one abandoned, or
+        completed through the legacy path with no manifest. A Cycle closed through the governed
+        closure is refused with 409 and the code governed_closure_terminal, because its sealed
+        manifest pins the exact version the closure describes and is already the Cycle's terminal
+        record. A governed reopen is not a way around this: it would clear the manifest by undoing
+        the closure.
       parameters:
       - name: Idempotency-Key
         in: header
@@ -7040,7 +7405,7 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
-        "409": {description: Idempotency body mismatch or Cycle version conflict}
+        "409": {description: "Idempotency body mismatch, Cycle version conflict, or governed_closure_terminal when the Cycle was closed through the governed closure"}
         "428": {description: If-Match is missing or invalid}
 
   /api/v1/assessment-cycles/{cycleId}/reopen:
@@ -7754,7 +8119,7 @@ paths:
         required: true
         content:
           application/json:
-            schema: {type: object, additionalProperties: false, required: [capability, display_name, issuer, client_id, client_secret, version], properties: {capability: {type: string, writeOnly: true}, display_name: {type: string}, issuer: {type: string, format: uri}, client_id: {type: string}, client_secret: {type: string, writeOnly: true}, auth0_organization_id: {type: string, maxLength: 256}, version: {type: integer, minimum: 0}}}
+            schema: {type: object, additionalProperties: false, required: [capability, display_name, issuer, client_id, client_secret, version], properties: {capability: {type: string, writeOnly: true}, display_name: {type: string}, issuer: {type: string, format: uri}, client_id: {type: string}, client_secret: {type: string, writeOnly: true}, auth0_organization_id: {type: string, maxLength: 256}, entra_discovery_mode: {type: string, enum: ["", common, organizations]}, version: {type: integer, minimum: 0}}}
       responses: {'200': {description: Safe reservation state after draft save, content: {application/json: {schema: {$ref: '#/components/schemas/InitialIdentityProvisioningResponse'}}}}, '403': {description: Expired or mismatched capability}, '409': {description: Provisioning state no longer permits a draft}}
 
   /api/v1/identity/provisioning/test:
@@ -7822,6 +8187,7 @@ paths:
                 client_id: {type: string}
                 client_secret: {type: string, writeOnly: true}
                 auth0_organization_id: {type: string, maxLength: 256, description: Optional exact Auth0 organization identifier for the signed org_id claim}
+                entra_discovery_mode: {type: string, enum: ["", common, organizations], description: Metadata discovery mode for a canonical Entra tenant issuer}
                 bootstrap_eligibility: {type: string, writeOnly: true}
       responses: {'200': {description: Secret-free saved connection projection, content: {application/json: {schema: {$ref: '#/components/schemas/IdentityConnection'}}}}, '403': {description: Administrator or recovery repair permission required}, '409': {description: Stale version, ineligible imported scaffold, or immutable trust input changed}}
   /api/v1/identity/connections/activate:
@@ -8159,6 +8525,9 @@ components:
         cookie; the client retries discovery once.
         An OIDC callback for a subject without an approved link answers 403 `access_denied` and
         creates no user or session.
+    fleetClientCertificate:
+      type: mutualTLS
+      description: Verified Fleet client certificate on the configured mTLS host.
     fleetAgentAuth:
       type: http
       scheme: bearer
@@ -8389,17 +8758,45 @@ components:
           schema: {$ref: "#/components/schemas/Error"}
 
   schemas:
+    ImportedFinding:
+      type: object
+      required: [id, severity, title, message, suppressed_by_tool, external, can_self_promote, tool, tool_version, rule, source_digest, ingested_by, ingested_at, binding]
+      properties:
+        id: {type: string}
+        finding_id: {type: string, description: The linked canonical finding. Read binding for what the link means.}
+        severity: {type: string}
+        title: {type: string}
+        message: {type: string}
+        path: {type: string}
+        start_line: {type: integer}
+        start_column: {type: integer}
+        logical_name: {type: string}
+        suppressed_by_tool: {type: boolean}
+        fingerprint: {type: string}
+        external: {type: boolean}
+        can_self_promote: {type: boolean}
+        tool: {type: string}
+        tool_version: {type: string}
+        rule: {type: string}
+        source_digest: {type: string, description: SHA-256 digest of the uploaded document}
+        ingested_by: {type: string}
+        ingested_at: {type: string, format: date-time}
+        binding: {type: string, enum: [approved, candidate, none], description: "A recorded decision of a person, a location match, or no link"}
+        approved_finding_id: {type: string}
+        binding_version: {type: integer}
+        approved_observation_id: {type: string, description: The imported finding that the decision was made on}
+        image:
+          type: object
+          description: The container image that the document names for this result. Absent when it names none.
+          properties:
+            platform: {type: string, examples: [linux/arm64/v8]}
+            digest: {type: string, description: SHA-256 digest of the image manifest}
+            index_digest: {type: string, description: SHA-256 digest of the multi-platform index}
+            index_platform: {type: string, description: The platform as the index names it}
     IdentityConnection:
       type: object
       additionalProperties: false
-      required: [id, display_name, issuer, enabled, revision, draft_revision, version, test_passed]
-      oneOf:
-        - required: [configuration_pending]
-          properties:
-            configuration_pending: {const: true}
-        - allOf:
-            - not: {required: [configuration_pending]}
-            - not: {required: [client_id]}
+      required: [id, display_name, issuer, enabled, revision, draft_revision, version, test_passed, entra_discovery_mode, draft_entra_discovery_mode]
       properties:
         id: {type: string}
         display_name: {type: string}
@@ -8410,12 +8807,14 @@ components:
         version: {type: integer}
         test_passed: {type: boolean}
         auth0_organization_id: {type: string, maxLength: 256}
+        entra_discovery_mode: {type: string, enum: ["", common, organizations]}
+        draft_entra_discovery_mode: {type: string, enum: ["", common, organizations]}
         configuration_pending:
-          type: boolean
+          const: true
           description: Present only for an imported disabled legacy OIDC scaffold that may receive its first configuration.
         client_id:
           type: string
-          description: Present only when configuration_pending is true; empty before the first configuration and never accompanied by a client secret.
+          description: Nonsecret client identifier, when available to the administrator.
     IdentityConnectionList:
       type: object
       additionalProperties: false
@@ -8431,7 +8830,7 @@ components:
     InitialIdentityConnection:
       type: object
       additionalProperties: false
-      required: [id, display_name, issuer, client_id, enabled, revision, draft_revision, version, test_passed]
+      required: [id, display_name, issuer, client_id, enabled, revision, draft_revision, version, test_passed, entra_discovery_mode, draft_entra_discovery_mode]
       properties:
         id: {type: string}
         display_name: {type: string}
@@ -8443,6 +8842,8 @@ components:
         version: {type: integer}
         test_passed: {type: boolean}
         auth0_organization_id: {type: string}
+        entra_discovery_mode: {type: string, enum: ["", common, organizations]}
+        draft_entra_discovery_mode: {type: string, enum: ["", common, organizations]}
     InitialIdentityInvitation:
       type: object
       additionalProperties: false
@@ -9862,16 +10263,19 @@ components:
       properties:
         dispositions:
           type: object
-          description: Closed-set source field categories mapped to allow, redact, hash, or drop. Omitted categories use the server-defined allow behavior subject to the non-relaxable source-privacy floor.
+          description: Closed-set source field categories mapped to allow, redact, hash, or drop. An omitted category is allowed, except process.env, which must be present and dropped.
+          required: [process.env]
           propertyNames:
-            enum: [process_arg, process_path, process_comm, process_env, file_path, file_comm, network_comm, privilege_comm]
+            enum: [process.arg, process.path, process.comm, process.env, file.path, file.comm, network.comm, privilege.comm]
+          properties:
+            process.env: {type: string, enum: [drop], description: Process environments are never collected}
           additionalProperties:
             type: string
             enum: [allow, redact, hash, drop]
-        redact_secrets: {type: boolean, description: Scrub recognized secret patterns before telemetry WAL serialization}
-        max_arg_len: {type: integer, minimum: 0, description: Maximum retained argument length; zero means unbounded subject to the source-privacy floor}
-        max_arg_count: {type: integer, minimum: 0, description: Maximum retained argument count; zero means unbounded subject to the source-privacy floor}
-        max_path_len: {type: integer, minimum: 0, description: Maximum retained path length; zero means unbounded subject to the source-privacy floor}
+        redact_secrets: {type: boolean, enum: [true], description: Scrub recognized secret patterns before telemetry WAL serialization. A policy cannot turn this off}
+        max_arg_len: {type: integer, minimum: 1, maximum: 4096, description: Maximum retained argument length}
+        max_arg_count: {type: integer, minimum: 1, maximum: 512, description: Maximum retained argument count}
+        max_path_len: {type: integer, minimum: 1, maximum: 4096, description: Maximum retained path length}
         hash_salt: {type: string, description: Sensitive. Salt for hash-disposition pseudonymization; required on admission when any category uses hash. Returned ONLY on the agent-authenticated policy route, because agents hash at the source. The human read routes (active pointer, history, admission echo) always omit it, since a principal who can read hashed telemetry and also learn the salt could de-anonymize it offline. Identify a policy by its digest instead.}
         version: {type: string, minLength: 1, description: Immutable policy-version alias; not part of the redaction behavior digest}
 
@@ -9892,6 +10296,14 @@ components:
       required: [policy]
       properties:
         policy: {$ref: '#/components/schemas/PrivacyPolicy'}
+      example:
+        policy:
+          dispositions: {process.env: drop, process.arg: redact}
+          redact_secrets: true
+          max_arg_len: 4096
+          max_arg_count: 512
+          max_path_len: 4096
+          version: 'workstations:v1'
 
     PrivacyPolicyAdmissionResponse:
       type: object
@@ -10127,9 +10539,16 @@ components:
       type: object
       additionalProperties: false
       required: [context, version, agent_id, engagement_id, sequence, key_id, signature, detections]
+      oneOf:
+      - properties:
+          context: {const: 'synapse-agent-detection-batch:v2'}
+          version: {const: 2}
+      - properties:
+          context: {const: 'synapse-agent-detection-batch:v3'}
+          version: {const: 3}
       properties:
-        context: {type: string, const: 'synapse-agent-detection-batch:v2'}
-        version: {type: integer, const: 2}
+        context: {type: string}
+        version: {type: integer}
         agent_id: {type: string, description: Must equal the authenticated agent identity}
         engagement_id: {type: string, minLength: 1}
         sequence: {type: integer, format: uint64, minimum: 1}
@@ -10171,13 +10590,47 @@ components:
 
     AgentDetectionBatchResult:
       type: object
-      required: [engagement_id, sealed, skipped, missing, replay]
+      description: >
+        The three lists partition the signed detection IDs. Confirmed IDs include both newly
+        sealed records and completed replays. Their count equals sealed plus skipped. Retain
+        the batch if any ID is pending or unresolved, or the receipt fails to match the manifest.
+      required: [engagement_id, manifest_sha256, confirmed_ids, pending_ids, unresolved_ids, sealed, skipped, missing, replay]
+      example:
+        engagement_id: engagement-001
+        manifest_sha256: '63f19da9b64462514557adbb95c54525db6004a7ca7a81950cf134ba47f0b791'
+        confirmed_ids: [detection-001, detection-002]
+        pending_ids: []
+        unresolved_ids: []
+        sealed: 2
+        skipped: 0
+        missing: 0
+        replay: false
+        correlation_scheduled: true
       properties:
-        engagement_id: {type: string}
+        engagement_id: {type: string, minLength: 1}
+        manifest_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Lowercase hexadecimal SHA-256 of the length-framed signed manifest.
+        confirmed_ids:
+          type: array
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+        pending_ids:
+          type: array
+          description: Admitted detections awaiting durable telemetry or reconciliation.
+          uniqueItems: true
+          items: {type: string, minLength: 1}
+        unresolved_ids:
+          type: array
+          description: Detections with broken or expired provenance that cannot be confirmed.
+          uniqueItems: true
+          items: {type: string, minLength: 1}
         sealed: {type: integer, minimum: 0}
         skipped: {type: integer, minimum: 0}
         missing: {type: integer, format: uint64, minimum: 0}
         replay: {type: boolean}
+        correlation_scheduled: {type: boolean}
 
     SetFleetDesiredCapabilitiesRequest:
       type: object
@@ -10608,7 +11061,7 @@ components:
         reassessed: {type: integer, minimum: 0, description: How many of the created or updated incidents were tri-scored.}
         reassess_failed: {type: integer, minimum: 0, description: How many scoring attempts failed; the incidents are still recorded.}
         evicted: {type: integer, minimum: 0, description: Active correlation sessions removed by the deterministic state bound; each eviction remains visible on its incident.}
-        phase: {type: string, enum: ["", source, consume], description: Current bounded correlation phase; empty means idle.}
+        phase: {type: string, enum: ["", source, consume], description: Current bounded correlation phase; empty means that no snapshot is open. has_more is then still true while detections stored after that snapshot began wait.}
         has_more: {type: boolean, description: Whether another bounded correlate invocation is required.}
 
     EngagementTransitionRequest:
@@ -10690,13 +11143,14 @@ components:
 
     Capability:
       type: object
-      required: [key, name, enabled, switch]
+      required: [key, name, enabled, switch, readiness]
       properties:
         key:
           type: string
           description: >
             Stable subsystem identifier a client keys its navigation off. Includes `notifications`,
-            `notifications.channel_types`, `ticketing` and `docpublish`.
+            `notifications.channel_types`, `ticketing`, `docpublish`, `synapse_ast`, `helm` and
+            `kustomize`.
           example: fleet
         name:
           type: string
@@ -10704,12 +11158,14 @@ components:
           example: Agent fleet transport
         enabled:
           type: boolean
-          description: Whether this deployment serves the subsystem's routes.
+          description: >
+            Whether the deployment enables this subsystem after accounting for its requirements.
+            Check `readiness` to see whether the subsystem can do work.
         switch:
           type: string
           description: >
-            The SYNAPSE_* environment variable an operator sets to change `enabled`. Empty when
-            `planned` is true.
+            The SYNAPSE_* environment variable an operator sets to change `enabled`. Empty for
+            planned subsystems and those whose configuration has no dedicated switch.
           example: SYNAPSE_FLEET_ENABLED
         requires:
           type: array
@@ -10731,6 +11187,72 @@ components:
           description: >
             True for a declared subsystem this build does not ship yet.
             It is always disabled and names no switch. Omitted when false.
+        operations:
+          type: array
+          description: >
+            Availability of each kind of work behind the subsystem, resolved from the routes this
+            process registered. `dast` reports `history` (reading recorded outcomes),
+            `verification` (bounded verifier runs on an existing claim) and `execution` (new
+            scans). A client offers an action only when its state is `available`; `unknown` is
+            treated as not offered. History stays readable when new work is unavailable. This field
+            describes registration only: it never grants a permission. Omitted when the subsystem
+            reports no operations.
+          items: {$ref: "#/components/schemas/CapabilityOperation"}
+        readiness: {$ref: "#/components/schemas/CapabilityReadiness"}
+
+    CapabilityOperation:
+      type: object
+      required: [key, state]
+      properties:
+        key:
+          type: string
+          enum: [history, verification, execution]
+        state:
+          type: string
+          enum: [available, unavailable, unknown]
+        reason:
+          type: string
+          description: Closed-set code. Omitted when the operation is available.
+          enum: [judgments_disabled, no_egress_enforcement, dispatch_only, durable_verifier_not_configured, not_reported]
+
+    CapabilityReadiness:
+      type: object
+      required: [state, source, reason]
+      description: >
+        Whether this server can confirm the capability is ready now. Enable controls that require
+        current readiness only for `available`. An enabled subsystem with `unknown` worker readiness
+        can still serve history and accept durable requests such as a reviewed ticket intent.
+        Acceptance does not confirm execution. Servers built before this field omit it, and a client
+        then falls back to `enabled`.
+      properties:
+        state:
+          type: string
+          enum: [available, unavailable, unknown]
+          description: >
+            `available`: this API process observed the subsystem wired and the observation is current.
+            `unavailable`: switched off, missing a required capability, not shipped, or observed not
+            wired. `unknown`: switched on, but readiness depends on something this server does not
+            record, or the last observation is no longer current.
+        source:
+          type: string
+          enum: [configuration, this_process, none]
+          description: >
+            `configuration` reflects deployment settings. `this_process` includes an observation time
+            and age. `none` means the server has no observation and omits both fields.
+        reason:
+          type: string
+          maxLength: 200
+          description: Fixed one-line explanation. Never a host path, worker identity or error text.
+          example: Work runs on synapse-worker; this server records no worker readiness.
+        observed_at:
+          type: string
+          format: date-time
+          description: When the observation was made. Omitted when there is no observation.
+        observed_age_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Seconds since `observed_at` when the catalog was read. Present exactly when `observed_at` is.
 
     TenantLocale:
       type: string
@@ -11324,6 +11846,41 @@ components:
       properties:
         client_idempotency_key: {type: string, maxLength: 256}
 
+    ReconRunResults:
+      type: object
+      required: [runId, available, results]
+      properties:
+        runId: {type: string}
+        evidenceId: {type: string}
+        available: {type: boolean, description: True when the sealed tool output was read and parsed}
+        reason:
+          type: string
+          enum: [no_sealed_output, evidence_missing, unexpected_kind, tool_unavailable, not_observed]
+          description: Why no sealed output could be read; absent when available is true. not_observed marks a run whose tool asks third-party sources (subfinder) and none of them answered, so the run failed at stage no-source-answered instead of reporting an empty result.
+        results:
+          type: array
+          items: {$ref: '#/components/schemas/ReconResult'}
+    ReconResult:
+      type: object
+      required: [kind, value, detail]
+      properties:
+        kind: {type: string, enum: [subdomain, url, port, host]}
+        value: {type: string}
+        detail: {type: string, description: Tool-specific summary kept for compatibility (status and title for httpx)}
+        httpStatus: {type: integer, description: Recorded HTTP status for a URL result; absent when the record has none}
+        certificate: {$ref: '#/components/schemas/ReconCertificateAssessment'}
+    ReconCertificateAssessment:
+      type: object
+      required: [trust, reason]
+      description: Certificate trust judged from the record alone, independently of httpStatus. Present on URL results only.
+      properties:
+        trust: {type: string, enum: [verified, failed, unchecked]}
+        reason:
+          type: string
+          description: >
+            Fixed code. For unchecked: `plaintext`, `not_recorded` or `no_verdict`. For verified: `verified`.
+            For failed: one or more of `expired`, `revoked`, `self_signed`, `mismatched`, `untrusted`,
+            joined by commas in that order.
     VulnerabilityReconcileAccepted:
       type: object
       required: [run_id, job_id, scope, state, created]
@@ -11416,6 +11973,24 @@ components:
         error_code: {type: string}
         started_at: {type: string, format: date-time}
         finished_at: {type: [string, "null"], format: date-time}
+        outcome: {$ref: "#/components/schemas/DASTRunOutcome"}
+
+    DASTRunOutcome:
+      type: object
+      description: >
+        What the run's record and custody evidence support. committed means a success was recorded or the
+        verdict is sealed; failed means a recorded failure that names its cause, or an interrupted run or a
+        failure with no error code whose approval was never consumed; unresolved means the approval may
+        have been consumed and the target probed without a recorded result, so the run must not be treated
+        as safe to repeat.
+      required: [state, reason]
+      properties:
+        state: {type: string, enum: [pending, committed, failed, unresolved]}
+        reason:
+          type: string
+          enum: [queued, recorded_success, recorded_failure, result_sealed, approval_not_consumed, consumed_without_result, running_before_consumption, inconsistent_custody, custody_unavailable, approval_unavailable, legacy_custody, record_changing]
+        receipt_id: {type: string, description: The approval consumption receipt sealed for this run}
+        result_evidence_id: {type: string, description: The sealed verdict this outcome rests on}
 
     CSPMRun:
       type: object
@@ -11602,6 +12177,50 @@ components:
         estate_stop_note:
           type: string
           description: What the bound does NOT cover — a technique already running on a host stops within one further agent poll interval.
+        response_halt:
+          $ref: '#/components/schemas/ResponseHaltOutcome'
+    ResponseDispatchHalt:
+      type: string
+      enum: [confirmed, absent, unknown]
+      description: >-
+        The durable response dispatch fence. confirmed means storage holds a halt generation; absent means
+        storage holds none; unknown means the read or write could not be confirmed and asserts neither.
+    ResponsePendingVerification:
+      type: object
+      required: [action_id, reversal, state]
+      properties:
+        action_id: {type: string}
+        reversal: {type: boolean, description: True when the pending command is a reversal}
+        state: {type: string, description: "The attempt journal state, for example verifying or outcome_unknown"}
+    ResponseHaltOutcome:
+      type: object
+      description: >-
+        The defensive-response layer of a halt. Omitted when that layer is not wired. It keeps the durable
+        dispatch fence apart from commands dispatched before the halt that still await independent
+        verification, so dispatch_halt can be confirmed while the aggregate halted flag is false.
+      required: [dispatch_halt, generation, halted, pending_verification, verification_known, failures]
+      properties:
+        dispatch_halt: {$ref: '#/components/schemas/ResponseDispatchHalt'}
+        generation: {type: integer, format: int64, description: The halt generation this request confirmed}
+        halted: {type: integer, description: Response actions this halt cancelled or fenced}
+        pending_verification:
+          type: array
+          items: {$ref: '#/components/schemas/ResponsePendingVerification'}
+          description: Commands whose effect the halt cannot retract and has not verified, including unresolved commands from before this halt that it did not touch. Only commands the halt touched fail the aggregate halted flag. Never reported as endpoint success.
+        verification_known: {type: boolean, description: True when pending_verification is known to be complete. A failed journal write increments failures and can leave this flag true if the stored entries still identify every pending command.}
+        failures: {type: integer, description: Response halt operations that failed outright}
+    ResponseHaltStatus:
+      type: object
+      required: [dispatch_halt, generation, pending_verification, verification_known]
+      properties:
+        dispatch_halt: {$ref: '#/components/schemas/ResponseDispatchHalt'}
+        generation: {type: integer, format: int64}
+        pending_verification:
+          type: array
+          items: {$ref: '#/components/schemas/ResponsePendingVerification'}
+          description: Unverified commands, plus commands from before the halt left executing or rolling back because the halt could not journal them.
+        verification_known: {type: boolean, description: False when the journal could not be read, or holds an undispatched attempt from before the halt that the halt could not journal}
+        error: {type: string, description: Present when part of the stored state could not be read}
     AITriageReviewClaimRequest:
       type: object
       required: [version]
@@ -11750,13 +12369,6 @@ components:
               name: {type: string}
               version: {type: string}
               purl: {type: string}
-    AlertOutcome:
-      type: object
-      properties:
-        matched: {type: boolean, description: Whether the alert cleared the severity rule.}
-        delivered: {type: integer}
-        failed: {type: integer}
-        audit_failed: {type: integer}
     ResponseTargetFingerprint:
       type: object
       properties:
@@ -11774,9 +12386,9 @@ components:
       required: [kind, target]
       properties:
         kind: {type: string, enum: [isolate_host, quarantine_file, stop_process], description: The response action kind; each has a mandatory typed reversal.}
-        target: {type: string, description: The asset id the action affects; must be in the engagement scope.}
+        target: {type: string, description: 'Exact target in the engagement scope; stop_process uses a canonical ProcessEntityID bound to its reporting asset in fingerprint.'}
         fingerprint: {$ref: '#/components/schemas/ResponseTargetFingerprint'}
-        target_kind: {type: string, description: 'The scope-entry kind the target is authorized as (default: ip).'}
+        target_kind: {type: string, description: 'The scope-entry kind the target is authorized as (default: ip). stop_process requires process and a canonical ProcessEntityID.'}
     ResponseDecisionRequest:
       type: object
       required: [approve]
@@ -11810,6 +12422,11 @@ components:
         id: {type: string}
         kind: {type: string}
         target: {type: string}
+        target_kind: {type: string, description: Immutable scope kind used to authorize this action.}
+        fingerprint: {$ref: '#/components/schemas/ResponseTargetFingerprint'}
+        submitted_by: {type: string}
+        approval_state: {type: string, enum: [pending, approved, denied, timeout, consumed], description: Current bound approval state on ledger reads; absent when unavailable.}
+        reversal_requested_by: {type: string, description: 'Identity that requested reversal; presence alone does not imply approval or verification status.'}
         state: {type: string, enum: [pending, applied, reverted, cancelled, violation]}
         approver: {type: string}
         verification: {type: string, enum: [pending, succeeded, failed, unknown], description: 'Telemetry-verified post-condition: was the effect confirmed?'}
@@ -11818,11 +12435,6 @@ components:
       type: object
       properties:
         responses: {type: array, items: {$ref: '#/components/schemas/ResponseRecord'}}
-    AlertTestResult:
-      type: object
-      properties:
-        outcome: {$ref: '#/components/schemas/AlertOutcome'}
-        error: {type: string}
     SCMConnector:
       type: object
       description: A source-control connector's non-secret metadata. The token is never included.
@@ -11874,6 +12486,16 @@ components:
         job_id: {type: string}
         status: {type: string, enum: [running, succeeded, failed]}
         stage: {type: string}
+        queue_state:
+          type: string
+          enum: [queued, retry, claimed, reclaimed, unavailable]
+          description: >-
+            For a running scan, queued means waiting for the first worker, retry means
+            waiting after a previous claim or an expired lease, and claimed means a
+            worker holds the first live lease. A reclaimed job has a new worker lease
+            and its last reported stage may belong to a prior attempt. Unavailable
+            means there is no active delivery for a running job on a queued deployment.
+            Omitted for terminal scans and inline execution.
         error: {type: string}
         started_at: {type: string, format: date-time}
         finished_at: {type: string, format: date-time}
@@ -11922,8 +12544,8 @@ components:
       required: [judgment_id, state, tier, confidence, status, observed_at]
       properties:
         judgment_id: {type: string}
-        state: {type: string, enum: [reachable, not_reachable, unknown]}
-        tier: {type: string, enum: [tier-0, tier-1, tier-1.5, tier-2]}
+        state: {type: string, enum: [reachable, conditionally_reachable, not_reachable, unknown]}
+        tier: {type: string, enum: [tier-0, tier-1, tier-1.5, tier-2, tier-runtime]}
         confidence: {type: integer, minimum: 0, maximum: 100}
         path: {type: array, items: {type: string}}
         status: {type: string}
@@ -11932,12 +12554,16 @@ components:
       type: object
       required: [state, tier, confidence, source, history]
       properties:
-        state: {type: string, enum: [reachable, not_reachable, unknown]}
-        tier: {type: string, enum: [tier-0, tier-1, tier-1.5, tier-2]}
+        state: {type: string, enum: [reachable, conditionally_reachable, not_reachable, unknown]}
+        tier: {type: string, enum: [tier-0, tier-1, tier-1.5, tier-2, tier-runtime]}
         confidence: {type: integer, minimum: 0, maximum: 100}
         path: {type: array, items: {type: string}}
         status: {type: string}
         source: {type: string, enum: [none, finding_metadata, judgment, external]}
+        reasons:
+          type: array
+          items: {type: string, enum: [chained_member, unknown_receiver_type, unqualified_call, using_namespace_only]}
+          description: Why the state is unknown, when source holds a call that could not be resolved. Absent otherwise.
         history: {type: array, items: {$ref: '#/components/schemas/BusinessAssetReachabilityEvidence'}}
     BusinessAssetFindingProvenance:
       type: object
@@ -11997,7 +12623,7 @@ components:
         available: {type: boolean}
         reason:
           type: string
-          enum: [not_retained, capture_failed, first_analysis, no_comparable_base, unsupported_target, limit_exceeded, binary, non_utf8]
+          enum: [not_retained, capture_failed, first_analysis, no_comparable_base, unsupported_target, limit_exceeded, binary, non_utf8, withheld]
 
     ProjectCodeCapabilities:
       type: object
@@ -12211,7 +12837,7 @@ components:
       properties:
         kind:
           type: string
-          enum: [repo, domain, host, url, image, cidr, cloud_account]
+          enum: [repo, domain, host, url, image, cidr, cloud_account, process]
         value: {type: string}
 
     CreateEngagementRequest:
@@ -12277,6 +12903,18 @@ components:
         last_scan_status:
           description: Status of the latest scan job (running, succeeded, failed). Present with last_scan_date.
           type: string
+        last_scan_stage:
+          description: >-
+            Recorded stage of the latest scan job. A running job whose stage is still queued has been
+            admitted but not claimed by a worker. Present with last_scan_date when the job records a stage.
+          type: string
+        last_scan_queue_state:
+          description: >-
+            Delivery state of a running scan on a queued deployment. Retry means the job waits for a worker
+            after an earlier attempt, and its stage belongs to that attempt. Absent for finished scans and
+            inline execution.
+          type: string
+          enum: [queued, retry, claimed, reclaimed, unavailable]
         project_id:
           type: string
           description: Present when the engagement is the analysis context of a code-quality Project.
@@ -12341,7 +12979,7 @@ components:
       type: object
       required: [kind, value]
       properties:
-        kind: {type: string, enum: [domain, ip, cidr, url, repo, image, cloud_account]}
+        kind: {type: string, enum: [domain, ip, cidr, url, repo, image, cloud_account, process]}
         value: {type: string}
 
     CreateManualFindingRequest:
@@ -12548,11 +13186,13 @@ components:
         source: {type: string, enum: [reachability]}
         label:
           type: string
-          enum: [reachable, conditionally_reachable, present_unreached, no_analysis]
+          enum: [reachable, conditionally_reachable, present_unreached, no_analysis, undecided]
           description: >
             reachable = the vulnerable code is reached (call path in `path`); conditionally_reachable =
             reachable only under a precondition (reserved for the conditional engine); present_unreached =
-            proven present but not reached; no_analysis = no conclusive reachability analysis.
+            proven present but not reached; no_analysis = no conclusive reachability analysis; undecided = the
+            source holds a call that can be the vulnerable code, but it could not be resolved (see `reasons`).
+            `undecided` never means "not reached".
         tier:
           type: string
           enum: [tier-0, tier-1, tier-1.5, tier-2]
@@ -12561,6 +13201,10 @@ components:
           type: array
           items: {type: string}
           description: The call/exploit path (importPath.Symbol frames) for a reachable label.
+        reasons:
+          type: array
+          items: {type: string, enum: [chained_member, unknown_receiver_type, unqualified_call, using_namespace_only]}
+          description: Why the reachability is undecided. Present only for that label.
     Finding:
       allOf:
       - $ref: "#/components/schemas/AttackPathScoreComponents"
@@ -12704,6 +13348,13 @@ components:
           type: string
           enum: [running, succeeded, failed]
         stage: {type: string}
+        queue_state:
+          description: >-
+            Delivery state of a running scan on a queued deployment. Retry means the job waits for a worker
+            after an earlier attempt, and its stage belongs to that attempt. Absent for finished scans and
+            inline execution. Also absent when a newer scan exists.
+          type: string
+          enum: [queued, retry, claimed, reclaimed, unavailable]
         progress: {type: integer, minimum: 0, maximum: 100}
         error: {type: string}
         started_at: {type: string, format: date-time}
@@ -12732,6 +13383,28 @@ components:
           items: {$ref: "#/components/schemas/EngineOutcome"}
         engine_coverage:
           $ref: "#/components/schemas/EngineCoverage"
+        iac_unprocessed_inputs:
+          type: array
+          maxItems: 200
+          description: >-
+            Helm charts and Kustomize overlays the scan's renderer did not process, with the reason recorded
+            when the scan ran. Absent when every rendered input was processed. Installing or removing a
+            renderer later does not change a stored result. The iac engine outcome counts stay the exact
+            totals when this list reaches its cap.
+          items:
+            type: object
+            required: [path, kind, reason]
+            properties:
+              path: {type: string, description: Directory relative to the scan root; "." is the root itself.}
+              kind: {type: string, enum: [helm_chart, kustomization]}
+              reason: {type: string}
+              scope: {type: string, enum: [image_filesystem], description: Present only for an input found in a container image's root filesystem.}
+        scan_id:
+          type: string
+          description: >-
+            Sealed evidence link of the run that produced this result. An async scan seals under its job ID,
+            so a client can tell whether a cached result belongs to the job it shows. Absent when no evidence
+            vault is configured.
         languages:
           type: array
           items: {type: object}
@@ -12759,7 +13432,7 @@ components:
         engine: {type: string, minLength: 1, maxLength: 64, pattern: "^[a-z][a-z0-9_-]*$"}
         execution: {type: string, enum: [completed, failed, timed_out, cancelled, not_run]}
         coverage: {type: string, enum: [complete, partial, unknown, not_applicable]}
-        reason: {type: string, enum: ["", not_selected, disabled, not_applicable, unavailable, legacy_reporter, deadline_exceeded, budget_exhausted, cancelled, engine_error, upstream_failure, truncated, source_budget, unrendered_charts, dependency_unresolved, analysis_incomplete]}
+        reason: {type: string, enum: ["", not_selected, disabled, not_applicable, unavailable, legacy_reporter, deadline_exceeded, budget_exhausted, cancelled, engine_error, upstream_failure, truncated, source_budget, unrendered_charts, dependency_unresolved, analysis_incomplete, advisory_withheld]}
         required: {type: boolean}
         counts:
           type: object
@@ -12999,6 +13672,31 @@ components:
         source_ref: {type: string}
         source_commit: {type: string}
         new_code: {$ref: "#/components/schemas/ProjectOverviewNewCodePeriod"}
+        gaps:
+          type: array
+          description: >
+            Grades whose checks did not all complete, and which checks are missing. When present, the
+            counts and grades are a lower bound. Omitted when every check completed.
+          items: {$ref: "#/components/schemas/ProjectRatingGap"}
+
+    ProjectRatingGap:
+      type: object
+      required: [dimension, missing]
+      properties:
+        dimension:
+          type: string
+          enum: [security, reliability, maintainability]
+        missing:
+          type: array
+          items:
+            type: object
+            required: [check, status]
+            properties:
+              check: {type: string}
+              status:
+                type: string
+                enum: [unavailable, failed, not_requested]
+              reason: {type: string}
 
     ProjectOverviewNewCodePeriod:
       oneOf:
@@ -13025,6 +13723,14 @@ components:
           baseline_analysis_id:
             type: string
             minLength: 1
+          added_checks:
+            type: array
+            items: {type: string}
+            description: Checks this analysis completed and its baseline did not. Omitted when empty.
+          dropped_checks:
+            type: array
+            items: {type: string}
+            description: Checks only the baseline completed. Omitted when empty.
 
     ProjectOverviewGate:
       type: object
@@ -13074,7 +13780,14 @@ components:
       required: [overall, new_code]
       properties:
         overall: {$ref: "#/components/schemas/ProjectOverviewLens"}
-        new_code: {$ref: "#/components/schemas/ProjectOverviewLens"}
+        new_code:
+          description: >-
+            The new-code lens. Its coverage and duplications are the analysis's stored new_coverage and
+            new_duplication measures, the same values the quality gate evaluates, so a measured 0 is
+            available. They are unavailable with changed_line_metrics_not_available when the analysis did
+            not measure them (no added line ranges, or no line coverage or duplication report).
+          allOf:
+          - $ref: "#/components/schemas/ProjectOverviewLens"
 
     ProjectOverviewLens:
       type: object
@@ -15359,6 +16072,31 @@ components:
         items: {type: array, items: {$ref: '#/components/schemas/NotificationSourceFailure'}}
         next_offset: {type: integer, minimum: 0}
 
+    CaptureEvidenceInput:
+      type: object
+      required: [content_base64]
+      properties:
+        kind: {type: string, description: 'Evidence kind such as screenshot, http, terminal_log; defaults to artifact'}
+        filename: {type: string}
+        note: {type: string}
+        content_base64: {type: string, format: byte, description: Standard base64 of the artifact bytes}
+    EvidenceLink:
+      type: object
+      description: One sealed evidence chain link. Field names follow the stored record.
+      properties:
+        ID: {type: string}
+        EngagementID: {type: string}
+        FindingID: {type: string}
+        Kind: {type: string}
+        Content: {type: string, format: byte, description: 'Sealed payload: kind, filename, note, blob_sha256, size and captured_at'}
+        StorageRef: {type: string, description: sha256 of the stored artifact bytes}
+        Hash: {type: string}
+        PreviousHash: {type: string}
+        CreatedBy: {type: string}
+        CreatedAt: {type: string, format: date-time}
+        HashScheme: {type: integer}
+        Imported: {type: boolean}
+        SealedFindingID: {type: string}
     FindingCommentInput:
       type: object
       required: [body]

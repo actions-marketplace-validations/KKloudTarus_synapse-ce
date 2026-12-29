@@ -4,7 +4,7 @@
 
 Synapse is clean-architecture Go. Dependencies point inward only.
 
-External CI/CD connections use the same rule: provider-neutral domain/use-case contracts depend on a code-owned registry, while Jenkins lives in infrastructure. See [External CI/CD integrations](integrations.md).
+External CI/CD connections follow this rule. The domain and use cases share a provider registry, while adapters such as Jenkins live in infrastructure. See [CI/CD architecture](ci-integrations.md#architecture).
 
 ```
 domain  <-  usecase  <-  adapter / infrastructure
@@ -62,7 +62,7 @@ Engagement lifecycle and window events retain authorization boundaries and lead 
 | Binary | Role |
 | --- | --- |
 | `synapse-api` | HTTP API server, the primary service and largest composition root. |
-| `synapse-worker` | Durable, lease-based job runner for recon, scheduled provider work, and background jobs. Leader-gated. |
+| `synapse-worker` | Durable, lease-based job runner for recon, scheduled provider work, and background jobs. Leader-gated. `SYNAPSE_WORKER_PROFILE=control` runs the data-only kinds and every singleton; `execution` runs only the tool kinds. The ownership of every loop is inventoried in `docs/guide/background-ownership.md`. |
 | `synapse-mcp` | Read and propose-only MCP integration. It has no executor and no gate, so it never executes. |
 
 **Command line**
@@ -78,6 +78,7 @@ Engagement lifecycle and window events retain authorization boundaries and lead 
 | `synapse-assessment-backfill` | Resumable tenant-scoped historical singleton-Cycle backfill. |
 | `synapse-assessment-snapshot-backfill` | Append-only projection of historical scan evidence into legacy Snapshots with explicit unknown coverage. |
 | `synapse-finding-lineage-backfill` | Resumable conversion of legacy Findings into versioned Identities, immutable Observations, review Candidates, or explicit redacted Skip records. |
+| `synapse-source-backfill` | Resumable, audited move of retained Project source from the local capture volume to the object store; never deletes the local copy. `verify-objects` reads object-backed captures back after a restore; `retire-lost` retires, with an audit entry, the source of an analysis whose local capture is lost. |
 | `synapse-identity-backfill` | Fenced, resumable projection of legacy users into the identity model, plus shadow parity, rollback drill and person-audit delivery. `users` stays the writer of record. |
 | `synapse-assessment-comparison-backfill` | Tenant-scoped shadow Comparison generation and deterministic failed-item repair. |
 | `synapse-assessment-integrity` | Read-only Cycle integrity verification and deterministic repair-plan output. |
@@ -143,9 +144,35 @@ start with their runtime credential. A shipped migration is never edited. A new 
 
 Production rollouts are migrate-first and migrations must be backward-compatible and phased: apply the
 schema expansion before deploying binaries that use it, and defer destructive changes until every older
-binary is gone. The API remains live but reports stale schema through `/readyz`; workers and the MCP
-server refuse startup on stale schema because they have no readiness endpoint to withdraw. Readiness
+binary is gone. The API remains live but reports stale schema through `/readyz`. A worker claims nothing
+on stale schema: it waits up to `SYNAPSE_WORKER_DB_WAIT_TIMEOUT` and then exits with status 75. The MCP
+server refuses startup, because it has no readiness endpoint to withdraw. Readiness
 accepts only an applied database migration newer than the binary's embedded maximum, which permits
 that migrate-first overlap while rejecting a missing, down, or divergent required migration.
+
+When upgrading across migration 0288, [drain the fleet ingestion routes](fleet-blue-team.md#switching-coverage-writers)
+before switching API versions. Schema readiness alone cannot tell whether an API can resume a pending
+coverage repair.
+
+With `SYNAPSE_PROJECT_SOURCE_STORE=object`, a worker scan uploads its captured source to the object store
+first. It then commits the analysis, projections, audit entry, scan terminal state and queue terminal state in one tenant transaction that
+requires the current claim fence and an unexpired lease. A worker whose claim was reclaimed cannot
+finalize. Each analysis records the backend that holds its source, and readers never fall back from the
+object store to the filesystem.
+
+## Production topology
+
+Production runs three process groups on two planes (#1559):
+
+| Group | Plane | Artifact | Owns |
+| --- | --- | --- | --- |
+| API | Kubernetes | control image | admission, queries, dispatch, the grant authority, startup barriers and per-replica loops |
+| Control worker (`SYNAPSE_WORKER_PROFILE=control`) | Kubernetes | control image | every data-only queue kind; its leader runs every singleton under `SYNAPSE_SINGLETON_OWNER=control` |
+| Execution worker (`SYNAPSE_WORKER_PROFILE=execution`) | native EC2 hosts | worker package | the tool-running kinds, behind the launch gate, the drain contract and the Auto Scaling lifecycle hooks |
+
+The migration Job runs from the control image and is the only workload with the owner credential. An API
+with live response execution keeps its periodic response loop. [Background ownership](background-ownership.md)
+lists every owner, [deployment](deployment.md) the packaging and host lifecycle, and
+[topology cutover](topology-cutover.md) the move from the legacy layout.
 
 Next: [Deployment](deployment.md)

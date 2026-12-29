@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -12,12 +13,121 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/domain/assessmentcomparison"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/assessmentcycle"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/assessmentsnapshot"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/finding"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/findinglineage"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/scanrun"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/persistence/memory"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 )
+
+type countedComparisonSnapshots struct {
+	ports.AssessmentSnapshotRepository
+	gets int
+}
+
+func (store *countedComparisonSnapshots) Get(ctx context.Context, tenantID, snapshotID shared.ID) (*assessmentsnapshot.Snapshot, error) {
+	store.gets++
+	return store.AssessmentSnapshotRepository.Get(ctx, tenantID, snapshotID)
+}
+
+func TestAutomaticComparisonReusesHistoryForRetestVerification(t *testing.T) {
+	h := newComparisonHarness(t)
+	ctx := shared.WithTenant(context.Background(), h.tenantID)
+	store := &countedComparisonSnapshots{AssessmentSnapshotRepository: h.snapshots}
+	h.service.snapshots = store
+	retests := memory.NewRetestRepository()
+	current := h.snapshotsByNumber[3]
+	// Snapshot order takes precedence over decision time. Ignore a decision predating its capture.
+	for _, decision := range []struct {
+		id, source shared.ID
+		at         time.Time
+	}{
+		{"history", "source-observation-reopened-first", current.CreatedAt.Add(time.Hour)},
+		{"current", "source-reopened-current", current.CreatedAt},
+		{"premature", "source-observation-new-current", current.CreatedAt.Add(-time.Second)},
+	} {
+		value, err := finding.NewRetest(decision.id, h.assessmentID, decision.source, finding.RetestRemediated, "", "tester", decision.at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := retests.Add(ctx, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader, err := NewRetestVerificationReader(h.lineage, store, retests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.service.verification = reader
+	in := QueueInput{
+		TenantID: h.tenantID, BaselineSnapshotID: h.snapshotsByNumber[2].ID, CurrentSnapshotID: current.ID,
+		Mode: assessmentcomparison.ModeLifecycle, FingerprintVersion: 1, RiskModelVersion: 1, Actor: "operator",
+	}
+	for range 2 {
+		if err := h.service.QueueLifecycleOnce(ctx, h.cycleID, in); err != nil {
+			t.Fatal(err)
+		}
+		if store.gets != 2 {
+			t.Fatalf("snapshot reads including replay = %d, want only the two pair endpoints", store.gets)
+		}
+	}
+	// The public ID-based path must reproduce the exact input, including the winning retest.
+	queued, created, _, err := h.service.Queue(ctx, in)
+	if err != nil || created || store.gets != 7 {
+		t.Fatalf("manual replay created=%v reads=%d err=%v", created, store.gets, err)
+	}
+	if payload := string(queued.InputPayload); !strings.Contains(payload, `"verification_decision_ids":["current"]`) {
+		t.Fatalf("unexpected effective retests in %s", payload)
+	}
+}
+
+func TestAutomaticComparisonRespectsIndependentVerificationStore(t *testing.T) {
+	h := newComparisonHarness(t)
+	reader, err := NewRetestVerificationReader(h.lineage, memory.NewAssessmentSnapshotRepository(), memory.NewRetestRepository())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.service.verification = reader
+	err = h.service.QueueLifecycleOnce(context.Background(), h.cycleID, QueueInput{
+		TenantID: h.tenantID, BaselineSnapshotID: h.snapshotsByNumber[2].ID, CurrentSnapshotID: h.snapshotsByNumber[3].ID,
+		Mode: assessmentcomparison.ModeLifecycle, FingerprintVersion: 1, RiskModelVersion: 1, Actor: "operator",
+	})
+	if !errors.Is(err, shared.ErrNotFound) {
+		t.Fatalf("missing verification snapshot: %v", err)
+	}
+}
+
+func TestRetestVerificationRejectsMismatchedHistory(t *testing.T) {
+	h := newComparisonHarness(t)
+	reader, err := NewRetestVerificationReader(h.lineage, h.snapshots, memory.NewRetestRepository())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := h.snapshotsByNumber[1]
+	foreign, unrelated := *first, *first
+	foreign.TenantID, unrelated.CycleID = "other-tenant", "other-cycle"
+	for _, tc := range []struct {
+		name    string
+		tenant  shared.ID
+		history []*assessmentsnapshot.Snapshot
+	}{
+		{"context tenant", "other-tenant", []*assessmentsnapshot.Snapshot{first}},
+		{"snapshot tenant", h.tenantID, []*assessmentsnapshot.Snapshot{&foreign}},
+		{"cycle", h.tenantID, []*assessmentsnapshot.Snapshot{&unrelated}},
+		{"snapshot ID", h.tenantID, []*assessmentsnapshot.Snapshot{h.snapshotsByNumber[2]}},
+		{"incomplete", h.tenantID, []*assessmentsnapshot.Snapshot{}},
+		{"missing", h.tenantID, []*assessmentsnapshot.Snapshot{nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := shared.WithTenant(context.Background(), tc.tenant)
+			_, err := reader.listEffectiveComparisonVerifications(ctx, h.tenantID, h.cycleID, []shared.ID{first.ID}, tc.history)
+			if !errors.Is(err, shared.ErrValidation) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
 
 func TestServiceGeneratesReplaysAndSupersedesComparison(t *testing.T) {
 	harness := newComparisonHarness(t)
@@ -94,6 +204,69 @@ func TestServiceGeneratesReplaysAndSupersedesComparison(t *testing.T) {
 	}
 	if len(harness.audit.entries) == 0 || len(harness.observer.entries) == 0 {
 		t.Fatalf("missing audit or observer records: audit=%d observer=%d", len(harness.audit.entries), len(harness.observer.entries))
+	}
+}
+
+func TestComparisonUsesActiveReviewAction(t *testing.T) {
+	h := newComparisonHarness(t)
+	ctx := t.Context()
+	baseline, current := h.snapshotsByNumber[2].ID, h.snapshotsByNumber[3].ID
+	project := func() preparedProjection {
+		t.Helper()
+		prepared, err := h.service.prepare(ctx, h.tenantID, baseline, current, assessmentcomparison.ModeLifecycle, 1, 1, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return prepared
+	}
+	build := func(projection preparedProjection) assessmentcomparison.Comparison {
+		t.Helper()
+		items, err := h.service.buildItems(ctx, projection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return assessmentcomparison.Comparison{Items: items}
+	}
+	appendDecision := func(id shared.ID, action findinglineage.OverrideAction, prior shared.ID, version int64) {
+		t.Helper()
+		event, err := findinglineage.NewOverrideEvent(findinglineage.OverrideEvent{
+			TenantID: h.tenantID, CycleID: h.cycleID, ID: id, Action: action,
+			SourceObservationID: "observation-new-current", SourceIdentityID: "new", TargetIdentityID: "fixed",
+			Actor: "reviewer", Reason: "reviewed pair", ExpectedVersion: version - 1, Version: version,
+			PriorEventID: prior, CreatedAt: h.clock.Now().Add(time.Duration(version) * time.Minute),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, applied, err := h.lineage.AppendOverrideCAS(ctx, event); err != nil || !applied {
+			t.Fatalf("apply review %s: applied %v, error %v", id, applied, err)
+		}
+	}
+	appendDecision("separate", findinglineage.OverrideUnlink, "", 1)
+	first := project()
+	separate := build(first)
+	source, target := comparisonItem(t, separate, "new"), comparisonItem(t, separate, "fixed")
+	if source.CurrentObservationID != "observation-new-current" || !source.BaselineObservationID.IsZero() ||
+		target.BaselineObservationID != "observation-fixed-baseline" || !target.CurrentObservationID.IsZero() {
+		t.Fatalf("unlinked pair changed source or target: %+v %+v", source, target)
+	}
+	confirmed := comparisonItem(t, separate, "override-target")
+	if confirmed.CurrentObservationID != "observation-override-source-current" || confirmed.BaselineObservationID != "observation-override-target-baseline" {
+		t.Fatalf("unrelated confirmation changed: %+v", confirmed)
+	}
+	appendDecision("join", findinglineage.OverrideConfirm, "separate", 2)
+	joined := build(project())
+	pair := comparisonItem(t, joined, "fixed")
+	if len(joined.Items) != len(separate.Items)-1 || pair.BaselineObservationID != target.BaselineObservationID || pair.CurrentObservationID != source.CurrentObservationID {
+		t.Fatalf("later confirmation did not combine just the reviewed pair: %+v", joined.Items)
+	}
+	if !reflect.DeepEqual(confirmed, comparisonItem(t, joined, "override-target")) || !reflect.DeepEqual(separate, build(first)) {
+		t.Fatal("another pair or the earlier projection changed")
+	}
+	invalid := project()
+	invalid.overrides[current] = append(invalid.overrides[current], findinglineage.OverrideEvent{Action: findinglineage.OverrideUnlink, SourceObservationID: "absent", TargetIdentityID: "fixed"})
+	if _, err := h.service.buildItems(ctx, invalid); !errors.Is(err, shared.ErrValidation) {
+		t.Fatalf("missing override source: %v", err)
 	}
 }
 

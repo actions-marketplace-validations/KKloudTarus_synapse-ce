@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -132,6 +134,8 @@ func TestResolveToolExecution(t *testing.T) {
 		{name: "production integration worker needs no tool sandbox", cfg: Config{Environment: "production", DBDSN: "postgres://runtime", WorkerProfile: WorkerProfileIntegrations}, role: ProcessRoleWorker, want: ToolExecutionWorker},
 		{name: "production lifecycle worker needs no tool sandbox", cfg: Config{Environment: "production", DBDSN: "postgres://runtime", WorkerProfile: WorkerProfileLifecycle}, role: ProcessRoleWorker, want: ToolExecutionWorker},
 		{name: "production notification worker needs no tool sandbox", cfg: Config{Environment: "production", DBDSN: "postgres://runtime", WorkerProfile: WorkerProfileNotifications, NotificationEnabled: true, VaultMasterKey: "configured"}, role: ProcessRoleWorker, want: ToolExecutionWorker},
+		{name: "production control worker needs no tool sandbox", cfg: Config{Environment: "production", DBDSN: "postgres://runtime", WorkerProfile: WorkerProfileControl}, role: ProcessRoleWorker, want: ToolExecutionWorker},
+		{name: "production execution worker requires sandbox", cfg: Config{Environment: "production", DBDSN: "postgres://runtime", WorkerProfile: WorkerProfileExecution}, role: ProcessRoleWorker, wantErr: true},
 		{name: "worker refuses other mode", cfg: Config{Environment: "development", DBDSN: "postgres://runtime", ToolExecutionMode: "dispatch-only"}, role: ProcessRoleWorker, wantErr: true},
 		{name: "CLI defaults in process", cfg: Config{}, role: ProcessRoleCLI, want: ToolExecutionInProcess},
 		{name: "CLI refuses other mode", cfg: Config{ToolExecutionMode: "worker"}, role: ProcessRoleCLI, wantErr: true},
@@ -161,6 +165,8 @@ func TestWorkerProfileValidation(t *testing.T) {
 		{value: " INTEGRATIONS ", valid: true},
 		{value: " LIFECYCLE ", valid: true},
 		{value: " NOTIFICATIONS ", valid: false},
+		{value: " CONTROL ", valid: true},
+		{value: " EXECUTION ", valid: true},
 		{value: "scanner", valid: false},
 	} {
 		t.Run(test.value, func(t *testing.T) {
@@ -374,6 +380,9 @@ func TestValidateEgressGrantPosture(t *testing.T) {
 		{name: "worker valid", cfg: worker, role: ProcessRoleWorker},
 		{name: "worker missing authority URL", cfg: func() Config { c := worker; c.EgressGrantAuthorityURL = ""; return c }(), role: ProcessRoleWorker, wantErr: true},
 		{name: "worker reuses human token", cfg: func() Config { c := worker; c.EgressGrantAuthorityToken = c.APIToken; return c }(), role: ProcessRoleWorker, wantErr: true},
+		{name: "control worker needs no authority", cfg: Config{Environment: "production", WorkerProfile: WorkerProfileControl}, role: ProcessRoleWorker},
+		{name: "lifecycle worker needs no authority", cfg: Config{Environment: "production", WorkerProfile: WorkerProfileLifecycle}, role: ProcessRoleWorker},
+		{name: "execution worker needs the authority", cfg: Config{Environment: "production", WorkerProfile: WorkerProfileExecution}, role: ProcessRoleWorker, wantErr: true},
 		{name: "development does not require issuer", cfg: Config{Environment: "development"}, role: ProcessRoleAPI},
 		{name: "unknown production role", cfg: api, role: ProcessRoleCLI, wantErr: true},
 	} {
@@ -387,6 +396,17 @@ func TestValidateEgressGrantPosture(t *testing.T) {
 }
 
 func TestValidateNetworkExecutionPosture(t *testing.T) {
+	api := Config{Environment: "production", CSPMEnabled: true, SandboxEnabled: true,
+		APIToken: "api", EgressGrantAuthorityAddr: "127.0.0.1:9091",
+		EgressGrantIssuerToken: "issuer", EgressGrantSigningSeed: "grant-seed",
+		EvidenceSigningSeed: "evidence-seed"}
+	worker := Config{Environment: "production", CSPMEnabled: true, SandboxEnabled: true,
+		APIToken: "api", EgressGrantAuthorityURL: "http://127.0.0.1:9091",
+		EgressGrantAuthorityToken: "issuer"}
+	noSandbox := api
+	noSandbox.SandboxEnabled = false
+	reusedToken := worker
+	reusedToken.EgressGrantAuthorityToken = reusedToken.APIToken
 	for _, tt := range []struct {
 		name    string
 		cfg     Config
@@ -396,6 +416,12 @@ func TestValidateNetworkExecutionPosture(t *testing.T) {
 		{name: "production API offline", cfg: Config{Environment: "production"}, role: ProcessRoleAPI},
 		{name: "production API rejects CSPM", cfg: Config{Environment: "production", CSPMEnabled: true}, role: ProcessRoleAPI, wantErr: true},
 		{name: "production worker rejects CSPM", cfg: Config{Environment: "production", CSPMEnabled: true}, role: ProcessRoleWorker, wantErr: true},
+		{name: "production control worker ignores CSPM", cfg: Config{Environment: "production", CSPMEnabled: true, WorkerProfile: WorkerProfileControl}, role: ProcessRoleWorker},
+		{name: "production execution worker rejects CSPM without sandbox", cfg: Config{Environment: "production", CSPMEnabled: true, WorkerProfile: WorkerProfileExecution}, role: ProcessRoleWorker, wantErr: true},
+		{name: "production API permits authoritative CSPM", cfg: api, role: ProcessRoleAPI},
+		{name: "production worker permits authoritative CSPM", cfg: worker, role: ProcessRoleWorker},
+		{name: "production CSPM requires sandbox", cfg: noSandbox, role: ProcessRoleAPI, wantErr: true},
+		{name: "production CSPM rejects reused API token", cfg: reusedToken, role: ProcessRoleWorker, wantErr: true},
 		{name: "development worker permits local CSPM", cfg: Config{Environment: "development", CSPMEnabled: true}, role: ProcessRoleWorker},
 		{name: "unknown production role", cfg: Config{Environment: "production"}, role: ProcessRoleCLI, wantErr: true},
 	} {
@@ -959,6 +985,39 @@ func TestValidateResponseExecutionPostureRequiresSeparatedHaltWriter(t *testing.
 	}
 }
 
+// TestValidateResponseExecutionPostureWithoutMigrationDSN covers the production API, which the chart no
+// longer gives the DDL credential (#1559 section 6). The runtime DSN must not stand in for the missing
+// owner DSN, or the check compares the runtime role with itself and refuses every install.
+func TestValidateResponseExecutionPostureWithoutMigrationDSN(t *testing.T) {
+	base := Config{
+		ResponseExecutionEnabled: true, FleetEnabled: true, FleetAssetsEnabled: true,
+		FleetHostIngestEnabled: true, FleetTelemetryIngestEnabled: true, FleetKeyRegistrationEnabled: true,
+		ResponseCommandSigningKeyFile: "key.json", ResponseCommandTTL: time.Minute, ResponseExecutionPollInterval: time.Millisecond,
+		DBDSN: "postgres://runtime@db.example/synapse",
+	}
+	for _, tc := range []struct {
+		name, migration, halt string
+		wantErr               bool
+	}{
+		{name: "distinct runtime and halt writer", halt: "postgres://halt@db.example/synapse"},
+		{name: "keyword form halt writer", halt: "host=db.example user=halt dbname=synapse"},
+		{name: "halt writer reuses the runtime user", halt: "postgres://runtime@db.example/other", wantErr: true},
+		{name: "halt writer without a user", halt: "postgres://db.example/synapse", wantErr: true},
+		{name: "blank migration DSN is treated as absent", migration: "  ", halt: "postgres://halt@db.example/synapse"},
+		{name: "owner DSN present still checks all three", migration: "postgres://runtime@db.example/synapse", halt: "postgres://halt@db.example/synapse", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base
+			cfg.DBMigrationDSN = tc.migration
+			cfg.DBHaltWriterDSN = tc.halt
+			err := cfg.ValidateResponseExecutionPosture()
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateResponseExecutionPosture() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // TestLoadObservabilityDefaults pins the opt-in-metrics / on-by-default-access-log
 // posture: metrics stay off and loopback-bound until explicitly enabled, while
 // access logging is on by default so a fresh deployment gets request correlation
@@ -1336,5 +1395,116 @@ func TestOIDCIssuerPreflightAgreesWithTheProvider(t *testing.T) {
 		if got, want := validOIDCIssuer(issuer), providerErr == nil; got != want {
 			t.Errorf("issuer %q: config preflight accepts=%v, provider accepts=%v", issuer, got, want)
 		}
+	}
+}
+
+// TestControlWorkerProfileNeedsSharedVaultForNotifications (#1559): the control role delivers
+// notifications when they are on, so it needs the vault key the API seals channel secrets with.
+func TestControlWorkerProfileNeedsSharedVaultForNotifications(t *testing.T) {
+	control := Config{WorkerProfile: WorkerProfileControl}
+	if err := control.ValidateWorkerProfile(); err != nil {
+		t.Fatalf("control without notifications: %v", err)
+	}
+	control.NotificationEnabled = true
+	if err := control.ValidateWorkerProfile(); err == nil {
+		t.Fatal("control with notifications and no shared vault key must be refused")
+	}
+	control.VaultMasterKey = "configured"
+	if err := control.ValidateWorkerProfile(); err != nil {
+		t.Fatalf("control with notifications and a vault key: %v", err)
+	}
+}
+
+func TestTelemetryBatchRetentionDefaultAndBounds(t *testing.T) {
+	t.Setenv("SYNAPSE_TELEMETRY_BATCH_RETENTION", "")
+	cfg := Load()
+	if cfg.TelemetryBatchRetention != 30*24*time.Hour {
+		t.Fatalf("default telemetry batch retention = %s, want 720h", cfg.TelemetryBatchRetention)
+	}
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+		ok    bool
+	}{
+		{"0", 0, true},
+		{"24h", 24 * time.Hour, true},
+		{"2160h", 90 * 24 * time.Hour, true},
+		{"23h59m", 23*time.Hour + 59*time.Minute, false},
+		{"1m", time.Minute, false},
+		{"-1h", -time.Hour, false},
+	} {
+		t.Setenv("SYNAPSE_TELEMETRY_BATCH_RETENTION", tc.value)
+		cfg := Load()
+		if cfg.TelemetryBatchRetention != tc.want {
+			t.Fatalf("%s parsed as %s", tc.value, cfg.TelemetryBatchRetention)
+		}
+		if err := cfg.ValidateTelemetryBatchRetention(); tc.ok != (err == nil) {
+			t.Fatalf("%s: err = %v, want ok=%t", tc.value, err, tc.ok)
+		}
+	}
+}
+
+// telemetryRetentionStartupErr runs the two checks synapse-worker's startup applies to
+// SYNAPSE_TELEMETRY_BATCH_RETENTION, in the worker's order: the shared syntax check first, then the
+// retention-specific zero and minimum bounds.
+func telemetryRetentionStartupErr(cfg Config) error {
+	if err := cfg.ValidateSettingSyntax(); err != nil {
+		return err
+	}
+	return cfg.ValidateTelemetryBatchRetention()
+}
+
+// TestTelemetryBatchRetentionStartupValidation covers the startup inputs. Unset, empty and blank values
+// take the 30-day default. Surrounding whitespace is trimmed like every typed setting. Explicit zero turns
+// retention off. A value that is not a Go duration is refused as a malformed setting instead of silently
+// falling back to the default, and a short one is refused by the retention bound. No error echoes the value.
+func TestTelemetryBatchRetentionStartupValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		value     string
+		unset     bool
+		want      time.Duration
+		ok        bool
+		malformed bool
+	}{
+		{name: "unset", unset: true, want: DefaultTelemetryBatchRetention, ok: true},
+		{name: "empty", value: "", want: DefaultTelemetryBatchRetention, ok: true},
+		{name: "blank", value: "   ", want: DefaultTelemetryBatchRetention, ok: true},
+		{name: "tab and newline", value: "\t\n", want: DefaultTelemetryBatchRetention, ok: true},
+		{name: "explicit zero", value: "0", want: 0, ok: true},
+		{name: "valid duration", value: "8760h", want: 365 * 24 * time.Hour, ok: true},
+		{name: "padded duration", value: " 8760h ", want: 365 * 24 * time.Hour, ok: true},
+		{name: "padded zero", value: "\t0\n", want: 0, ok: true},
+		{name: "padded short duration", value: " 1h ", want: time.Hour, ok: false},
+		{name: "day unit", value: "365d", want: DefaultTelemetryBatchRetention, ok: false, malformed: true},
+		{name: "padded day unit", value: " 365d ", want: DefaultTelemetryBatchRetention, ok: false, malformed: true},
+		{name: "year unit", value: "1y", want: DefaultTelemetryBatchRetention, ok: false, malformed: true},
+		{name: "not a number", value: "forever-secret", want: DefaultTelemetryBatchRetention, ok: false, malformed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SYNAPSE_TELEMETRY_BATCH_RETENTION", tc.value)
+			if tc.unset {
+				if err := os.Unsetenv("SYNAPSE_TELEMETRY_BATCH_RETENTION"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := Load()
+			if cfg.TelemetryBatchRetention != tc.want {
+				t.Fatalf("retention = %s, want %s", cfg.TelemetryBatchRetention, tc.want)
+			}
+			err := telemetryRetentionStartupErr(cfg)
+			if tc.ok != (err == nil) {
+				t.Fatalf("err = %v, want ok=%t", err, tc.ok)
+			}
+			if got := errors.Is(err, ErrMalformedSetting); got != tc.malformed {
+				t.Fatalf("malformed-setting error = %t (%v), want %t", got, err, tc.malformed)
+			}
+			if err != nil && !strings.Contains(err.Error(), "SYNAPSE_TELEMETRY_BATCH_RETENTION") {
+				t.Fatalf("error %q does not name the setting", err)
+			}
+			if trimmed := strings.TrimSpace(tc.value); err != nil && trimmed != "" && strings.Contains(err.Error(), trimmed) {
+				t.Fatalf("error %q repeats the configured value", err)
+			}
+		})
 	}
 }

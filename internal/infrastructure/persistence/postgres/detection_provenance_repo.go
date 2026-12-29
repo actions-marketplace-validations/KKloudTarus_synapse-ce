@@ -15,7 +15,7 @@ import (
 )
 
 // DetectionProvenanceRepository retains the current read projection and append-only transition facts.
-type DetectionProvenanceRepository struct{ pool *pgxpool.Pool }
+type DetectionProvenanceRepository struct{ *FleetAuditRepository }
 
 var _ ports.DetectionProvenanceStore = (*DetectionProvenanceRepository)(nil)
 
@@ -23,7 +23,21 @@ func NewDetectionProvenanceRepository(pool *pgxpool.Pool) (*DetectionProvenanceR
 	if pool == nil {
 		return nil, fmt.Errorf("%w: detection provenance repository requires a database pool", shared.ErrValidation)
 	}
-	return &DetectionProvenanceRepository{pool: pool}, nil
+	return &DetectionProvenanceRepository{&FleetAuditRepository{pool: pool}}, nil
+}
+
+func (r *DetectionProvenanceRepository) QueueReconciliationAudit(ctx context.Context, intent ports.FleetAuditIntent) error {
+	tenant, err := requireProvenanceTenant(ctx)
+	if err != nil {
+		return err
+	}
+	intent, metadata, err := validateFleetAuditIntent(intent)
+	if err != nil {
+		return err
+	}
+	return WithContextTenant(ctx, r.pool, func(tx pgx.Tx) error {
+		return storeFleetAuditTx(ctx, tx, tenant, intent, metadata, true)
+	})
 }
 
 func requireProvenanceTenant(ctx context.Context) (shared.ID, error) {
@@ -257,17 +271,28 @@ func (r *DetectionProvenanceRepository) ListCurrent(ctx context.Context, engagem
 	return out, err
 }
 
-func (r *DetectionProvenanceRepository) ListPending(ctx context.Context) ([]detectionprovenance.Current, error) {
+// listPendingProvenanceSQL is a keyset page over the pending-only index of migration 0285, whose order is
+// (tenant_id, engagement_id, detection_id): a page reads the pending rows it returns and none of the
+// complete rows between them. The status is written in the query, not bound: a cached prepared statement
+// runs a generic plan, and a generic plan cannot prove that a bound status matches the index predicate.
+const listPendingProvenanceSQL = `SELECT engagement_id,detection_id,status,COALESCE(evidence_id,''),pending_input,updated_at
+	FROM detection_provenance_current
+	WHERE tenant_id=$1 AND status='pending' AND (engagement_id,detection_id) > ($2,$3)
+	ORDER BY engagement_id,detection_id
+	LIMIT $4`
+
+func (r *DetectionProvenanceRepository) ListPending(ctx context.Context, after ports.PendingCursor, limit int) ([]detectionprovenance.Current, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("%w: a pending page needs a positive limit", shared.ErrValidation)
+	}
+	limit = min(limit, ports.MaxPendingPage)
 	tenant, err := requireProvenanceTenant(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]detectionprovenance.Current, 0)
+	out := make([]detectionprovenance.Current, 0, limit)
 	err = WithContextTenant(ctx, r.pool, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT engagement_id,detection_id,status,COALESCE(evidence_id,''),pending_input,updated_at
-			FROM detection_provenance_current
-			WHERE tenant_id=$1 AND status=$2
-			ORDER BY engagement_id,detection_id`, tenant.String(), string(detectionprovenance.StatusPending))
+		rows, err := tx.Query(ctx, listPendingProvenanceSQL, tenant.String(), after.EngagementID.String(), after.DetectionID.String(), limit)
 		if err != nil {
 			return fmt.Errorf("list pending provenance states: %w", err)
 		}
@@ -278,6 +303,50 @@ func (r *DetectionProvenanceRepository) ListPending(ctx context.Context) ([]dete
 				return fmt.Errorf("scan pending provenance state: %w", err)
 			}
 			current.TenantID = tenant
+			out = append(out, current)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// listEngagementPendingProvenanceSQL is a keyset page over the same pending-only index, inside one
+// engagement: tenant_id and engagement_id are equalities on its leading columns and the cursor is a range
+// on detection_id, so a page reads the pending rows it returns and none of the engagement's complete rows.
+// The status is a literal for the reason given above.
+const listEngagementPendingProvenanceSQL = `SELECT detection_id,status,COALESCE(evidence_id,''),pending_input,updated_at
+	FROM detection_provenance_current
+	WHERE tenant_id=$1 AND engagement_id=$2 AND status='pending' AND detection_id > $3
+	ORDER BY detection_id
+	LIMIT $4`
+
+func (r *DetectionProvenanceRepository) ListEngagementPending(ctx context.Context, engagementID, afterDetectionID shared.ID, limit int) ([]detectionprovenance.Current, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("%w: a pending page needs a positive limit", shared.ErrValidation)
+	}
+	if engagementID.IsZero() {
+		return nil, fmt.Errorf("%w: an engagement pending page needs an engagement", shared.ErrValidation)
+	}
+	limit = min(limit, ports.MaxPendingPage)
+	tenant, err := requireProvenanceTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Most pages of a v2 batch are empty or short, so the slice grows with the rows instead of reserving
+	// the limit.
+	out := make([]detectionprovenance.Current, 0)
+	err = WithContextTenant(ctx, r.pool, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, listEngagementPendingProvenanceSQL, tenant.String(), engagementID.String(), afterDetectionID.String(), limit)
+		if err != nil {
+			return fmt.Errorf("list engagement pending provenance states: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var current detectionprovenance.Current
+			if err := rows.Scan(&current.DetectionID, &current.Status, &current.EvidenceID, &current.PendingInput, &current.UpdatedAt); err != nil {
+				return fmt.Errorf("scan engagement pending provenance state: %w", err)
+			}
+			current.TenantID, current.EngagementID = tenant, engagementID
 			out = append(out, current)
 		}
 		return rows.Err()

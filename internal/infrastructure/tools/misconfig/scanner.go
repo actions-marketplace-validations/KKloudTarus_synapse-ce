@@ -11,13 +11,18 @@
 package misconfig
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/KKloudTarus/synapse-ce/internal/platform/fssecurity"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 )
 
@@ -27,6 +32,9 @@ const (
 	maxFileBytes = 5 << 20 // skip files larger than 5 MiB (manifests are small)
 	sniffBytes   = 8 << 10 // read this much to decide binary-or-text
 	maxValueLen  = 256     // cap an untrusted config value embedded in a finding
+
+	// maxUnassessedReasons bounds the distinct capability-gap reasons carried on the report.
+	maxUnassessedReasons = 4
 )
 
 // Scanner implements ports.MisconfigScanner with an owned ruleset.
@@ -48,12 +56,20 @@ var _ ports.MisconfigReporter = (*Scanner)(nil)
 // (sandboxed, for the API) or WithHelmDirect (direct exec, for the trusted-local CLI).
 func New() *Scanner {
 	return &Scanner{
-		skipDirs: set(".git", "node_modules", "vendor", "dist", "build", "target", ".idea",
-			".gradle", ".venv", "venv", "__pycache__", "bin"),
+		skipDirs:     defaultSkipDirs,
 		helmBin:      "helm",
 		kustomizeBin: "kustomize",
 	}
 }
+
+// defaultSkipDirs are the directories the scanner never descends into below the scan root: VCS metadata,
+// dependency and virtualenv trees, and build output. It is never modified.
+var defaultSkipDirs = set(".git", "node_modules", "vendor", "dist", "build", "target", ".idea",
+	".gradle", ".venv", "venv", "__pycache__", "bin")
+
+// SkipDir reports whether the scanner skips a directory with this name below the scan root, so a
+// readiness check can look for render inputs exactly where the scanner reads them.
+func SkipDir(name string) bool { return defaultSkipDirs[name] }
 
 // WithHelmRunner enables Helm chart rendering confined by the given ToolRunner (the SCA sandbox), so
 // `helm template` never runs unprotected on the host. Use this in the API path.
@@ -104,6 +120,15 @@ func (s *Scanner) ScanConfigs(ctx context.Context, root string) ([]ports.Misconf
 // chart that refuses to render contributes no findings, and without this the caller cannot tell that apart
 // from a chart with nothing wrong.
 func (s *Scanner) ScanConfigsReport(ctx context.Context, root string) (ports.MisconfigScanReport, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return ports.MisconfigScanReport{}, fmt.Errorf("resolve scan root: %w", err)
+	}
+	tree, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return ports.MisconfigScanReport{}, fmt.Errorf("open scan root: %w", err)
+	}
+	defer func() { _ = tree.Close() }()
 	var out []ports.MisconfigRawFinding
 	var kubernetes k8sScanResult
 	// Kustomize (opt-in, like Helm): render each ROOT kustomization and scan the output. A manifest is
@@ -111,30 +136,70 @@ func (s *Scanner) ScanConfigsReport(ctx context.Context, root string) (ports.Mis
 	// whose render SUCCEEDED, so a base resource is not double-counted (once unpatched) while a render
 	// failure or a non-referenced file never hides a finding. Disabled leaves manifests scanned raw.
 	kustomizeCovered := map[string]bool{}
-	if s.kustomizeRun != nil || s.kustomizeDir {
-		index, roots := collectKustomizations(ctx, root)
+	unassessed := 0
+	var unassessedReasons []string
+	noteUnassessed := func(n int, reason string) {
+		unassessed += n
+		for _, have := range unassessedReasons {
+			if have == reason {
+				return
+			}
+		}
+		if len(unassessedReasons) < maxUnassessedReasons {
+			unassessedReasons = append(unassessedReasons, reason)
+		}
+	}
+	// overlays names each kustomization the renderer did not apply, so the stored result can say which
+	// overlay is unprocessed rather than only how many.
+	var overlays []ports.MisconfigUnprocessedInput
+	noteOverlay := func(relDir, reason string) {
+		noteUnassessed(1, reason)
+		overlays = appendUnprocessed(overlays, ports.MisconfigUnprocessedInput{Path: unprocessedPath(relDir), Kind: ports.MisconfigInputKustomization, Reason: reason})
+	}
+	relOf := func(dir string) string { return rootRelDir(root, dir) }
+	kustomizeEnabled := s.kustomizeRun != nil || s.kustomizeDir
+	if kustomizeEnabled {
+		index, roots := collectKustomizations(ctx, root, s.skipDirs)
 		success := map[string]bool{} // files covered by a root that rendered successfully
 		failed := map[string]bool{}  // files in a root that failed to render or was not attempted
 		for i, dir := range roots {
 			closure := coveredFiles(dir, index)
+			relDir := relOf(dir)
 			if i >= maxKustomizeRenders { // past the render budget: not covered by a successful render
 				for f := range closure {
 					failed[f] = true
 				}
+				noteOverlay(relDir, "the kustomization render budget was reached, so this overlay was not applied")
 				continue
 			}
-			relDir := filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(dir, root), string(os.PathSeparator)))
-			res, ok := s.renderKustomization(ctx, root, dir, relDir)
+			res, ok, reason := s.renderKustomization(ctx, root, dir, relDir)
 			if !ok {
 				for f := range closure {
 					failed[f] = true
 				}
+				noteOverlay(relDir, reason)
 				continue // render failed: leave this overlay's files to the raw scan (never suppress)
 			}
 			mergeK8sScanResult(&kubernetes, res)
 			for f := range closure {
 				success[f] = true
 			}
+		}
+		// Indexed directories outside every root closure (for example, a cycle) were never rendered.
+		// Preserve their entire closure for raw scanning, including files shared with successful roots.
+		reachable := walkKustomizations(index, roots, nil)
+		var unreachable []string
+		for dir := range index {
+			if !reachable[dir] {
+				unreachable = append(unreachable, dir)
+			}
+		}
+		if len(unreachable) > 0 {
+			slices.Sort(unreachable)
+			for _, dir := range unreachable {
+				noteOverlay(relOf(dir), "kustomizations unreachable from any render root were not rendered, so overlay patches were not applied")
+			}
+			walkKustomizations(index, unreachable, failed)
 		}
 		// Skip a file's raw scan only when EVERY root that references it rendered successfully; if any
 		// referencing root failed or was skipped, keep the raw scan (a harmless double is better than a
@@ -151,25 +216,27 @@ func (s *Scanner) ScanConfigsReport(ctx context.Context, root string) (ports.Mis
 	// must not be substituted into a same-named variable of a child module (which receives its value from
 	// the module block, not the root default). Deferring keeps the per-directory map complete regardless of
 	// walk order.
-	tfSets := map[string]tfValueSet{}
-	tfSetFor := func(dir string) tfValueSet {
-		s, ok := tfSets[dir]
-		if !ok {
-			s = newTFValueSet()
-			tfSets[dir] = s
-		}
-		return s
-	}
-	type tfFile struct {
-		rel  string
-		data []byte
-	}
-	var tfFiles []tfFile
+	var tfConfigs, tfVarFiles []tfInputFile
+	// tfUnread holds the Terraform files that the walk saw and did not read, such as a link or a file that is too large.
+	tfUnread := map[string]bool{}
+	// kustomizationDirs lists the kustomizations the walk saw, by directory, for the disabled case.
+	var kustomizationDirs []string
+	// charts lists the Helm charts that rendered or that the report names as not rendered, by directory.
+	var charts []string
 	count := 0         // config files actually scanned
 	walked := 0        // total tree entries visited
 	truncated := false // set when a cap stopped the walk, so the caller never reads a bounded scan as complete
+	// unreadable names what the walk would have read and could not: a directory it could not list, or a
+	// configuration file it could not open. Nothing there was evaluated, so the report has to say where.
+	var unreadable ports.UnreadablePaths
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if path == root {
+				return fmt.Errorf("walk root: %w", err)
+			}
+			// Skip it and scan the rest of the tree. Directories the scanner skips by name never get here,
+			// since WalkDir asks before it reads them.
+			unreadable.Add(relUnder(root, path))
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -181,10 +248,18 @@ func (s *Scanner) ScanConfigsReport(ctx context.Context, root string) (ports.Mis
 			return filepath.SkipAll // a pathologically large tree: stop walking regardless of file type
 		}
 		if d.IsDir() {
-			if s.skipDirs[d.Name()] {
+			if path == root {
+				return fssecurity.CheckDirectorySearch(path)
+			}
+			if s.skipDirs[d.Name()] { // the root's own name (a checkout called build/) is not a vendored tree
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if name := strings.ToLower(d.Name()); classifyName(name) == cfgTerraform || strings.HasSuffix(name, ".tofu") || strings.HasSuffix(name, ".tofu.json") {
+			if info, e := d.Info(); e != nil || !info.Mode().IsRegular() || info.Size() > 0 {
+				tfUnread[filepath.ToSlash(relUnder(root, path))] = true
+			}
 		}
 		// Only read regular files: never follow a symlink out of the (untrusted) workspace, so a planted
 		// link cannot pull an out-of-root file into the scan.
@@ -194,20 +269,17 @@ func (s *Scanner) ScanConfigsReport(ctx context.Context, root string) (ports.Mis
 		// A Helm chart (Chart.yaml) is rendered as a whole via `helm template` and its output scanned with
 		// the Kubernetes rules – the raw templates carry Go-template directives and are not valid YAML.
 		// Skip a Chart.yaml bundled under a parent chart's charts/ dir (the parent render covers the subchart).
-		if d.Name() == "Chart.yaml" {
-			if !strings.Contains(path, string(os.PathSeparator)+"charts"+string(os.PathSeparator)) && count < maxFiles {
-				count++
-				relDir := filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(filepath.Dir(path), root), string(os.PathSeparator)))
-				result := scanHelmChart(ctx, s.helmRun, s.helmDir, s.helmBin, filepath.Dir(path), relDir)
-				out = append(out, result.findings...)
-				result.findings = nil
-				mergeK8sScanResult(&kubernetes, result)
-			}
+		rel := filepath.ToSlash(relUnder(root, path))
+		isChart := d.Name() == "Chart.yaml"
+		if isChart && !IsHelmChartRoot(rel) {
 			return nil
 		}
-		kind := classifyName(d.Name())
-		isTFVars := isTFVarsName(d.Name())
-		if kind == cfgNone && !isTFVars && !maybeYAML(d.Name()) && !maybeCFN(d.Name()) && !isSpringConfigName(d.Name()) && !isNginxConfName(path) {
+		isKustomization := IsKustomizationName(d.Name())
+		if isKustomization {
+			kustomizationDirs = append(kustomizationDirs, filepath.ToSlash(filepath.Dir(rel)))
+		}
+		raw := !isChart && ReadsFile(absRoot, rel)
+		if !isChart && !isKustomization && !raw {
 			return nil
 		}
 		if count >= maxFiles {
@@ -215,20 +287,31 @@ func (s *Scanner) ScanConfigsReport(ctx context.Context, root string) (ports.Mis
 			return filepath.SkipAll
 		}
 		count++
-		info, e := d.Info()
-		if e != nil || info.Size() == 0 || info.Size() > maxFileBytes {
+		data, e := readConfigInput(tree, rel, d, raw, isChart || isKustomization)
+		if e != nil {
+			unreadable.Add(rel)
+		}
+		if isChart {
+			relDir := rootRelDir(root, filepath.Dir(path))
+			result := scanHelmChart(ctx, s.helmRun, s.helmDir, s.helmBin, filepath.Dir(path), relDir)
+			out = append(out, result.findings...)
+			result.findings = nil
+			if !IsHelmLibraryChart(path) {
+				charts = append(charts, relDir)
+			}
+			mergeK8sScanResult(&kubernetes, result)
 			return nil
 		}
-		data, e := os.ReadFile(path)
-		if e != nil || isBinary(data) {
+		if e != nil || len(data) == 0 || isBinary(data) {
 			return nil
 		}
-		rel := filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(path, root), string(os.PathSeparator)))
+
 		// A .tfvars file carries variable values only; collect them for resolution, never scan it for rules.
-		if isTFVars {
-			collectTFVarsFile(data, tfSetFor(filepath.Dir(rel)))
+		if isTFVarsName(d.Name()) {
+			tfVarFiles = append(tfVarFiles, tfInputFile{rel: rel, data: data})
 			return nil
 		}
+		kind := classifyName(d.Name())
 		if kind == cfgNone {
 			// Decide by path/content: a GitHub Actions workflow lives under .github/workflows/; a Compose
 			// file declares a top-level services: map; a Kubernetes manifest declares apiVersion + kind; a
@@ -238,7 +321,7 @@ func (s *Scanner) ScanConfigsReport(ctx context.Context, root string) (ports.Mis
 				kind = cfgGithubActions
 			case isSpringConfigName(d.Name()) && looksSpringConfig(data):
 				kind = cfgSpringConfig
-			case isNginxConfName(path) && looksNginx(data):
+			case isNginxConfName(absRoot, rel) && looksNginx(data):
 				kind = cfgNginx
 			case looksOpenAPI(data):
 				kind = cfgOpenAPI
@@ -261,13 +344,19 @@ func (s *Scanner) ScanConfigsReport(ctx context.Context, root string) (ports.Mis
 			// A manifest that a SUCCESSFUL kustomize render already covered (an explicit resource in a root's
 			// closure) is patched in the render, so scanning it raw as well would double-count the resource.
 			if !kustomizeCovered[path] {
-				mergeK8sScanResult(&kubernetes, scanKubernetes(rel, data))
+				result := scanKubernetes(ctx, rel, data)
+				if isHelmTemplate(rel, charts) {
+					// The chart stands for its templates: its render was read, or the report names it. The
+					// walk reads Chart.yaml before the directories beside it.
+					result.partialLists, result.unevaluated = nil, nil
+				}
+				mergeK8sScanResult(&kubernetes, result)
 			}
 		case cfgTerraform:
-			// Defer: collect this file's variable/local literal definitions into its directory's map, then
-			// scan it after the walk with that (module-scoped) resolved map.
-			collectTFDefinitions(data, tfSetFor(filepath.Dir(rel)))
-			tfFiles = append(tfFiles, tfFile{rel: rel, data: data})
+			// Defer: Terraform is evaluated per module directory after the walk, so a child module sees the
+			// inputs its parent binds and a variable file is applied in Terraform's own precedence order.
+			tfConfigs = append(tfConfigs, tfInputFile{rel: rel, data: data})
+			delete(tfUnread, rel)
 		case cfgARM:
 			out = append(out, scanARM(rel, data)...)
 		case cfgBicep:
@@ -292,15 +381,47 @@ func (s *Scanner) ScanConfigsReport(ctx context.Context, root string) (ports.Mis
 	if walkErr != nil {
 		return ports.MisconfigScanReport{Findings: out}, fmt.Errorf("misconfig scan: %w", walkErr) // e.g. context cancellation
 	}
-	// Second Terraform pass: resolve each directory's variable/local map (unambiguous literals only) and
-	// scan each deferred .tf file with its own directory's map.
-	resolvedByDir := make(map[string]map[string]string, len(tfSets))
-	for dir, set := range tfSets {
-		resolvedByDir[dir] = set.resolve()
+	// A kustomization in the tree that nothing rendered is an overlay whose patches were never applied. The
+	// base manifests were still scanned raw, so this is a coverage gap, never a lost scan.
+	if !kustomizeEnabled {
+		for _, dir := range kustomizationDirs {
+			noteOverlay(dir, "kustomization rendering is not enabled for this scan, so overlay patches were not applied")
+		}
 	}
-	for _, f := range tfFiles {
-		out = append(out, scanTerraformResolved(f.rel, f.data, resolvedByDir[filepath.Dir(f.rel)])...)
+	// Second Terraform pass: parse every module, resolve its variables, locals and module inputs within the
+	// bounded contract, and scan the normalized source in which each attribute carries its effective value.
+	tfWorkspace, err := buildTFWorkspace(ctx, tfConfigs, tfVarFiles)
+	if err != nil {
+		return ports.MisconfigScanReport{Findings: out}, fmt.Errorf("misconfig scan: %w", err)
 	}
+	tfWorkspace.truncated = truncated
+	tfWorkspace.partial = map[string]bool{}
+	for rel := range tfUnread {
+		tfWorkspace.partial[filepath.ToSlash(filepath.Dir(rel))] = true
+	}
+	tfFindings, tfUnresolved, tfSkippedScenarios, err := tfWorkspace.scanWorkspace(ctx)
+	if err != nil {
+		return ports.MisconfigScanReport{Findings: out}, fmt.Errorf("misconfig scan: %w", err)
+	}
+	out = append(out, tfFindings...)
+	if tfSkippedScenarios > 0 {
+		noteUnassessed(tfSkippedScenarios, "the Terraform variable-file scenario budget was reached, so those configurations were not evaluated")
+	}
+	if n := len(tfWorkspace.skippedInstances); n > 0 {
+		noteUnassessed(n, "a Terraform for_each collection exceeded the instance budget, so those instances were read only as written")
+	}
+	if n := len(tfWorkspace.skippedCallSites); n > 0 {
+		noteUnassessed(n, "the Terraform module call-site budget was reached, so those callers' configurations were not evaluated: "+tfNameSites(tfWorkspace.skippedCallSites))
+	}
+	if n := len(kubernetes.partialLists); n > 0 {
+		noteUnassessed(n, "a Kubernetes object or List item could not be read, so it was not evaluated: "+tfNameSites(kubernetes.partialLists))
+	}
+	if n := len(kubernetes.unfinished); n > 0 {
+		noteUnassessed(n, "a Kubernetes object takes too much work to read, usually because its aliases repeat, so that object was not evaluated: "+tfNameSites(kubernetes.unfinished))
+	}
+	unresolved := append(tfUnresolved, kubernetes.unevaluated...)
+	slices.Sort(unresolved)
+	unresolved = slices.Compact(unresolved)
 	out = append(out, kubernetes.findings...)
 	out = append(out, networkPolicyFindings(kubernetes)...)
 	out = append(out, secretReaderFindings(kubernetes)...)
@@ -309,14 +430,93 @@ func (s *Scanner) ScanConfigsReport(ctx context.Context, root string) (ports.Mis
 		UnrenderedCharts:   kubernetes.chartRenderFailures,
 		ChartRenderReasons: kubernetes.chartRenderReasons,
 		Truncated:          truncated,
+		UnresolvedInputs:   unresolved,
+		UnassessedInputs:   unassessed,
+		UnassessedReasons:  unassessedReasons,
+		Unreadable:         unreadable,
+		UnprocessedInputs:  sortedUnprocessed(appendUnprocessed(kubernetes.unprocessed, overlays...)),
 	}, nil
 }
 
-// isTFVarsName recognises an HCL Terraform variable-values file (terraform.tfvars, *.auto.tfvars, or any
-// *.tfvars). Its assignments feed variable resolution but are never scanned for misconfigurations. The JSON
-// variant (*.tfvars.json) is not parsed here, so it simply does not contribute resolved values.
+// rootRelDir returns dir relative to the scan root in slash form, and "" for the root itself. filepath.Rel
+// cleans both sides, so a root given with a trailing separator still matches the cleaned directory
+// filepath.Dir returns, and no host directory component survives into a stored path. A directory outside
+// the root, which the walk never yields, also maps to "" rather than to its host path.
+func rootRelDir(root, dir string) string {
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return ""
+	}
+	return filepath.ToSlash(rel)
+}
+
+// unprocessedPath names the scan root itself "." so an input at the root still has a visible path.
+func unprocessedPath(relDir string) string {
+	if relDir == "" {
+		return "."
+	}
+	return relDir
+}
+
+// sortedUnprocessed orders inputs by path then kind, so two scans of the same tree store the same list.
+func sortedUnprocessed(in []ports.MisconfigUnprocessedInput) []ports.MisconfigUnprocessedInput {
+	slices.SortStableFunc(in, func(a, b ports.MisconfigUnprocessedInput) int {
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Kind, b.Kind)
+	})
+	return in
+}
+
+// readConfigInput checks effective access to every render descriptor, including those the
+// raw scan skips. When the raw scan needs content, it reads from the same regular file.
+func readConfigInput(tree *os.Root, rel string, entry fs.DirEntry, raw, descriptor bool) ([]byte, error) {
+	info, err := entry.Info()
+	if err != nil {
+		return nil, err
+	}
+	raw = raw && ReadsSize(info.Size())
+	if !raw && !descriptor {
+		return nil, nil
+	}
+	f, err := fssecurity.OpenWalkFile(tree, rel, info)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if !raw {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	if len(data) > maxFileBytes {
+		return nil, err
+	}
+	return data, err
+}
+
+// relUnder is path relative to root for a report, or path itself when it does not sit under root.
+func relUnder(root, path string) string {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return path
+	}
+	return rel
+}
+
+// ReadsFile reports whether a relative file under the absolute scan root is a configuration candidate.
+func ReadsFile(root, rel string) bool {
+	name := filepath.Base(rel)
+	return classifyName(name) != cfgNone || isTFVarsName(name) || maybeYAML(name) || maybeCFN(name) || isSpringConfigName(name) || isNginxConfName(root, rel)
+}
+
+// ReadsSize reports whether the raw configuration scan opens a candidate of this size.
+func ReadsSize(size int64) bool { return size != 0 && size <= maxFileBytes }
+
+// isTFVarsName recognises a Terraform variable-values file in either syntax (*.tfvars, *.tfvars.json). Its
+// assignments feed variable resolution but are never scanned for misconfigurations.
 func isTFVarsName(name string) bool {
-	return strings.HasSuffix(strings.ToLower(name), ".tfvars")
+	return isTFVarsFileName(name)
 }
 
 // classifyName recognises a Dockerfile by conventional names; YAML is decided later by content.
@@ -326,7 +526,7 @@ func classifyName(name string) configKind {
 		strings.HasSuffix(strings.ToLower(name), ".dockerfile") {
 		return cfgDockerfile
 	}
-	if strings.HasSuffix(strings.ToLower(name), ".tf") {
+	if l := strings.ToLower(name); strings.HasSuffix(l, ".tf") || (strings.HasSuffix(l, ".tf.json") && !isTFVarsFileName(l)) {
 		return cfgTerraform
 	}
 	if strings.HasSuffix(strings.ToLower(name), ".bicep") {
@@ -355,12 +555,73 @@ func maybeCFN(name string) bool {
 	return ext == ".json" || ext == ".template"
 }
 
-// looksKubernetes is a cheap pre-filter so we only parse YAML that declares a Kubernetes object, not
-// every CI/compose/config YAML in the tree. It matches the YAML form `apiVersion:` (colon-attached), so a
-// JSON-authored manifest (`"apiVersion":`) is intentionally not treated as Kubernetes here.
+// looksKubernetes is a cheap pre-filter so we only parse input that declares a Kubernetes object, not every
+// CI/compose/config file in the tree. Both authoring syntaxes count: the YAML form `apiVersion:` and the
+// JSON form `"apiVersion":`. A JSON manifest is the same resource as its YAML equivalent and must produce
+// the same findings; YAML is a superset of JSON, so the same parser reads both.
 func looksKubernetes(data []byte) bool {
 	t := string(data)
-	return strings.Contains(t, "apiVersion:") && strings.Contains(t, "kind:")
+	if strings.Contains(t, "apiVersion:") && strings.Contains(t, "kind:") {
+		return true
+	}
+	if !strings.Contains(t, `"apiVersion"`) || !strings.Contains(t, `"kind"`) {
+		return false
+	}
+	// A JSON document is decided at its ROOT. An ARM deployment template carries both apiVersion and kind
+	// inside its resources, so a substring test claimed every such template as a Kubernetes manifest and
+	// handed it to a parser that then found no top-level kind and scanned nothing.
+	return looksKubernetesJSONRoot(data)
+}
+
+// looksKubernetesJSONRoot reports whether the document's own root declares a Kubernetes object, either
+// directly or as a List of them.
+func looksKubernetesJSONRoot(data []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return false
+	}
+	var apiVersion, kind, armSchema, armContent bool
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return false
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return false
+		}
+		switch key {
+		case "apiVersion":
+			var v string
+			if json.Unmarshal(raw, &v) == nil && v != "" {
+				apiVersion = true
+			}
+		case "kind":
+			var v string
+			if json.Unmarshal(raw, &v) == nil && v != "" {
+				kind = true
+			}
+		case "$schema":
+			armSchema = true
+		case "contentVersion":
+			armContent = true
+		}
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return false
+	}
+	// An ARM template declares its own schema and contentVersion at the root; a Kubernetes object does not.
+	if armSchema && armContent {
+		return false
+	}
+	return apiVersion && kind
 }
 
 // looksCloudFormation is a cheap pre-filter for a CloudFormation template: it declares the format version

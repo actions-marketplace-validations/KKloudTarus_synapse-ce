@@ -16,10 +16,11 @@ execution, tamper-evident evidence, and deterministic reports.
 [![License](https://img.shields.io/badge/license-Apache--2.0-6d5bff)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8)](go.mod)
 [![Docs](https://img.shields.io/badge/docs-live-6d5bff)](https://synapse.kkloudtarus.net/)
+[![Playground](https://img.shields.io/badge/playground-try%20it%20live-22c55e)](https://synapse-playground.pages.dev)
 [![CI](https://github.com/KKloudTarus/synapse-ce/actions/workflows/ci.yml/badge.svg)](https://github.com/KKloudTarus/synapse-ce/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/KKloudTarus/synapse-ce)](https://goreportcard.com/report/github.com/KKloudTarus/synapse-ce)
 
-[Landing page](https://synapse.kkloudtarus.net/) · [Documentation](docs/guide/README.md) · [Quickstart](#quickstart) · [Features](#features) · [Configuration](docs/guide/configuration.md)
+[Landing page](https://synapse.kkloudtarus.net/) · [**Live playground**](https://synapse-playground.pages.dev) · [Documentation](docs/guide/README.md) · [Quickstart](#quickstart) · [Features](#features) · [Configuration](docs/guide/configuration.md)
 
 </div>
 
@@ -34,6 +35,14 @@ execution, tamper-evident evidence, and deterministic reports.
 <div align="center">
 <img src="assets/engagements-overview-part1.png" alt="Synapse engagements overview" width="900">
 </div>
+
+<div align="center">
+<img src="docs/assets/demo/scan.gif" alt="Terminal recording of synapse-cli scan shop-api --fail-on high: one npm component, lodash 4.17.20, four advisories found, two at high severity, and exit code 1" width="900">
+</div>
+
+The recording above is a real `synapse-cli scan --fail-on high` run against a project whose
+`package-lock.json` pins lodash 4.17.20. The asciinema source is
+[`docs/assets/demo/scan.cast`](docs/assets/demo/scan.cast).
 
 ## Why Synapse
 
@@ -149,6 +158,13 @@ The lasting difference is what sits around the finding:
 
 ## Quickstart
 
+### Try it in the browser
+
+The [live playground](https://synapse-playground.pages.dev) is a static build of the dashboard backed by seeded
+fixtures, with a guided tour through engagements, supply-chain findings and reachability, evidence,
+code quality gates, and the agent fleet. Nothing is installed, no backend runs, no target is scanned, and the page makes no API call: fixtures answer from a service worker in the browser. The one external request is the web-font stylesheet, so the page is not request-free. See
+[`web/PLAYGROUND.md`](web/PLAYGROUND.md) for how it is built and deployed.
+
 ### Prerequisites
 
 - Go 1.26 (pinned in `go.mod`), Node and pnpm (use pnpm, not npm or yarn).
@@ -176,8 +192,12 @@ tar -xzf synapse.tar.gz synapse-cli
 
 Or scan with zero install using the container image (bundles `synapse-cli`, plus grype for the opt-in OS-package cross-check):
 
-Container images are not published by the current release workflow. Use a release archive or build
-`deploy/Dockerfile` locally when a containerized CLI is required.
+```bash
+docker run --rm -v "$PWD:/scan:ro" ghcr.io/kkloudtarus/synapse-cli:v0.4.0 scan /scan --fail-on high
+```
+
+Each release publishes it for linux/amd64 and linux/arm64. See
+[`docs/guide/cli.md`](docs/guide/cli.md#container-image-docker) for what it covers and how to use it in CI.
 
 Gate a repository in CI with the reusable action (see [`docs/guide/cli.md`](docs/guide/cli.md#github-action)):
 
@@ -198,14 +218,17 @@ values once into `deploy/.env.local`, which `.gitignore` already covers:
 umask 077
 DB_ADMIN_PASSWORD="$(openssl rand -hex 16)"
 DB_APP_PASSWORD="$(openssl rand -hex 16)"
+DB_HALT_PASSWORD="$(openssl rand -hex 16)"
 BLOB_PASSWORD="$(openssl rand -hex 16)"
 cat > deploy/.env.local <<EOF
 DB_ADMIN_PASSWORD=$DB_ADMIN_PASSWORD
 DB_APP_PASSWORD=$DB_APP_PASSWORD
+DB_HALT_PASSWORD=$DB_HALT_PASSWORD
 BLOB_PASSWORD=$BLOB_PASSWORD
 SYNAPSE_API_TOKEN=$(openssl rand -hex 32)
 SYNAPSE_DB_DSN=postgres://synapse_app:$DB_APP_PASSWORD@postgres:5432/synapse?sslmode=disable
 SYNAPSE_DB_MIGRATION_DSN=postgres://synapse_admin:$DB_ADMIN_PASSWORD@postgres:5432/synapse?sslmode=disable
+SYNAPSE_DB_HALT_WRITER_DSN=postgres://synapse_halt:$DB_HALT_PASSWORD@postgres:5432/synapse?sslmode=disable
 EOF
 
 docker compose --env-file deploy/.env.local \
@@ -221,8 +244,9 @@ open http://localhost:5173                       # dashboard
 ```
 
 Paste the `SYNAPSE_API_TOKEN` from `deploy/.env.local` into the dashboard and accept the
-Acceptable Use Policy. Two roles exist on purpose: `synapse_admin` owns the schema and runs
-migrations, `synapse_app` serves traffic and cannot bypass row level security. PostgreSQL writes
+Acceptable Use Policy. Three roles exist on purpose: `synapse_admin` owns the schema and runs
+migrations, `synapse_app` serves traffic and cannot bypass row level security, and `synapse_halt` is
+the response halt writer the API connects as at startup. PostgreSQL writes
 its initial credentials into the volume, so rotating the env file afterwards does not change the
 stored password; for throwaway local data, reset with
 `docker compose --env-file deploy/.env.local -f deploy/docker-compose.full.yml down -v`.
@@ -249,17 +273,20 @@ For a durable local database, start the dependency stack and point the API at it
 `postgres-init` container creates the application role the API connects as.
 
 ```bash
-docker compose -f deploy/docker-compose.yml up -d   # Postgres + MinIO; same as `make docker-up`
+docker compose -f deploy/docker-compose.yml up -d   # Postgres + S3 (versitygw); same as `make docker-up`
 # The stack's own defaults; set these in deploy/.env to use anything else.
 export DB_PASSWORD="${DB_PASSWORD:-synapse}" DB_APP_PASSWORD="${DB_APP_PASSWORD:-synapse-app}"
+export DB_HALT_PASSWORD="${DB_HALT_PASSWORD:-synapse-halt}"
 export SYNAPSE_DB_DSN="postgres://synapse_app:${DB_APP_PASSWORD}@localhost:5432/synapse?sslmode=disable"
 export SYNAPSE_DB_MIGRATION_DSN="postgres://synapse:${DB_PASSWORD}@localhost:5432/synapse?sslmode=disable"
+export SYNAPSE_DB_HALT_WRITER_DSN="postgres://synapse_halt:${DB_HALT_PASSWORD}@localhost:5432/synapse?sslmode=disable"
 make dev
 ```
 
-Both DSNs are needed. `synapse` owns the schema, migrates it, and grants the runtime role its
-table privileges; `synapse_app` is `NOSUPERUSER NOBYPASSRLS` and is the only role the API will
-serve under. Connecting as the superuser stops the API at startup with
+All three DSNs are needed. `synapse` owns the schema, migrates it, and grants the runtime and
+halt-writer roles their table privileges; `synapse_app` is `NOSUPERUSER NOBYPASSRLS` and is the only
+role the API will serve under; `synapse_halt` writes response halt fences, and without its DSN the
+API exits with `halt-writer database connect failed`. Connecting as the superuser stops the API at startup with
 `rls: runtime DB role cannot enforce isolation: role is SUPERUSER`, because row level security is
 silently a no-op for such a role. These credentials are throwaway local defaults.
 
@@ -320,6 +347,13 @@ Full documentation lives in [`docs/guide/`](docs/guide/README.md): introduction,
 quickstart, features, configuration, CLI, architecture, deployment, and the security model.
 See [`CHANGELOG.md`](CHANGELOG.md) for what has changed.
 
+To [connect services](docs/guide/integrations.md), start with the provider guide for
+[Bitbucket Cloud](docs/guide/ci-integrations.md#bitbucket-cloud-push-and-pull-request-webhooks),
+[Jira](docs/guide/jira-ticketing.md), [Linear](docs/guide/ticket-providers.md#linear) or
+[Notion](docs/guide/document-publishing.md#configure-notion-destination-managed-snapshots)
+(manual PDF snapshots only). The [notifications guide](docs/guide/notifications.md)
+covers personal preferences, channel setup and delivery recovery.
+
 ## Roadmap
 
 Synapse is under active development. The current roadmap extends the shipped platform rather than
@@ -351,6 +385,14 @@ Synapse is built by its founding team and contributors.
 | <img src="https://github.com/H1eu232.png?size=80" width="46" height="46" alt="H1eu232"> | [**H1eu232**](https://github.com/H1eu232) | AI engineer (contributor) |
 | <img src="https://github.com/XUanhoa04.png?size=80" width="46" height="46" alt="XUanhoa04"> | [**XUanhoa04**](https://github.com/XUanhoa04) | AI engineer (contributor) |
 | <img src="https://github.com/thx2an.png?size=80" width="46" height="46" alt="thx2an"> | [**thx2an**](https://github.com/thx2an) | AI engineer (contributor) |
+| <img src="https://github.com/Juan182312.png?size=80" width="46" height="46" alt="Juan182312"> | [**Juan182312**](https://github.com/Juan182312) | Contributor |
+| <img src="https://github.com/tmcmanhcuong.png?size=80" width="46" height="46" alt="tmcmanhcuong"> | [**tmcmanhcuong**](https://github.com/tmcmanhcuong) | Contributor |
+| <img src="https://github.com/kai-techx.png?size=80" width="46" height="46" alt="kai-techx"> | [**kai-techx**](https://github.com/kai-techx) | Contributor |
+| <img src="https://github.com/huyjaky.png?size=80" width="46" height="46" alt="huyjaky"> | [**huyjaky**](https://github.com/huyjaky) | Contributor |
+| <img src="https://github.com/benakaben10.png?size=80" width="46" height="46" alt="benakaben10"> | [**benakaben10**](https://github.com/benakaben10) | Contributor |
+| <img src="https://github.com/leemeo3.png?size=80" width="46" height="46" alt="leemeo3"> | [**leemeo3**](https://github.com/leemeo3) | Contributor |
+| <img src="https://github.com/dragoncoil2609.png?size=80" width="46" height="46" alt="dragoncoil2609"> | [**dragoncoil2609**](https://github.com/dragoncoil2609) | Contributor |
+| <img src="https://github.com/molloyzak13.png?size=80" width="46" height="46" alt="molloyzak13"> | [**molloyzak13**](https://github.com/molloyzak13) | Contributor |
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), the
 [Code of Conduct](CODE_OF_CONDUCT.md), and report vulnerabilities per the

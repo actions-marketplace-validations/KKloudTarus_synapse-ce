@@ -16,7 +16,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/jobcompletion"
+
 	"github.com/KKloudTarus/synapse-ce/internal/domain/engagement"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/privacy"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/recon"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/platform/redact"
@@ -44,6 +47,10 @@ const evidenceKindContainment = "containment_profile"
 // tool attempted, with an allowed/denied verdict – a forensic record of what the tool
 // reached for, including out-of-scope attempts the kernel egress filter dropped.
 const evidenceKindConnectLog = "connect_log"
+
+// StageNoSourceAnswered is the stage of a failed run whose tool asks third-party sources and none of
+// them answered: the search was not observed, so its empty output is not an empty result.
+const StageNoSourceAnswered = "no-source-answered"
 
 // containmentProfile is the sealed record of a run's confinement.
 type containmentProfile struct {
@@ -110,6 +117,10 @@ type Service struct {
 	// sandbox: when sandboxed is true, capability-sensitive tools are permitted *because*
 	// they run sandboxed + egress-restricted, so this stays false in prod.
 	allowCapabilitySensitive bool
+	// capabilityRemediation names the settings an operator changes so the process that runs
+	// recon can confine a capability-sensitive tool. The composition root sets it, because only
+	// it knows whether this process is an API or a worker. Empty uses a generic sentence.
+	capabilityRemediation string
 	// sandboxed reports that the tool runner is the egress-capable SandboxRunner.
 	// When true, capability-sensitive tools are allowed and each run carries a
 	// scope-derived egress policy (compileEgress).
@@ -126,11 +137,25 @@ type Service struct {
 	// redelivery that arrives while a run is still executing is skipped, so a live scan is
 	// never duplicated. nil = no cross-delivery guard (only the terminal-status check).
 	runLock ports.RunLocker
+	// fence keeps a delivery that lost its queue claim from writing the run (#1559 section 2).
+	fence *jobcompletion.Fence
 }
 
 // SetRunLock guards against duplicate concurrent execution of the same run under
 // at-least-once queue redelivery.
 func (s *Service) SetRunLock(l ports.RunLocker) { s.runLock = l }
+
+// SetClaimFencing makes a queued run's writes check its claim in the database: running and requeued
+// states while the claim is current, and the terminal state together with the queue acknowledgement.
+func (s *Service) SetClaimFencing(tx ports.TenantTransactionRunner, queue ports.LeasedJobCompleter) {
+	s.fence = jobcompletion.New(tx, queue)
+}
+
+// fenceOutcomeKey carries the first claim refusal of a delivery back to RunJob, which returns it so the
+// worker abandons the job instead of acknowledging it.
+type fenceOutcomeKey struct{}
+
+type fenceOutcome struct{ err error }
 
 // JobKind is the queue Kind for a recon run.
 const JobKind = "recon"
@@ -183,7 +208,9 @@ func (s *Service) RunJob(ctx context.Context, payload []byte) error {
 			return fmt.Errorf("run lock unavailable for %s (will retry): %w", j.RunID, lerr)
 		}
 		if !ok {
-			return nil
+			// Another delivery holds the run. Acknowledging this one would mark the job done before the
+			// run has an outcome; release it for redelivery instead.
+			return fmt.Errorf("recon run %s is held by another delivery: %w", j.RunID, ports.ErrRetryable)
 		}
 		defer release()
 		runCtx = leaseCtx
@@ -193,44 +220,65 @@ func (s *Service) RunJob(ctx context.Context, payload []byte) error {
 			return fmt.Errorf("run lock unavailable for %s (will retry): %w", j.RunID, lerr)
 		}
 		if !ok {
-			return nil // another worker is executing this run; nothing to do
+			return fmt.Errorf("recon run %s is held by another delivery: %w", j.RunID, ports.ErrRetryable)
 		}
 		defer release()
 	}
+	outcome := &fenceOutcome{}
+	runCtx = context.WithValue(runCtx, fenceOutcomeKey{}, outcome)
 	s.execute(runCtx, j.Actor, shared.ID(j.RunID), j.Tool, target)
+	// The worker's drain deadline cut the run off. The claim is still this delivery's, and the tool was
+	// stopped by the worker rather than by a lost lease: audit it as a drain and release the job, so a
+	// live worker reruns it. execute wrote no terminal state.
+	if drained(ctx) {
+		if claim, ok := ports.QueueClaimFrom(ctx); ok && claim.Completed() {
+			return nil
+		}
+		s.auditAbort(j, target, "drain_expired")
+		return fmt.Errorf("recon run %s cut off by the worker drain deadline: %w", j.RunID, ports.ErrRetryable)
+	}
+	if outcome.err != nil {
+		if claim, ok := ports.QueueClaimFrom(ctx); ok && claim.Completed() {
+			return nil // the terminal state committed with the acknowledgement after an earlier failed write
+		}
+		return outcome.err
+	}
 	// Lease lost mid-run (runCtx cancelled, but NOT a parent shutdown): the in-flight tool was
 	// aborted via runCtx – finalize the run failed + audit the abort.
 	if runCtx.Err() != nil && ctx.Err() == nil {
-		s.finalizeLeaseLost(j, target)
+		s.auditAbort(j, target, "lease_lost")
+		if claim, ok := ports.QueueClaimFrom(ctx); !ok || !claim.Completed() {
+			// The run has no outcome this delivery may write. Release the job: if this delivery still
+			// holds the claim the run is retried; if not, the release is refused and the job abandoned.
+			return fmt.Errorf("recon run %s lease lost: %w", j.RunID, ports.ErrRetryable)
+		}
 	}
 	return nil
 }
 
-// finalizeLeaseLost records a recon run whose lease was lost mid-execution: mark it failed on a
-// FRESH context (the run's own context is cancelled, so execute's finishFailed Save may not have
-// persisted) when not already terminal, and write an append-only audit entry attributing the
-// abort – a lost lease means another worker may now own the host, so we stopped.
-func (s *Service) finalizeLeaseLost(j reconJob, target engagement.Target) {
+// drained reports a run the worker cancelled because its drain deadline passed during shutdown.
+func drained(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), ports.ErrDrainExpired)
+}
+
+// auditAbort audits a recon run stopped mid-execution, attributing the abort. "lease_lost" means
+// another worker may now own the host, so this one stopped. "drain_expired" means this worker was
+// shutting down and its drain deadline passed.
+func (s *Service) auditAbort(j reconJob, target engagement.Target, reason string) {
 	if j.TenantID == nil {
 		return
 	}
+	// The run is not written: the lease passed to another delivery, which owns the run now, or to no
+	// one, and then SweepStaleRuns finalizes it. Writing it failed here overwrote a live owner's run.
 	bg := shared.WithTenant(context.Background(), shared.ID(*j.TenantID))
 	run, err := s.runs.Get(bg, shared.ID(j.RunID))
 	if err != nil {
 		return
 	}
-	if !run.Status.Terminal() {
-		fin := s.clock.Now()
-		run.Status = recon.StatusFailed
-		run.Stage = "lease-lost"
-		run.Error = "run lease lost mid-execution – aborted (another worker may have reclaimed the host)"
-		run.FinishedAt = &fin
-		_ = s.runs.Save(bg, run)
-	}
 	s.guard.AuditDenial(bg, execution.Request{
 		Actor: j.Actor, EngagementID: run.EngagementID, Action: "recon", Target: target,
-		Metadata: map[string]string{"tool": j.Tool, "run": j.RunID, "outcome": "lease_lost"},
-	}, "lease_lost")
+		Metadata: map[string]string{"tool": j.Tool, "run": j.RunID, "outcome": reason},
+	}, reason)
 }
 
 // FailStrandedJob marks the run behind a DEAD-LETTERED recon job failed if it has not already
@@ -310,17 +358,24 @@ func (s *Service) SweepStaleRuns(ctx context.Context, staleFor time.Duration) (i
 		}
 		reclaimed, candidateErr := func() (bool, error) {
 			defer release()
-			// Re-read under the lock: a final delivery may have just finished it.
-			if fresh, gerr := s.runs.Get(ctx, run.ID); gerr == nil && fresh.Status.Terminal() {
-				return false, nil
-			}
 			if stale.TenantID.IsZero() {
 				return false, fmt.Errorf("stranded run %s has no authoritative tenant", run.ID)
 			}
 			// The maintenance loop has no request tenant. ListStaleRunning obtained the
-			// tenant from the owning engagement; verify that binding before its terminal
-			// write so the run cannot move across tenants.
+			// tenant from the owning engagement; every read and write of this run is bound
+			// to it, and the binding is verified before the terminal write so the run
+			// cannot move across tenants.
 			runCtx := shared.WithTenant(ctx, stale.TenantID)
+			// Re-read under the lock: a final delivery may have just finished it. A failed
+			// read leaves the current state unconfirmed, so the stale snapshot must not be
+			// finalized and the candidate must not be counted reclaimed.
+			fresh, gerr := s.runs.Get(runCtx, run.ID)
+			if gerr != nil {
+				return false, fmt.Errorf("re-read stranded run %s: %w", run.ID, gerr)
+			}
+			if fresh.Status.Terminal() {
+				return false, nil
+			}
 			eng, gerr := s.engagements.GetByID(runCtx, run.EngagementID)
 			if gerr != nil {
 				return false, fmt.Errorf("load engagement for stranded run %s: %w", run.ID, gerr)
@@ -407,7 +462,7 @@ func (s *Service) Start(ctx context.Context, actor string, engagementID shared.I
 		s.guard.AuditDenial(ctx, execution.Request{Actor: actor, EngagementID: engagementID, Action: "recon", Target: target, Metadata: map[string]string{"tool": toolName, "stage": "submit"}}, "unknown_tool")
 		return recon.Run{}, fmt.Errorf("%w: unknown recon tool %q", shared.ErrValidation, toolName)
 	}
-	if err := s.checkCapability(tool); err != nil {
+	if err := s.checkSubmitCapability(tool); err != nil {
 		return recon.Run{}, s.denySubmit(ctx, actor, engagementID, tool, target, "capability_sensitive", err)
 	}
 	// Internal execution read (see ports.GetByID): recon.Start is reached only via the
@@ -524,12 +579,23 @@ func (s *Service) execute(ctx context.Context, actor string, runID shared.ID, to
 
 	run.Status = recon.StatusRunning
 	run.Stage = "authorizing"
-	_ = s.saveRun(ctx, &run)
+	if err := s.saveRun(ctx, &run); claimRefused(err) {
+		return // the claim is gone: another delivery owns the run, so nothing runs against the host
+	}
 	s.logs.Publish(rid, fmt.Sprintf("recon %s on %s", tool.Name(), target.Value))
 
 	// Defense-in-depth: re-check capability-sensitivity + the lab-only flag against
 	// the live engagement before any process starts.
 	if err := s.checkCapability(tool); err != nil {
+		// A dispatch-only API queues capability-sensitive runs, so this is where most of
+		// them are refused: audit it like a submit-time denial.
+		s.guard.AuditDenial(ctx, execution.Request{
+			Actor:        actor,
+			EngagementID: run.EngagementID,
+			Action:       tool.Action(),
+			Target:       target,
+			Metadata:     map[string]string{"tool": tool.Name(), "kind": string(target.Kind), "stage": "execute"},
+		}, "capability_sensitive")
 		_ = s.finishFailed(ctx, &run, "authorize", err.Error())
 		return
 	}
@@ -582,16 +648,20 @@ func (s *Service) execute(ctx context.Context, actor string, runID shared.ID, to
 	}
 
 	run.Stage = "running " + tool.Binary()
-	_ = s.saveRun(ctx, &run)
+	if err := s.saveRun(ctx, &run); claimRefused(err) {
+		return // the claim was lost before the tool started
+	}
 	s.logs.Publish(rid, "$ "+spec.Name+" "+strings.Join(spec.Args, " "))
 
 	res, runErr := s.runner.Run(ctx, spec)
 
 	// Seal whatever output we captured into the evidence chain – even on failure,
-	// the attempt is recorded.
-	output := make([]byte, 0, len(res.Stdout)+len(res.Stderr))
+	// the attempt is recorded. A source error on stderr quotes the request URL, which can carry an API key,
+	// so stderr is sealed without URLs and without the credential forms that privacy knows.
+	stderr := privacy.ScrubSecretPatterns(redact.AuditText(string(res.Stderr), nil))
+	output := make([]byte, 0, len(res.Stdout)+len(stderr))
 	output = append(output, res.Stdout...)
-	output = append(output, res.Stderr...)
+	output = append(output, stderr...)
 	if ev, sErr := s.evidence.Seal(ctx, run.EngagementID, evidenceKindTerminalLog, output, actor); sErr == nil {
 		run.EvidenceID = ev.ID
 	} else {
@@ -638,6 +708,16 @@ func (s *Service) execute(ctx context.Context, actor string, runID shared.ID, to
 		_ = s.finishFailed(ctx, &run, "parse", err.Error())
 		return
 	}
+	// A tool that asks third-party sources observed nothing when none of them answered. Its empty
+	// output must not read as "no assets", so the run ends failed with the reason and no observed count.
+	if len(results) == 0 {
+		if sq, ok := tool.(ports.SourceQueryTool); ok {
+			if answered, reason := sq.SourcesAnswered(res.Stderr); !answered {
+				_ = s.finishFailed(ctx, &run, StageNoSourceAnswered, "search not observed: "+reason)
+				return
+			}
+		}
+	}
 
 	// every discovered asset is re-validated against scope before it
 	// is kept; out-of-scope discoveries are dropped and logged, never acted on.
@@ -656,18 +736,26 @@ func (s *Service) execute(ctx context.Context, actor string, runID shared.ID, to
 	}
 
 	run.ResultCount = inScope
+	observed := len(results)
+	run.ObservedCount = &observed
 	run.Status = recon.StatusSucceeded
 	run.Stage = "done"
 	fin := s.clock.Now()
 	run.FinishedAt = &fin
 	_ = s.saveRun(ctx, &run)
-	s.logs.Publish(rid, fmt.Sprintf("done – %d in-scope result(s)", inScope))
+	s.logs.Publish(rid, fmt.Sprintf("done – %d in-scope result(s) of %d reported", inScope, observed))
 }
 
 // finishFailed marks a run failed, persists it, and reports the error on the log
 // stream (the stream is closed by execute's deferred Close). Callers that can make
 // a recovery decision must handle the persistence error.
 func (s *Service) finishFailed(ctx context.Context, run *recon.Run, stage, msg string) error {
+	if drained(ctx) {
+		// The failure is the worker cutting the run off at its drain deadline. The run is redelivered,
+		// so it stays non-terminal for the next delivery.
+		s.logs.Publish(run.ID.String(), "run cut off by the worker drain deadline ("+stage+"); it will be redelivered")
+		return nil
+	}
 	run.Status = recon.StatusFailed
 	run.Stage = stage
 	run.Error = msg
@@ -678,10 +766,45 @@ func (s *Service) finishFailed(ctx context.Context, run *recon.Run, stage, msg s
 	return err
 }
 
+// claimRefused reports a write the claim fence refused: the delivery must stop before it touches the
+// host or seals evidence.
+func claimRefused(err error) bool {
+	return err != nil && (errors.Is(err, ports.ErrStaleLease) || errors.Is(err, jobcompletion.ErrUnavailable))
+}
+
 // saveRun persists a run and surfaces a persistence failure on the log stream so a
 // dropped write is not invisible (the run record + audit could otherwise diverge).
 func (s *Service) saveRun(ctx context.Context, run *recon.Run) error {
-	if err := s.runs.Save(ctx, *run); err != nil {
+	write := func(c context.Context) error { return s.runs.Save(c, *run) }
+	tenantID, _ := shared.TenantFrom(ctx)
+	fenced := s.fence.Guard
+	if run.Status.Terminal() {
+		fenced = s.fence.Commit
+	}
+	claimed, err := fenced(ctx, tenantID, write)
+	if !claimed {
+		err = write(ctx)
+	}
+	if err != nil && claimed && !claimRefused(err) && run.Status.Terminal() {
+		// The terminal commit failed for another reason, so its outcome is unknown. Read the run back:
+		// terminal means it committed with the acknowledgement; otherwise report the failure, so the
+		// worker fails the delivery for retry instead of acknowledging a job whose run has no outcome.
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		stored, readErr := s.runs.Get(readCtx, run.ID)
+		cancel()
+		if readErr == nil && stored.Status.Terminal() {
+			if claim, ok := ports.QueueClaimFrom(ctx); ok {
+				claim.MarkCompleted()
+			}
+			err = nil
+		}
+	}
+	if err != nil && claimed {
+		if outcome, ok := ctx.Value(fenceOutcomeKey{}).(*fenceOutcome); ok && outcome.err == nil {
+			outcome.err = err
+		}
+	}
+	if err != nil {
 		s.logs.Publish(run.ID.String(), "WARN: failed to persist run state: "+err.Error())
 		return err
 	}
@@ -701,14 +824,38 @@ func (s *Service) denySubmit(ctx context.Context, actor string, engagementID sha
 	return err
 }
 
-// checkCapability enforces the containment rule: a capability-sensitive tool (raw sockets)
-// stays behind the sandbox; until it exists, it runs only if explicitly allowed.
+// SetCapabilityRemediation sets the sentence a capability refusal ends with: the settings that
+// give the process running recon a sandbox with scoped egress. The API and the worker need
+// different settings, so each composition root names its own.
+func (s *Service) SetCapabilityRemediation(remediation string) {
+	s.capabilityRemediation = strings.TrimSpace(remediation)
+}
+
+// executesElsewhere reports that submitted runs go to the durable queue, so a worker claims
+// and executes them. The process that executes a run is the one whose sandbox counts.
+func (s *Service) executesElsewhere() bool { return s.jobQueue != nil }
+
+// checkSubmitCapability is the submit-time containment check. When a worker executes the
+// run, this process's sandbox is irrelevant: the worker re-checks its own before any tool
+// starts (checkCapability in execute), so the run is queued and refused there if needed.
+func (s *Service) checkSubmitCapability(tool ports.ReconTool) error {
+	if s.executesElsewhere() {
+		return nil
+	}
+	return s.checkCapability(tool)
+}
+
+// checkCapability enforces the containment rule in the process that runs the tool: a
+// capability-sensitive tool (raw sockets) runs only on the sandbox with kernel egress
+// enforcement, or via the explicit development override. Otherwise it is refused.
 func (s *Service) checkCapability(tool ports.ReconTool) error {
-	// a capability-sensitive tool is permitted when it runs on the
-	// sandbox (contained + egress-restricted), or via the explicit dev override.
-	// Otherwise it stays refused (the interim posture).
 	if tool.CapabilitySensitive() && !s.sandboxed && !s.allowCapabilitySensitive {
-		return fmt.Errorf("%w: %s is capability-sensitive and requires the sandbox; enable SYNAPSE_SANDBOX_ENABLED", shared.ErrForbidden, tool.Name())
+		remediation := s.capabilityRemediation
+		if remediation == "" {
+			remediation = "run it where the sandbox can enforce scoped egress"
+		}
+		return fmt.Errorf("%w: %s is capability-sensitive and needs a sandbox with kernel egress enforcement in the process that runs it, which this process does not have; %s",
+			shared.ErrForbidden, tool.Name(), remediation)
 	}
 	return nil
 }

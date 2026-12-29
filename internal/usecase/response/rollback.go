@@ -10,6 +10,7 @@ import (
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/agent"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/engagement"
+	rdom "github.com/KKloudTarus/synapse-ce/internal/domain/response"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/responsesaga"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 )
@@ -65,10 +66,7 @@ func (s *Service) Revert(ctx context.Context, actionID shared.ID, target engagem
 	if fingerprint != rec.TargetFingerprint {
 		return Record{}, fmt.Errorf("%w: reversal target fingerprint does not match the durable response binding", shared.ErrConflict)
 	}
-	if target.Value != rec.Action.Target.String() {
-		return Record{}, fmt.Errorf("%w: reversal target %q does not match the action target %q", shared.ErrForbidden, target.Value, rec.Action.Target)
-	}
-	if err := bindFingerprint(rec.Action, fingerprint); err != nil {
+	if err := rdom.ValidateTargetBinding(rec.Action, target, fingerprint); err != nil {
 		return Record{}, err
 	}
 	if rec.State == StateReverted {
@@ -212,6 +210,9 @@ func (s *Service) Revert(ctx context.Context, actionID shared.ID, target engagem
 	}
 	attempt, _, err = s.store.StartAttempt(ctx, attempt)
 	if err != nil {
+		if haltFencedDispatch(err) {
+			return Record{}, s.haltFencedReversalConflict(ctx, rec, err)
+		}
 		return Record{}, fmt.Errorf("journal reversal %s before execution: %w", actionID, err)
 	}
 	switch attempt.State {
@@ -452,4 +453,19 @@ func (s *Service) finishRollback(ctx, verifyCtx context.Context, rec Record, att
 		return Record{}, fmt.Errorf("persist response %s rollback audit: %w", rec.ID, err)
 	}
 	return rec, nil
+}
+
+// haltFencedReversalConflict describes a reversal whose own journal insert the halt fence refused. The
+// refusal proves only that this request started no rollback attempt and changed no state: an overlapping
+// request may already have journaled one before the halt. The conflict claims that no rollback attempt
+// exists only when the journal shows none, and otherwise names the attempt it found, left unchanged.
+func (s *Service) haltFencedReversalConflict(ctx context.Context, rec Record, fenceErr error) error {
+	existing, journaled, err := s.store.GetAttempt(ctx, responseAttemptKey(rec.Action, true))
+	if err != nil {
+		return fmt.Errorf("read reversal %s attempt journal after the halt fence refused dispatch (%v): %w", rec.ID, fenceErr, err)
+	}
+	if journaled {
+		return fmt.Errorf("%w: this request did not dispatch reversal %s because tenant response dispatch is halted; the journal already holds a rollback attempt for it in state %s, left unchanged (%w)", shared.ErrConflict, rec.ID, existing.State, fenceErr)
+	}
+	return fmt.Errorf("%w: this request did not dispatch reversal %s because tenant response dispatch is halted; no rollback attempt is journaled for it and this request left the action's state unchanged (%w)", shared.ErrConflict, rec.ID, fenceErr)
 }

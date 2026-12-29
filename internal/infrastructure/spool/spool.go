@@ -21,11 +21,11 @@ import (
 )
 
 type recordRef struct {
-	segment  *segment
-	offset   int64
-	length   int64
-	header   frameHeader
-	observed time.Time
+	segment *segment
+	offset  int64
+	length  int64
+	header  frameHeader
+	eventID shared.ID
 }
 
 type segment struct {
@@ -70,6 +70,11 @@ type Spool struct {
 	corruptionEvents uint64
 	fsyncCount       uint64
 	fsyncTotal       time.Duration
+
+	// recordWork counts the queued record refs that acknowledgement, assigned-tail
+	// lookup and segment deletion visit or move. Tests use it to pin the cost of a
+	// drain; it is never exported or persisted.
+	recordWork uint64
 }
 
 // Open exclusively opens or creates a spool and repairs recoverable torn or
@@ -229,7 +234,7 @@ func (s *Spool) Enqueue(ctx context.Context, item ports.SpoolItem) (fleetagent.S
 	seg.size += int64(len(frame))
 	seg.live++
 	s.totalBytes += int64(len(frame))
-	ref := &recordRef{segment: seg, offset: offset, length: int64(len(frame)), header: unmarshalHeader(frame[:frameHeaderSize]), observed: item.ObservedAt.UTC()}
+	ref := &recordRef{segment: seg, offset: offset, length: int64(len(frame)), header: unmarshalHeader(frame[:frameHeaderSize]), eventID: item.EventID}
 	s.records[priority] = append(s.records[priority], ref)
 	s.state.AssignedThrough[priority] = position.Sequence
 
@@ -257,6 +262,29 @@ func (s *Spool) Enqueue(ctx context.Context, item ports.SpoolItem) (fleetagent.S
 		s.lastSync[priority] = now
 	}
 	return position, nil
+}
+
+// HasQueuedTelemetry checks the in-memory WAL index without reading raw payloads.
+func (s *Spool) HasQueuedTelemetry(ctx context.Context, ids map[shared.ID]struct{}) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ensureOpenLocked(); err != nil {
+		return false, err
+	}
+	for _, priority := range []fleetagent.DeliveryPriority{fleetagent.PriorityP2, fleetagent.PriorityP3} {
+		for i, ref := range s.records[priority] {
+			if i%1024 == 0 && ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			if _, ok := ids[ref.eventID]; ok {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // Peek returns records in strict priority order and sequence order within a
@@ -346,17 +374,16 @@ func (s *Spool) Ack(ctx context.Context, ack ports.SpoolACK) (ports.SpoolACKResu
 	}
 
 	result := ports.SpoolACKResult{HighestACKed: ack.Through}
+	// The lane is sorted by (epoch, sequence), so the acknowledged records form one
+	// contiguous run: from the first record of ack.Epoch through ack.Through.
 	refs := s.records[ack.Priority]
-	kept := refs[:0]
-	for _, ref := range refs {
-		if ref.header.Epoch == ack.Epoch && ref.header.Sequence <= ack.Through {
-			result.RemovedRecords++
-			ref.segment.live--
-			continue
-		}
-		kept = append(kept, ref)
+	lo := laneEpochStart(refs, ack.Epoch)
+	hi := laneAfter(refs, ack.Epoch, ack.Through)
+	for _, ref := range refs[lo:hi] {
+		ref.segment.live--
 	}
-	s.records[ack.Priority] = kept
+	result.RemovedRecords = hi - lo
+	s.removeLaneRangeLocked(ack.Priority, lo, hi)
 	reclaimed, err := s.removeEmptySegmentsLocked()
 	result.ReclaimedBytes = reclaimed
 	if err != nil {
@@ -429,7 +456,7 @@ func (s *Spool) Stats(ctx context.Context) (ports.SpoolStats, error) {
 			lane.Bytes += ref.length
 		}
 		if len(refs) > 0 {
-			lane.OldestUnacked = refs[0].observed
+			lane.OldestUnacked = unixNanoUTC(refs[0].header.ObservedNS)
 		}
 		stats.TotalRecords += lane.Records
 		stats.Priorities = append(stats.Priorities, lane)
@@ -598,10 +625,8 @@ func (s *Spool) highestAssignedLocked(priority fleetagent.DeliveryPriority, epoc
 	if epoch == s.state.CurrentEpoch && s.state.AssignedThrough[priority] > high {
 		high = s.state.AssignedThrough[priority]
 	}
-	for _, ref := range s.records[priority] {
-		if ref.header.Epoch == epoch && ref.header.Sequence > high {
-			high = ref.header.Sequence
-		}
+	if queued := laneHighestSequence(s.records[priority], epoch); queued > high {
+		high = queued
 	}
 	for _, gap := range s.gaps {
 		if gap.Priority == priority && gap.Epoch == epoch && gap.KnownSequence && gap.ToSequence > high {
@@ -664,4 +689,4 @@ func sortRecords(refs []*recordRef) {
 	})
 }
 
-var _ ports.TelemetrySpool = (*Spool)(nil)
+var _ ports.DetectionSpool = (*Spool)(nil)

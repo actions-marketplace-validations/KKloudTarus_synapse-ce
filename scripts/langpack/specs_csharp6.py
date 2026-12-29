@@ -1,16 +1,9 @@
 # C# language-pack rule specs, batch 6 (#189). Clean-room, line-detectable — insecure deserialization
 # formatters, TLS/cert-trust, ASP.NET WebForms, StyleCop-family braces/naming, async deadlock, threading.
-CC = "commentOnlyLine"
+from pathlib import Path
+from runpy import run_path
 
-
-def r(**k):
-    k.setdefault("lang", "cs")
-    k.setdefault("owasp", "")
-    k.setdefault("effort", 15)
-    k.setdefault("tags", ["sast", "csharp"])
-    k.setdefault("cat_desc", k["desc"])
-    k.setdefault("skip", CC)
-    return k
+r = run_path(str(Path(__file__).with_name("csharp_rule_defaults.py")))["rule"]
 
 
 RULES = [
@@ -32,7 +25,7 @@ RULES = [
       re=r'RevocationMode\s*=\s*X509RevocationMode\.NoCheck\b',
       nc='chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;',
       c='chain.ChainPolicy.RevocationMode = X509RevocationMode.Online;'),
-    r(id="cs-hardcoded-symmetric-key", type="vuln", qual="sec", sev="high", cwe="CWE-798", owasp="A02:2021",
+    r(id="cs-hardcoded-symmetric-key", type="vuln", qual="sec", sev="high", cwe="CWE-798", owasp="A07:2021",
       title="Symmetric key from a hard-coded literal",
       desc="A SymmetricSecurityKey is built from a hard-coded string literal.",
       rationale="A signing/encryption key embedded in source is exposed to anyone with the binary (CWE-798).",
@@ -95,7 +88,7 @@ RULES = [
       re=r'ServicePointManager\.ServerCertificateValidationCallback\s*\+?=',
       nc='ServicePointManager.ServerCertificateValidationCallback = (s, c, ch, e) => true;',
       c='// validate the certificate against a pinned thumbprint per request'),
-    r(id="cs-viewstate-mac-disabled", type="vuln", qual="sec", sev="high", cwe="CWE-807", owasp="A08:2021",
+    r(id="cs-viewstate-mac-disabled", type="vuln", qual="sec", sev="high", cwe="CWE-807", owasp="A04:2021",
       title="ViewState MAC disabled",
       desc="EnableViewStateMac is set to false, removing the integrity check on ViewState.",
       rationale="Without the MAC, ViewState can be tampered with and (with ObjectStateFormatter) exploited for RCE (CWE-807).",

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -65,13 +64,26 @@ func (runner *TenantTransactionRunner) RunIndependent(ctx context.Context, tenan
 // and mapping the empty string to NULL means a connection reused outside WithTenant still denies
 // rather than exposing default-tenant rows.
 func WithTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, fn func(pgx.Tx) error) (err error) {
+	return withTenantOptions(ctx, pool, tenantID, pgx.TxOptions{}, fn)
+}
+
+func withTenantOptions(ctx context.Context, pool *pgxpool.Pool, tenantID string, options pgx.TxOptions, fn func(pgx.Tx) error) (err error) {
 	if bound, ok := ctx.Value(tenantTransactionKey{}).(tenantTransaction); ok {
 		if bound.tenantID != tenantID {
 			return fmt.Errorf("%w: nested tenant transaction mismatch", shared.ErrValidation)
 		}
+		if options.IsoLevel == pgx.RepeatableRead {
+			var isolation string
+			if err := bound.tx.QueryRow(ctx, `SHOW transaction_isolation`).Scan(&isolation); err != nil {
+				return err
+			}
+			if isolation != "repeatable read" && isolation != "serializable" {
+				return fmt.Errorf("%w: repeatable read tenant transaction is required", shared.ErrValidation)
+			}
+		}
 		return normalizePersistenceError(fn(bound.tx))
 	}
-	tx, err := pool.Begin(ctx)
+	tx, err := pool.BeginTx(ctx, options)
 	if err != nil {
 		return fmt.Errorf("rls: begin tx: %w", err)
 	}
@@ -84,7 +96,7 @@ func WithTenant(ctx context.Context, pool *pgxpool.Pool, tenantID string, fn fun
 		// context so an already-canceled request context cannot skip releasing the connection.
 		// Keying on a committed flag rather than on err also rolls back when fn panics, which
 		// would otherwise leak the connection back to the pool with an open transaction.
-		rbCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		rbCtx, cancel := context.WithTimeout(context.Background(), ports.TenantRollbackTimeout)
 		defer cancel()
 		_ = tx.Rollback(rbCtx)
 	}()
@@ -167,12 +179,17 @@ func bindTenantTransaction(ctx context.Context, tenantID shared.ID, tx pgx.Tx) c
 // so that path can enforce it at startup, while single-tenant deployments that connect as a
 // superuser and use no RLS-protected table are not forced to change their role.
 func CheckRLSRuntimeRole(ctx context.Context, pool *pgxpool.Pool) error {
-	var super, bypass, databaseCreate, schemaCreate, ownsRLSTable bool
+	var super, bypass, databaseCreate, schemaCreate, ownsRLSTable, memberOfOwner bool
+	// A member of a table owner's role can SET ROLE to the owner and run ALTER TABLE ... NO FORCE ROW LEVEL
+	// SECURITY, so membership in an owner counts as owning. pg_has_role(..., 'MEMBER') holds for direct and
+	// indirect membership whatever its INHERIT and SET options.
 	err := pool.QueryRow(ctx, `SELECT r.rolsuper, r.rolbypassrls,
 		has_database_privilege(current_user, current_database(), 'CREATE'),
 		has_schema_privilege(current_user, 'public', 'CREATE'),
-		EXISTS (SELECT 1 FROM pg_class c WHERE c.relkind IN ('r','p') AND c.relrowsecurity AND c.relowner = r.oid)
-		FROM pg_roles r WHERE r.rolname = current_user`).Scan(&super, &bypass, &databaseCreate, &schemaCreate, &ownsRLSTable)
+		EXISTS (SELECT 1 FROM pg_class c WHERE c.relkind IN ('r','p') AND c.relrowsecurity AND c.relowner = r.oid),
+		EXISTS (SELECT 1 FROM pg_class c WHERE c.relkind IN ('r','p') AND c.relrowsecurity AND c.relowner <> r.oid
+			AND pg_has_role(r.oid, c.relowner, 'MEMBER'))
+		FROM pg_roles r WHERE r.rolname = current_user`).Scan(&super, &bypass, &databaseCreate, &schemaCreate, &ownsRLSTable, &memberOfOwner)
 	if err != nil {
 		return fmt.Errorf("rls: inspect runtime role: %w", err)
 	}
@@ -183,6 +200,8 @@ func CheckRLSRuntimeRole(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("rls: runtime DB role %w: role has BYPASSRLS, which bypasses row level security", errRLSRoleBypasses)
 	case ownsRLSTable:
 		return fmt.Errorf("rls: runtime DB role %w: role owns an RLS table", errRLSRoleBypasses)
+	case memberOfOwner:
+		return fmt.Errorf("rls: runtime DB role %w: role is a member of an RLS table owner and can act as it", errRLSRoleBypasses)
 	case schemaCreate || databaseCreate:
 		return fmt.Errorf("rls: runtime DB role %w: role has schema or database DDL authority", errRLSRoleBypasses)
 	default:

@@ -1,14 +1,7 @@
-CC = "commentOnlyLine"
+from pathlib import Path
+from runpy import run_path
 
-
-def r(**k):
-    k.setdefault("lang", "py")
-    k.setdefault("owasp", "")
-    k.setdefault("effort", 15)
-    k.setdefault("tags", ["sast", "python", "security"])
-    k.setdefault("cat_desc", k["desc"])
-    k.setdefault("skip", CC)
-    return k
+r = run_path(str(Path(__file__).with_name("python_rule_defaults.py")))["security_rule"]
 
 
 # Python security pack, batch 8: Django cookie/HSTS hardening, sqlite executescript.
@@ -19,7 +12,7 @@ RULES = [
       remediation="Set SESSION_COOKIE_HTTPONLY = True.",
       source="https://cwe.mitre.org/data/definitions/1004.html",
       re=r"SESSION_COOKIE_HTTPONLY\s*=\s*False\b", nc="SESSION_COOKIE_HTTPONLY = False", c="SESSION_COOKIE_HTTPONLY = True"),
-    r(id="python-django-hsts-zero", type="hotspot", qual="sec", sev="medium", cwe="CWE-319", owasp="A05:2021",
+    r(id="python-django-hsts-zero", type="hotspot", qual="sec", sev="medium", cwe="CWE-319", owasp="A02:2021",
       title="Django HSTS disabled", desc="SECURE_HSTS_SECONDS = 0 disables HTTP Strict Transport Security.",
       rationale="Without HSTS, browsers may connect over plaintext HTTP and be downgraded.",
       remediation="Set SECURE_HSTS_SECONDS to a positive value (e.g. 31536000) once HTTPS is stable.",

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -155,13 +156,21 @@ func (r *EngagementRepository) Delete(ctx context.Context, id shared.ID) error {
 	return WithContextTenant(ctx, r.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `DELETE FROM engagements WHERE id=$1`, id.String()); err != nil {
 			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+			if errors.As(err, &pgErr) && isForeignKeyBlock(pgErr.Code) {
 				switch pgErr.ConstraintName {
-				case "fk_scan_runs_engagement", "fk_scan_run_lanes_engagement":
+				case "fk_scan_runs_engagement", "fk_scan_runs_engagement_tenant", "fk_scan_run_lanes_engagement":
 					return fmt.Errorf("%w: engagement has retained scan-run provenance", shared.ErrConflict)
 				case "ticket_mappings_engagement_fk", "ticket_intents_finding_fk":
 					return fmt.Errorf("%w: engagement has retained durable ticket intents", shared.ErrConflict)
 				}
+			}
+			// The evidence custody chain is append-only and its trigger raises P0001 rather than
+			// a constraint violation, so it has no ConstraintName to switch on. Without this the
+			// refusal reached the caller as an unclassified error and became a 500 marked
+			// retryable, which it is not: every retry raises the same trigger. The sealed chain
+			// is a safety invariant, so the answer is an honest refusal, never a weaker trigger.
+			if errors.As(err, &pgErr) && pgErr.Code == "P0001" && strings.Contains(pgErr.Message, "append-only") {
+				return fmt.Errorf("%w: engagement has sealed evidence, which is append-only and cannot be deleted", shared.ErrConflict)
 			}
 			return fmt.Errorf("delete engagement: %w", err)
 		}
@@ -230,6 +239,10 @@ func (r *EngagementRepository) GetByHostAssetID(ctx context.Context, tenantID, a
 
 // ListPromotionReconciliationScopes returns every non-project tenant and engagement
 // pair for process-local recovery. Each engagement query remains RLS-scoped.
+//
+// The tenant list is read and its rows closed before the first per-tenant transaction.
+// Holding the tenant cursor open while WithTenant acquires a second connection
+// deadlocks a one-connection pool.
 func (r *EngagementRepository) ListPromotionReconciliationScopes(ctx context.Context) ([]ports.PromotionReconciliationScope, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -238,13 +251,21 @@ func (r *EngagementRepository) ListPromotionReconciliationScopes(ctx context.Con
 	if err != nil {
 		return nil, fmt.Errorf("list promotion reconciliation tenants: %w", err)
 	}
-	defer tenants.Close()
-	var out []ports.PromotionReconciliationScope
+	var tenantIDs []shared.ID
 	for tenants.Next() {
 		var tenantID shared.ID
 		if err := tenants.Scan(&tenantID); err != nil {
+			tenants.Close()
 			return nil, fmt.Errorf("scan promotion reconciliation tenant: %w", err)
 		}
+		tenantIDs = append(tenantIDs, tenantID)
+	}
+	tenants.Close()
+	if err := tenants.Err(); err != nil {
+		return nil, fmt.Errorf("list promotion reconciliation tenants: %w", err)
+	}
+	var out []ports.PromotionReconciliationScope
+	for _, tenantID := range tenantIDs {
 		if err := WithTenant(ctx, r.pool, tenantID.String(), func(tx pgx.Tx) error {
 			rows, err := tx.Query(ctx, `SELECT id FROM engagements WHERE project_id IS NULL AND host_asset_id IS NULL ORDER BY id`)
 			if err != nil {
@@ -265,9 +286,6 @@ func (r *EngagementRepository) ListPromotionReconciliationScopes(ctx context.Con
 		}); err != nil {
 			return nil, err
 		}
-	}
-	if err := tenants.Err(); err != nil {
-		return nil, fmt.Errorf("list promotion reconciliation tenants: %w", err)
 	}
 	return out, nil
 }
@@ -397,6 +415,106 @@ func (r *EngagementRepository) ListTenantIDs(ctx context.Context) ([]shared.ID, 
 		out = append(out, tenantID)
 	}
 	return out, rows.Err()
+}
+
+// Probe batches start at engagementOwnerFirstProbeBatch tenants and double up to
+// engagementOwnerMaxProbeBatch. Each tenant costs two statements (rebind, then the predicated
+// read), and a batch runs to its end even after a hit, so a fixed 256-tenant batch made an owner
+// near the front pay for 512 statements. Doubling keeps the tenants probed below 2R+8 for owner
+// rank R, while a late owner still needs only a few round trips: 8 for rank 1,002.
+const (
+	engagementOwnerFirstProbeBatch = 8
+	engagementOwnerMaxProbeBatch   = 256
+)
+
+// ResolveEngagementOwner returns the tenant recorded on the standalone engagement id, the same
+// answer a GetByIDInTenant loop over ListTenantIDs gives, in one read-only transaction.
+//
+// The loop it replaces opened one transaction per tenant up to the owner, so startup cost grew
+// with the owner's rank in the directory. Here the tenant list and every probe share one
+// transaction. Each probe rebinds app.current_tenant with set_config(..., true) and then reads
+// through the same predicate as GetByIDInTenant, so row-level security filters every read under
+// the runtime role and a row counts only when its recorded tenant equals the tenant bound. Probes
+// are pipelined in doubling batches: for owner rank R this is 1 transaction and about
+// log2(R/8) probe round trips, plus one per further 256 tenants. An engagement no tenant owns
+// returns ErrNotFound.
+func (r *EngagementRepository) ResolveEngagementOwner(ctx context.Context, id shared.ID) (owner shared.ID, err error) {
+	if id.IsZero() {
+		return "", fmt.Errorf("%w: engagement owner lookup needs an engagement id", shared.ErrValidation)
+	}
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return "", fmt.Errorf("begin engagement owner lookup: %w", err)
+	}
+	defer func() {
+		rbCtx, cancel := context.WithTimeout(context.Background(), ports.TenantRollbackTimeout)
+		defer cancel()
+		_ = tx.Rollback(rbCtx)
+	}()
+	tenants, err := tenantDirectory(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	for start, size := 0, engagementOwnerFirstProbeBatch; start < len(tenants); start, size = start+size, min(2*size, engagementOwnerMaxProbeBatch) {
+		end := min(start+size, len(tenants))
+		owner, err = probeEngagementOwner(ctx, tx, id, tenants[start:end])
+		if err != nil || !owner.IsZero() {
+			return owner, err
+		}
+	}
+	return "", fmt.Errorf("%w: engagement %s is not recorded in any tenant", shared.ErrNotFound, id)
+}
+
+// tenantDirectory reads the nonempty tenant ids in the order ListTenantIDs returns them.
+func tenantDirectory(ctx context.Context, tx pgx.Tx) ([]shared.ID, error) {
+	rows, err := tx.Query(ctx, `SELECT id FROM tenants WHERE id <> '' ORDER BY id COLLATE "C"`)
+	if err != nil {
+		return nil, fmt.Errorf("list engagement owner tenants: %w", err)
+	}
+	defer rows.Close()
+	out := make([]shared.ID, 0)
+	for rows.Next() {
+		var tenantID shared.ID
+		if err := rows.Scan(&tenantID); err != nil {
+			return nil, fmt.Errorf("scan engagement owner tenant: %w", err)
+		}
+		out = append(out, tenantID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list engagement owner tenants: %w", err)
+	}
+	return out, nil
+}
+
+// probeEngagementOwner asks each tenant in order, in one pipelined round trip, whether it records
+// the engagement. It returns the first tenant whose bound read finds the row with that tenant
+// recorded, or an empty id when none does.
+func probeEngagementOwner(ctx context.Context, tx pgx.Tx, id shared.ID, tenants []shared.ID) (shared.ID, error) {
+	batch := &pgx.Batch{}
+	for _, tenantID := range tenants {
+		batch.Queue(`SELECT set_config('app.current_tenant', $1, true)`, tenantID.String())
+		batch.Queue(`SELECT tenant_id FROM engagements
+			WHERE id=$1 AND project_id IS NULL AND host_asset_id IS NULL AND tenant_id=$2`, id.String(), tenantID.String())
+	}
+	results := tx.SendBatch(ctx, batch)
+	defer func() { _ = results.Close() }()
+	for _, tenantID := range tenants {
+		if _, err := results.Exec(); err != nil {
+			return "", fmt.Errorf("bind tenant %s for engagement owner lookup: %w", tenantID, err)
+		}
+		var recorded string
+		err := results.QueryRow().Scan(&recorded)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("read engagement %s in tenant %s: %w", id, tenantID, err)
+		}
+		if recorded == tenantID.String() {
+			return tenantID, nil
+		}
+	}
+	return "", nil
 }
 
 func (r *EngagementRepository) ListReconciliationEngagements(ctx context.Context, tenantID, after shared.ID, snapshotAt time.Time, limit int) (ports.ReconciliationEngagementPage, error) {

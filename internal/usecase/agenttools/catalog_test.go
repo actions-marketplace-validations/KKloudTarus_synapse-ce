@@ -976,3 +976,69 @@ func TestListReconToolsReportsRiskAndKinds(t *testing.T) {
 		t.Errorf("risk classes wrong: %+v", out.Tools)
 	}
 }
+
+// Read-only classification decides whether an MCP client may retry a failed call. Every advertised
+// tool is classified, and every propose tool and start_recon are writes.
+func TestIsReadOnlyToolClassifiesEveryTool(t *testing.T) {
+	writes := map[string]bool{
+		ToolStartRecon: true, ToolProposePlan: true, ToolProposeFinding: true, ToolProposeReachability: true,
+		ToolProposeSASTValidation: true, ToolProposeCritique: true, ToolProposeRiskNarrative: true,
+		ToolProposeThreat: true, ToolProposeWriteupDraft: true, ToolProposeAttackChain: true,
+		ToolProposeVexJustification: true, ToolProposeInvestigation: true,
+	}
+	for name, write := range writes {
+		if IsReadOnlyTool(name) == write {
+			t.Fatalf("%s: read-only = %v, want %v", name, IsReadOnlyTool(name), !write)
+		}
+	}
+	for name := range readOnlyTools {
+		if writes[name] {
+			t.Fatalf("%s is listed as both read-only and a write", name)
+		}
+	}
+	if IsReadOnlyTool("unknown_tool") {
+		t.Fatal("an unknown tool must not be read-only")
+	}
+}
+
+func TestReachabilityCombinesSplitPackageCopies(t *testing.T) {
+	const preset = "pkg:npm/preset@1.0.0"
+	doc := &sbom.SBOM{
+		Components: []sbom.Component{
+			{Name: "web", Version: "1.0.0", PURL: "pkg:npm/web@1.0.0"},
+			{Name: "mcp", Version: "1.0.0", PURL: "pkg:npm/mcp@1.0.0"},
+			{Name: "preset", Version: "1.0.0", PURL: preset, DependencyRef: "synapse:bun:bun.lock:web/preset"},
+			{Name: "preset", Version: "1.0.0", PURL: preset, DependencyRef: "synapse:bun:bun.lock:mcp/preset"},
+			{Name: "workerd", Version: "1.0.0", PURL: "pkg:npm/workerd@1.0.0"},
+			{Name: "workerd", Version: "2.0.0", PURL: "pkg:npm/workerd@2.0.0"},
+		},
+		Dependencies: []sbom.Dependency{
+			{Ref: "pkg:npm/web@1.0.0", DependsOn: []string{"synapse:bun:bun.lock:web/preset"}},
+			{Ref: "pkg:npm/mcp@1.0.0", DependsOn: []string{"synapse:bun:bun.lock:mcp/preset"}},
+			{Ref: "synapse:bun:bun.lock:web/preset", Scope: "peer", DependsOn: []string{"pkg:npm/workerd@2.0.0"}},
+			{Ref: "synapse:bun:bun.lock:mcp/preset", Scope: "peer", DependsOn: []string{"pkg:npm/workerd@1.0.0"}},
+		},
+	}
+	var copied reachabilityView
+	fillReachability(&copied, doc, "preset", "1.0.0")
+	if !copied.InDependencyGraph || copied.Direct || copied.Depth != 2 || copied.Path[1] != preset {
+		t.Errorf("split copies = %+v, want a transitive graph member named by its package", copied)
+	}
+	if got := strings.Join(copied.Introducers, ","); got != "pkg:npm/mcp@1.0.0,pkg:npm/web@1.0.0" {
+		t.Errorf("introducers = %s, want every copy's parent", got)
+	}
+	var peer reachabilityView
+	fillReachability(&peer, doc, "workerd", "1.0.0")
+	if peer.Direct || peer.Depth != 3 || strings.Join(peer.Path, ",") != "pkg:npm/mcp@1.0.0,"+preset+",pkg:npm/workerd@1.0.0" {
+		t.Errorf("peer behind a split copy = %+v, want transitive at depth 3", peer)
+	}
+
+	// A third copy installed at the root makes the package direct.
+	doc.Components = append(doc.Components, sbom.Component{Name: "preset", Version: "1.0.0", PURL: preset, DependencyRef: "synapse:bun:bun.lock:preset"})
+	doc.Dependencies = append(doc.Dependencies, sbom.Dependency{Ref: "synapse:bun:bun.lock:preset", DependsOn: []string{"pkg:npm/workerd@2.0.0"}})
+	var rooted reachabilityView
+	fillReachability(&rooted, doc, "preset", "1.0.0")
+	if !rooted.Direct || rooted.Depth != 1 || strings.Join(rooted.Introducers, ",") != "pkg:npm/mcp@1.0.0,"+preset+",pkg:npm/web@1.0.0" {
+		t.Errorf("rooted copy = %+v, want direct with three introducers", rooted)
+	}
+}

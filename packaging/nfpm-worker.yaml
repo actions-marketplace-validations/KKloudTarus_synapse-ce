@@ -45,6 +45,18 @@ contents:
       mode: 0755
       owner: root
       group: root
+  - src: ./dist/worker-tool-hashes
+    dst: /usr/share/synapse/worker-tool-hashes
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ./packaging/sysctl/90-synapse-worker.conf
+    dst: /usr/lib/sysctl.d/90-synapse-worker.conf
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
   - src: ./packaging/systemd/synapse-worker.service
     dst: /usr/lib/systemd/system/synapse-worker.service
     file_info:
@@ -67,6 +79,42 @@ contents:
     dst: /usr/lib/systemd/system/synapse-egress-broker.service
     file_info:
       mode: 0644
+      owner: root
+      group: root
+  - src: ./packaging/systemd/synapse-host-unhealthy@.service
+    dst: /usr/lib/systemd/system/synapse-host-unhealthy@.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ./packaging/scripts/mark-host-unhealthy.sh
+    dst: /usr/libexec/synapse/mark-host-unhealthy
+    file_info:
+      mode: 0755
+      owner: root
+      group: root
+  - src: ./packaging/systemd/synapse-asg-lifecycle.service
+    dst: /usr/lib/systemd/system/synapse-asg-lifecycle.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ./packaging/systemd/synapse-worker-drain.path
+    dst: /usr/lib/systemd/system/synapse-worker-drain.path
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ./packaging/systemd/synapse-worker-drain.service
+    dst: /usr/lib/systemd/system/synapse-worker-drain.service
+    file_info:
+      mode: 0644
+      owner: root
+      group: root
+  - src: ./packaging/scripts/asg-lifecycle.sh
+    dst: /usr/libexec/synapse/asg-lifecycle
+    file_info:
+      mode: 0755
       owner: root
       group: root
   - src: ./packaging/scripts/render-worker-runtime-env.sh

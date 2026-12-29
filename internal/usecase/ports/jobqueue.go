@@ -3,9 +3,18 @@ package ports
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
+)
+
+// The stale-job sweeper allows for cleanup before a retry becomes visible and is claimed.
+const (
+	TenantRollbackTimeout = 5 * time.Second
+	RunLockReleaseTimeout = 5 * time.Second
+	DefaultJobBackoff     = 10 * time.Second
+	DefaultJobPoll        = time.Second
 )
 
 // QueuedJob is a unit of deferred work claimed from the JobQueue. Payload is an opaque,
@@ -22,11 +31,17 @@ type QueuedJob struct {
 
 // ErrStaleLease indicates that the claimed job was reclaimed by another worker.
 var (
+	// ErrInvalidScanJobRecord identifies a stored scan job that cannot be decoded.
+	ErrInvalidScanJobRecord = errors.New("invalid stored scan job")
 	// ErrStaleLease indicates that the claimed job was reclaimed by another worker.
 	ErrStaleLease = errors.New("job lease is stale: the job was reclaimed by another worker")
 	// ErrRetryable tells the claim loop to release the current delivery without consuming an
 	// attempt. It is used when another worker owns the run-level execution lease.
 	ErrRetryable = errors.New("job execution is temporarily owned by another worker")
+	// ErrDrainExpired is the cancellation cause of a run the worker cut off when its drain deadline
+	// passed during shutdown. The claim is still held: the handler must not commit a terminal state,
+	// and returns ErrRetryable so the job is released for another worker.
+	ErrDrainExpired = errors.New("worker drain deadline passed")
 )
 
 type JobStats struct {
@@ -40,11 +55,22 @@ type JobStats struct {
 type JobStatus struct {
 	Attempts     int
 	DeadLettered bool
+	Active       bool // queued or claimed, including a refunded delivery with zero attempts
 }
 
 type JobStatusReader interface {
 	JobStatus(ctx context.Context, id string) (JobStatus, error)
 }
+
+// ImportedLicenseQueue lets the sweeper check one license delivery via JobStatus
+// before a native run exists. Other jobs keep their independently generated IDs.
+type ImportedLicenseQueue interface {
+	EnqueueImportedLicense(ctx context.Context, scanID string, payload []byte) (string, error)
+}
+
+// ImportedLicenseQueueID namespaces the server-issued, globally unique scan ID
+// separately from generated queue IDs. JobStatus still requires the owning tenant.
+func ImportedLicenseQueueID(scanID string) string { return "sca-license:" + scanID }
 
 // AggregateJobQueueStatsReader reads queue totals across all tenants for
 // operator-only telemetry. Implementations retain tenant isolation internally
@@ -126,3 +152,65 @@ type LeaseRunLocker interface {
 	RunLocker
 	TryLockLeased(ctx context.Context, runID string) (leaseCtx context.Context, release func(), ok bool, err error)
 }
+
+// LeasedJobCompleter marks a claimed job done only while the caller still owns it: the job is claimed at
+// this fence and its lease has not expired by the store's clock. Called inside a tenant transaction it
+// joins that transaction, so a handler commits its terminal domain state and the queue acknowledgement
+// together or not at all (#1559 section 2). It returns ErrStaleLease when the claim is no longer held.
+//
+// Complete is the fence-only acknowledgement. A caller whose first transaction held the job's row lock
+// and rolled back may use it for its fallback commit: a reclaim always advances the fence under that
+// lock, so an unchanged fence proves no other worker owns the job even if the lease expired meanwhile.
+//
+// VerifyClaim locks the job's row and checks the same claim without completing it, so a handler can
+// fence an intermediate write (a run marked running or requeued) inside its own transaction.
+type LeasedJobCompleter interface {
+	CompleteLeased(ctx context.Context, id string, fence int64) error
+	Complete(ctx context.Context, id string, fence int64) error
+	VerifyClaim(ctx context.Context, id string, fence int64) error
+}
+
+// QueueClaim is the claim a handler runs under. The worker binds it to the handler's context; a handler
+// that completes the job itself, inside its own transaction, calls MarkCompleted so the worker does not
+// acknowledge the job a second time.
+type QueueClaim struct {
+	ID         string
+	Fence      int64
+	completed  *atomic.Bool
+	completing *atomic.Bool
+}
+
+type queueClaimKey struct{}
+
+// WithQueueClaim binds a claim to ctx.
+func WithQueueClaim(ctx context.Context, id string, fence int64) (context.Context, QueueClaim) {
+	claim := QueueClaim{ID: id, Fence: fence, completed: new(atomic.Bool), completing: new(atomic.Bool)}
+	return context.WithValue(ctx, queueClaimKey{}, claim), claim
+}
+
+// QueueClaimFrom returns the claim bound to ctx, if any.
+func QueueClaimFrom(ctx context.Context) (QueueClaim, bool) {
+	claim, ok := ctx.Value(queueClaimKey{}).(QueueClaim)
+	return claim, ok && claim.completed != nil
+}
+
+// MarkCompleted records that the handler committed the job's completion itself.
+func (c QueueClaim) MarkCompleted() {
+	if c.completed != nil {
+		c.completed.Store(true)
+	}
+}
+
+// MarkCompleting records that the handler is committing the job's completion. Its transaction holds the
+// job's row lock, so a heartbeat would only wait on it; the worker skips heartbeats from here on.
+func (c QueueClaim) MarkCompleting() {
+	if c.completing != nil {
+		c.completing.Store(true)
+	}
+}
+
+// Completing reports whether the handler has started committing the job's completion.
+func (c QueueClaim) Completing() bool { return c.completing != nil && c.completing.Load() }
+
+// Completed reports whether the handler committed the job's completion itself.
+func (c QueueClaim) Completed() bool { return c.completed != nil && c.completed.Load() }

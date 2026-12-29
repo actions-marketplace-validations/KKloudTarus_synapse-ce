@@ -3,7 +3,9 @@ package memory
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/detectionprovenance"
@@ -19,15 +21,86 @@ type provenanceKey struct {
 
 // DetectionProvenanceStore is a tenant-isolated in-memory current projection plus immutable history.
 type DetectionProvenanceStore struct {
-	mu          sync.Mutex
-	current     map[shared.ID]map[provenanceKey]detectionprovenance.Current
-	transitions map[shared.ID]map[provenanceKey][]detectionprovenance.Transition
+	mu            sync.Mutex
+	failureAudits map[fleetAuditKey]reconciliationAudit
+	current       map[shared.ID]map[provenanceKey]detectionprovenance.Current
+	transitions   map[shared.ID]map[provenanceKey][]detectionprovenance.Transition
 }
 
 var _ ports.DetectionProvenanceStore = (*DetectionProvenanceStore)(nil)
 
 func NewDetectionProvenanceStore() *DetectionProvenanceStore {
 	return &DetectionProvenanceStore{current: map[shared.ID]map[provenanceKey]detectionprovenance.Current{}, transitions: map[shared.ID]map[provenanceKey][]detectionprovenance.Transition{}}
+}
+
+type reconciliationAudit struct {
+	intent    ports.FleetAuditIntent
+	delivered bool
+}
+
+func (s *DetectionProvenanceStore) QueueReconciliationAudit(ctx context.Context, intent ports.FleetAuditIntent) error {
+	tenant, err := provenanceTenant(ctx)
+	if err != nil {
+		return err
+	}
+	intent, err = intent.Normalize()
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := fleetAuditKey{tenant: tenant, id: intent.ID}
+	if first, ok := s.failureAudits[key]; ok {
+		intent.Entry.At = first.intent.Entry.At
+		if !ports.SameFleetAuditIntent(first.intent, intent) {
+			return fmt.Errorf("%w: reconciliation audit key already names different content", shared.ErrConflict)
+		}
+		return nil
+	}
+	if s.failureAudits == nil {
+		s.failureAudits = make(map[fleetAuditKey]reconciliationAudit)
+	}
+	s.failureAudits[key] = reconciliationAudit{intent: intent}
+	return nil
+}
+
+func (s *DetectionProvenanceStore) ListPendingFleetAudits(ctx context.Context) ([]ports.FleetAuditIntent, error) {
+	tenant, err := provenanceTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var pending []ports.FleetAuditIntent
+	for key, observation := range s.failureAudits {
+		if key.tenant == tenant && !observation.delivered {
+			pending = append(pending, cloneMemoryFleetAuditIntent(observation.intent))
+		}
+	}
+	slices.SortFunc(pending, func(a, b ports.FleetAuditIntent) int {
+		if order := a.Entry.At.Compare(b.Entry.At); order != 0 {
+			return order
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return pending, nil
+}
+
+func (s *DetectionProvenanceStore) AcknowledgeFleetAudit(ctx context.Context, id string) error {
+	tenant, err := provenanceTenant(ctx)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := fleetAuditKey{tenant: tenant, id: id}
+	observation, ok := s.failureAudits[key]
+	if !ok {
+		return shared.ErrNotFound
+	}
+	observation.delivered = true
+	s.failureAudits[key] = observation
+	return nil
 }
 
 func provenanceTenant(ctx context.Context) (shared.ID, error) {
@@ -167,7 +240,11 @@ func (s *DetectionProvenanceStore) ListCurrent(ctx context.Context, engagementID
 	return out, nil
 }
 
-func (s *DetectionProvenanceStore) ListPending(ctx context.Context) ([]detectionprovenance.Current, error) {
+func (s *DetectionProvenanceStore) ListPending(ctx context.Context, after ports.PendingCursor, limit int) ([]detectionprovenance.Current, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("%w: a pending page needs a positive limit", shared.ErrValidation)
+	}
+	limit = min(limit, ports.MaxPendingPage)
 	tenant, err := provenanceTenant(ctx)
 	if err != nil {
 		return nil, err
@@ -179,7 +256,9 @@ func (s *DetectionProvenanceStore) ListPending(ctx context.Context) ([]detection
 		if value.Status != detectionprovenance.StatusPending {
 			continue
 		}
-		value.PendingInput = append([]byte(nil), value.PendingInput...)
+		if value.EngagementID < after.EngagementID || (value.EngagementID == after.EngagementID && value.DetectionID <= after.DetectionID) {
+			continue
+		}
 		out = append(out, value)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -188,6 +267,43 @@ func (s *DetectionProvenanceStore) ListPending(ctx context.Context) ([]detection
 		}
 		return out[i].EngagementID < out[j].EngagementID
 	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	for i := range out {
+		out[i].PendingInput = append([]byte(nil), out[i].PendingInput...)
+	}
+	return out, nil
+}
+
+func (s *DetectionProvenanceStore) ListEngagementPending(ctx context.Context, engagementID, afterDetectionID shared.ID, limit int) ([]detectionprovenance.Current, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("%w: a pending page needs a positive limit", shared.ErrValidation)
+	}
+	if engagementID.IsZero() {
+		return nil, fmt.Errorf("%w: an engagement pending page needs an engagement", shared.ErrValidation)
+	}
+	limit = min(limit, ports.MaxPendingPage)
+	tenant, err := provenanceTenant(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]detectionprovenance.Current, 0)
+	for key, value := range s.current[tenant] {
+		if key.engagement != engagementID || value.Status != detectionprovenance.StatusPending || key.detection <= afterDetectionID {
+			continue
+		}
+		out = append(out, value)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DetectionID < out[j].DetectionID })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	for i := range out {
+		out[i].PendingInput = append([]byte(nil), out[i].PendingInput...)
+	}
 	return out, nil
 }
 

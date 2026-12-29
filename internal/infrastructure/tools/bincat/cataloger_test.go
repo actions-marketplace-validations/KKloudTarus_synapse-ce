@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"testing"
+
+	"github.com/KKloudTarus/synapse-ce/internal/domain/sbom"
 )
 
 func TestNormalizePyPI(t *testing.T) {
@@ -42,11 +44,11 @@ func TestLooksLikeBinary(t *testing.T) {
 	if err := os.WriteFile(txt, []byte("#!/bin/sh\necho hi\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !looksLikeBinary(elf) {
-		t.Error("ELF magic must be recognized")
+	if binary, err := looksLikeBinary(elf); err != nil || !binary {
+		t.Errorf("ELF magic must be recognized: err=%v", err)
 	}
-	if looksLikeBinary(txt) {
-		t.Error("a shell script must not look like a binary")
+	if binary, err := looksLikeBinary(txt); err != nil || binary {
+		t.Errorf("a shell script must not look like a binary: err=%v", err)
 	}
 }
 
@@ -84,22 +86,24 @@ func TestBuildInfoComponents(t *testing.T) {
 			{Path: "no.version/y", Version: ""}, // unresolved → filtered
 		},
 	}
-	comps := buildInfoComponents(bi)
 	purls := map[string]bool{}
-	for _, c := range comps {
+	count := 0
+	buildInfoComponents(bi, func(c sbom.Component) bool {
+		count++
 		purls[c.PURL] = true
 		if c.Scope != "production" {
 			t.Errorf("Go components should be production scope, got %q for %q", c.Scope, c.PURL)
 		}
-	}
+		return true
+	})
 	if !purls["pkg:golang/github.com/gin-gonic/gin@v1.9.1"] {
 		t.Error("a resolved dependency must be cataloged")
 	}
 	if !purls["pkg:golang/new.example/x@v2.0.0"] { // replacement is used, not the original
 		t.Error("a replaced dependency must be cataloged as its replacement")
 	}
-	if purls["pkg:golang/example.com/app@(devel)"] || len(comps) != 2 {
-		t.Errorf("the (devel) main module and the empty-version dep must be filtered, got %d: %+v", len(comps), comps)
+	if purls["pkg:golang/example.com/app@(devel)"] || count != 2 {
+		t.Errorf("the (devel) main module and the empty-version dep must be filtered, got %d: %+v", count, purls)
 	}
 }
 

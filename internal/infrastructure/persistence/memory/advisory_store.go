@@ -20,8 +20,9 @@ import (
 type AdvisoryStore struct {
 	mu        sync.RWMutex
 	byID      map[string]advisory.Advisory
-	byKey     map[string][]string // "ecosystem\x00package" -> advisory ids (resolved via byID); NUL separator is collision-proof (excluded from canonical names), matching the pg adapter
-	updatedAt time.Time           // time of the last Upsert, reported as corpus freshness (the in-memory corpus carries no per-advisory publish date)
+	byKey     map[string][]string                  // "ecosystem\x00package" -> advisory ids (resolved via byID); NUL separator is collision-proof (excluded from canonical names), matching the pg adapter
+	updatedAt time.Time                            // time of the last Upsert, reported as corpus freshness (the in-memory corpus carries no per-advisory publish date)
+	withheld  map[[2]string]ports.WithheldAdvisory // (source, record) -> record an import withheld
 }
 
 // NewAdvisoryStore returns an empty in-memory advisory store.
@@ -30,8 +31,8 @@ func NewAdvisoryStore() *AdvisoryStore {
 }
 
 var (
-	_ ports.AdvisoryStore           = (*AdvisoryStore)(nil)
-	_ ports.AdvisoryWriter          = (*AdvisoryStore)(nil) // the ingester loads via the narrow writer port
+	_ ports.AdvisoryStore             = (*AdvisoryStore)(nil)
+	_ ports.AdvisoryWriter            = (*AdvisoryStore)(nil) // the ingester loads via the narrow writer port
 	_ ports.AdvisoryAliasStore        = (*AdvisoryStore)(nil)
 	_ ports.AdvisoryCorpusFreshness   = (*AdvisoryStore)(nil) // so the owned source's readiness/provenance marker is non-empty when populated
 	_ ports.AdvisoryEcosystemCoverage = (*AdvisoryStore)(nil) // so the readiness guard can tell a covered distro from a gap
@@ -81,6 +82,7 @@ func (s *AdvisoryStore) Upsert(_ context.Context, a advisory.Advisory) error {
 		s.removeFromIndex(a.ID)
 	}
 	s.byID[a.ID] = a
+	s.clearWithheld(a.ID)
 	seen := map[string]bool{}
 	for _, ap := range a.Affected {
 		if ap.Ecosystem == "" || ap.Package == "" {

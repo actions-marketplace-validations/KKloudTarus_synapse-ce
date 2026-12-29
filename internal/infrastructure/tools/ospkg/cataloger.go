@@ -1,5 +1,5 @@
 // Package ospkg catalogs installed OS packages from a materialized image root filesystem: Debian/Ubuntu dpkg
-// (/var/lib/dpkg/status), Alpine apk (/lib/apk/db/installed), and RHEL-family rpm (/var/lib/rpm/rpmdb.sqlite),
+// (/var/lib/dpkg/status and status.d), Alpine apk (/lib/apk/db/installed), and RHEL-family rpm (/var/lib/rpm/rpmdb.sqlite),
 // with the distro release read from /etc/os-release. It is the OWNED (detection-independent) alternative to relying on the SBOM generator for
 // OS packages, and emits components tagged with a Syft-style "distro" qualifier so the existing advisory
 // matcher keys them to the right OS ecosystem. It only READS the rootfs (already assembled within the
@@ -14,6 +14,7 @@ package ospkg
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -35,10 +36,12 @@ const (
 // DB paths (relative to a rootfs) this cataloger reads. Exported so a coverage probe (the fleet host
 // collector) can enumerate exactly what is read without re-hardcoding the list and silently drifting.
 const (
-	dpkgDBPath = "var/lib/dpkg/status"
-	apkDBPath  = "lib/apk/db/installed"
-	rpmDBPath  = "var/lib/rpm/rpmdb.sqlite" // RHEL9+/Fedora/UBI9 sqlite backend
-	rpmBDBPath = "var/lib/rpm/Packages"     // RHEL<=8/CentOS/UBI8/Amazon Linux 2 BerkeleyDB backend
+	dpkgDBPath    = "var/lib/dpkg/status"
+	dpkgStatusDir = "var/lib/dpkg/status.d"
+	apkDBPath     = "lib/apk/db/installed"
+	apkUsrDBPath  = "usr/lib/apk/db/installed"
+	rpmDBPath     = "var/lib/rpm/rpmdb.sqlite" // RHEL9+/Fedora/UBI9 sqlite backend
+	rpmBDBPath    = "var/lib/rpm/Packages"     // RHEL<=8/CentOS/UBI8/Amazon Linux 2 BerkeleyDB backend
 	// Fedora and RHEL9+ also relocate the rpmdb under /usr/lib/sysimage/rpm and symlink /var/lib/rpm to it; a
 	// live host resolves the symlink through the primary path, but an offline/extracted rootfs may carry only
 	// the relocated file, so the sqlite backend probes both locations.
@@ -54,8 +57,11 @@ const (
 // coverage probe never claims a DB the cataloger cannot read. All three rpm backends are covered: sqlite
 // (rpmDBPath), BerkeleyDB (rpmBDBPath), and ndb (rpmNDBPath and its relocated openSUSE location).
 func SupportedDBPaths() []string {
-	return []string{dpkgDBPath, apkDBPath, rpmDBPath, rpmSqliteSysimagePath, rpmBDBPath, rpmNDBPath, rpmNDBSysimagePath}
+	return []string{dpkgDBPath, apkDBPath, apkUsrDBPath, rpmDBPath, rpmSqliteSysimagePath, rpmBDBPath, rpmNDBPath, rpmNDBSysimagePath}
 }
+
+// SupportedDBDirectories returns package databases stored as directories of control files.
+func SupportedDBDirectories() []string { return []string{dpkgStatusDir} }
 
 // debianFamilyIDs are the dpkg os-release IDs the advisory matcher can key (osDistroEcosystem handles Debian +
 // Ubuntu); only these get a distro tag, so any other/garbled/mismatched ID yields an unresolved result.
@@ -68,6 +74,9 @@ type Cataloger struct{}
 func New() *Cataloger { return &Cataloger{} }
 
 var _ ports.OSPackageCataloger = (*Cataloger)(nil)
+
+// ErrInvalidDpkgStatus marks partial inventory. Other readable stanzas are still cataloged.
+var ErrInvalidDpkgStatus = errors.New(dpkgDBPath + ": missing or malformed package status or identity")
 
 // Catalog reads the OS-package databases under rootfsDir. A database error returns
 // any components already collected and an error for the caller's strictness policy.
@@ -86,12 +95,42 @@ func (Cataloger) Catalog(ctx context.Context, rootfsDir string) (ports.OSPackage
 	if debianFamilyIDs[id] && versionID != "" {
 		debNS, debTag = id, id+"-"+versionID
 	}
+	var dpkgErr error
+	dpkgExtract := func(fields map[string]string) (string, string, string, string, bool) {
+		state := dpkgState(fields["Status"])
+		if state == "" || state == "installed" && (cleanField(fields["Package"]) == "" || cleanField(fields["Version"]) == "") {
+			dpkgErr = ErrInvalidDpkgStatus
+		}
+		return dpkgPackage(fields, state)
+	}
 	comps, err := parseOSDB(ctx, filepath.Join(rootfsDir, dpkgDBPath), dpkgFieldKeys, dpkgExtract, "deb", debNS, debTag)
 	if err != nil {
 		return ports.OSPackageResult{}, err
 	}
 	if len(comps) > 0 {
-		res.Components = append(res.Components, comps...)
+		res.Components = comps
+		if debTag == "" {
+			res.DistroResolved = false
+		}
+	}
+	fragments, err := parseDpkgFragments(ctx, rootfsDir, debNS, debTag, maxPackages, maxDBBytes)
+	if err != nil {
+		return res, err
+	}
+	if len(fragments) > 0 {
+		seenDeb := make(map[string]bool, len(comps)+len(fragments))
+		for _, c := range comps {
+			seenDeb[c.PURL] = true
+		}
+		for _, c := range fragments {
+			if !seenDeb[c.PURL] {
+				if len(seenDeb) >= maxPackages {
+					return res, fmt.Errorf("dpkg inventory exceeds the %d-package limit", maxPackages)
+				}
+				res.Components = append(res.Components, c)
+				seenDeb[c.PURL] = true
+			}
+		}
 		if debTag == "" {
 			res.DistroResolved = false
 		}
@@ -108,14 +147,18 @@ func (Cataloger) Catalog(ctx context.Context, rootfsDir string) (ports.OSPackage
 	case "wolfi", "chainguard":
 		apkNS, apkTag = id, id // rolling: the family name is the whole distro key, with no release version
 	}
-	comps, err = parseOSDB(ctx, filepath.Join(rootfsDir, apkDBPath), apkFieldKeys, apkExtract, "apk", apkNS, apkTag)
-	if err != nil {
-		return ports.OSPackageResult{}, err
-	}
-	if len(comps) > 0 {
-		res.Components = append(res.Components, comps...)
-		if apkTag == "" {
-			res.DistroResolved = false
+	// Extraction omits symlinks, so usr-merged images need their physical DB path.
+	for _, rel := range []string{apkDBPath, apkUsrDBPath} {
+		comps, err = parseOSDB(ctx, filepath.Join(rootfsDir, rel), apkFieldKeys, apkExtract, "apk", apkNS, apkTag)
+		if err != nil {
+			return ports.OSPackageResult{}, err
+		}
+		if len(comps) > 0 {
+			res.Components = append(res.Components, sbom.DedupeComponents(comps)...)
+			if apkTag == "" {
+				res.DistroResolved = false
+			}
+			break
 		}
 	}
 
@@ -210,7 +253,10 @@ func (Cataloger) Catalog(ctx context.Context, rootfsDir string) (ports.OSPackage
 			}
 		}
 	}
-	return res, nil
+	if len(res.Components) == 0 && id != "" {
+		res.InventoryWarning = fmt.Sprintf("OS packages were not inventoried for distro %s: no supported package database yielded installed packages; OS vulnerability coverage is incomplete", id)
+	}
+	return res, dpkgErr
 }
 
 // knownUnsupportedRPMIDs are rpm-family os-release IDs Synapse RECOGNIZES but deliberately does not match
@@ -240,14 +286,40 @@ var rpmMatchableIDs = map[string]bool{"rhel": true, "redhat": true, "rocky": tru
 // stanza with millions of distinct junk keys cannot grow the per-stanza map (keeps memory O(1) per stanza).
 var (
 	dpkgFieldKeys = map[string]bool{"Package": true, "Status": true, "Version": true, "Architecture": true, "Source": true}
-	apkFieldKeys  = map[string]bool{"P": true, "V": true, "A": true, "o": true}
+	apkFieldKeys  = map[string]bool{"P": true, "V": true, "A": true, "o": true, "L": true}
 )
 
-// dpkgExtract pulls (name, version, arch, upstream) from a dpkg stanza; only "install ok installed" is
-// present. upstream is the deb PURL "upstream=" value derived from the "Source:" field (see
-// dpkgSourceQualifier) so a binary whose SOURCE package name differs still matches its source-keyed advisory.
-func dpkgExtract(f map[string]string) (name, version, arch, upstream string, ok bool) {
-	if !strings.Contains(f["Status"], "install ok installed") {
+// dpkgState validates the requested action and error flag, then returns the current
+// package state. An empty result distinguishes malformed records from removed packages.
+func dpkgState(status string) string {
+	var words [3]string
+	n := 0
+	for word := range strings.FieldsFuncSeq(status, func(r rune) bool { return r == ' ' || r == '\t' }) {
+		if n == len(words) || !isCleanToken(word) {
+			return ""
+		}
+		words[n] = strings.ToLower(word)
+		n++
+	}
+	if n != 3 || (words[1] != "ok" && words[1] != "reinstreq") {
+		return ""
+	}
+	switch words[0] {
+	case "unknown", "install", "hold", "deinstall", "purge":
+	default:
+		return ""
+	}
+	switch words[2] {
+	case "not-installed", "config-files", "half-installed", "unpacked", "half-configured",
+		"triggers-awaited", "triggers-pending", "installed":
+		return words[2]
+	default:
+		return ""
+	}
+}
+
+func dpkgPackage(f map[string]string, state string) (name, version, arch, upstream string, ok bool) {
+	if state != "installed" {
 		return "", "", "", "", false
 	}
 	name, version, arch = f["Package"], f["Version"], f["Architecture"]
@@ -367,8 +439,16 @@ func parseOSDB(ctx context.Context, path string, fieldKeys map[string]bool, extr
 		return nil, nil
 	}
 	defer func() { _ = f.Close() }()
+	out, err := parseOSDBReader(ctx, f, path, fieldKeys, extract, typ, namespace, tag)
+	if err != nil && ctx.Err() == nil {
+		// Preserve the existing best-effort behavior for monolithic databases.
+		return nil, nil
+	}
+	return out, err
+}
 
-	sc := bufio.NewScanner(io.LimitReader(f, maxDBBytes))
+func parseOSDBReader(ctx context.Context, reader io.Reader, path string, fieldKeys map[string]bool, extract func(map[string]string) (string, string, string, string, bool), typ, namespace, tag string) ([]sbom.Component, error) {
+	sc := bufio.NewScanner(io.LimitReader(reader, maxDBBytes))
 	sc.Buffer(make([]byte, 0, 64*1024), maxDBLine)
 	var out []sbom.Component
 	cur := map[string]string{}
@@ -381,6 +461,13 @@ func parseOSDB(ctx context.Context, path string, fieldKeys map[string]bool, extr
 		if name, version, arch, upstream, ok := extract(cur); ok {
 			if c, ok := osComponent(typ, namespace, name, version, arch, tag, upstream); ok {
 				c.Location = path // the package DB's path, so the component attributes to the DB's image layer
+				if typ == "apk" {
+					rel := apkDBPath
+					if strings.HasSuffix(filepath.ToSlash(path), "/"+apkUsrDBPath) || filepath.ToSlash(path) == apkUsrDBPath {
+						rel = apkUsrDBPath
+					}
+					c.DeclareLicense(sbom.LicenseSourceOSMetadata, rel, cur["L"])
+				}
 				out = append(out, c)
 			}
 		}
@@ -415,7 +502,7 @@ func parseOSDB(ctx context.Context, path string, fieldKeys map[string]bool, extr
 	flush()
 	// A scanner error (e.g. a line over maxDBLine) abandons the DB rather than emitting a partial/odd set.
 	if sc.Err() != nil {
-		return nil, nil
+		return nil, sc.Err()
 	}
 	return out, nil
 }

@@ -61,6 +61,12 @@ type engagementView struct {
 	FindingsCount  *engagementFindingsView `json:"findings_count,omitempty"`
 	LastScanDate   *time.Time              `json:"last_scan_date,omitempty"`
 	LastScanStatus string                  `json:"last_scan_status,omitempty"`
+	// LastScanStage is the recorded stage of that job. A running job still at the admission stage
+	// "queued" has not been claimed by a worker, so the console can show it as waiting.
+	LastScanStage string `json:"last_scan_stage,omitempty"`
+	// LastScanQueueState is the delivery state of that job while it runs. A retry keeps the stage of
+	// the earlier attempt, so the stage alone cannot show that it waits.
+	LastScanQueueState string `json:"last_scan_queue_state,omitempty"`
 }
 
 // engagementFindingsView counts an engagement's open findings of every kind by severity.
@@ -156,9 +162,15 @@ type projectView struct {
 	DecoratePullRequests bool                  `json:"decorate_pull_requests"`
 	CreatedAt            time.Time             `json:"created_at"`
 	UpdatedAt            time.Time             `json:"updated_at"`
+	// DeletionBlocked is why DELETE on this project would refuse, empty when it would not and on
+	// the list endpoint, which does not pay for the read. The console states the reason on the
+	// Delete control rather than letting the operator discover it from a 409 after clicking.
+	DeletionBlocked string `json:"deletion_blocked,omitempty"`
 }
 
-func toProjectView(p *project.Project) projectView {
+// toProjectView renders a project. deletionBlocked is the reason DELETE would refuse; the list
+// endpoint passes "" because answering it per row would cost one evidence read per project.
+func toProjectView(p *project.Project, deletionBlocked string) projectView {
 	if p == nil {
 		return projectView{}
 	}
@@ -173,5 +185,6 @@ func toProjectView(p *project.Project) projectView {
 		DecoratePullRequests: p.DecoratePullRequests,
 		CreatedAt:            p.Audit.CreatedAt,
 		UpdatedAt:            p.Audit.UpdatedAt,
+		DeletionBlocked:      deletionBlocked,
 	}
 }

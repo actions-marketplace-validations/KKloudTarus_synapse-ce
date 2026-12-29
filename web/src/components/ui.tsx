@@ -15,7 +15,7 @@ type ButtonVariant = 'primary' | 'secondary' | 'secondary-color' | 'ghost' | 'da
 
 const BTN: Record<ButtonVariant, string> = {
   primary: 'bg-brand-solid text-primary_on-brand shadow-xs hover:bg-brand-solid_hover',
-  'secondary-color': 'bg-brand-primary text-brand-secondary shadow-xs ring-1 ring-inset ring-brand/25 hover:bg-brand-primary_hover',
+  'secondary-color': 'bg-brand-primary_alt text-brand-secondary shadow-xs ring-1 ring-inset ring-brand/25 hover:ring-brand',
   secondary: 'border border-secondary bg-primary text-primary shadow-xs hover:bg-secondary hover:border-primary',
   ghost: 'text-tertiary hover:bg-secondary hover:text-primary',
   danger: 'bg-critical text-criticalfg shadow-sm hover:brightness-110',
@@ -69,7 +69,7 @@ export function Card({
   return (
     <section className={cn('rounded-xl border border-secondary bg-primary shadow-xs', className)}>
       {(title || actions) && (
-        <header className="flex items-center justify-between gap-3 border-b border-secondary px-6 py-4">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-secondary px-6 py-4">
           <h2 id={titleId} tabIndex={titleTabIndex} className={cn('text-sm font-semibold text-primary', titleClassName)}>{title}</h2>
           {actions}
         </header>
@@ -194,7 +194,7 @@ export function Field({
         })
       : children
   return (
-    <div className="block space-y-1.5">
+    <div className="min-w-0 space-y-1.5 [&>button[role=combobox]]:w-full">
       {/* The hint sits beside the label, not under the control. Below it, a field carrying a note
           was taller than the fields next to it, so a row of inputs aligned to its bottom edge no
           longer lined up: on the relationship form the imported-reference box sat visibly above
@@ -263,14 +263,14 @@ export function Select({
   // Resolve on each open render so content mounts inside the current dialog immediately.
   const portalContainer = trigger.current?.closest<HTMLElement>('[role="dialog"]') ?? undefined
   return (
-    <RSelect.Root value={value || undefined} onValueChange={onValueChange} disabled={disabled} open={open} onOpenChange={setOpen}>
+    <RSelect.Root value={value} onValueChange={onValueChange} disabled={disabled} open={open} onOpenChange={setOpen}>
       <RSelect.Trigger
         ref={trigger}
         id={id}
         aria-label={ariaLabel}
         aria-describedby={ariaDescribedBy}
         className={cn(
-          'input-inset group inline-flex items-center justify-between gap-2 rounded-lg border border-secondary bg-secondary text-primary transition-colors',
+          'input-inset group inline-flex min-w-0 max-w-full items-center justify-between gap-2 rounded-lg border border-secondary bg-secondary text-left text-primary transition-colors [&>span:first-child]:truncate',
           size === 'sm' ? 'h-8 px-2.5 text-xs' : 'h-10 px-3 text-sm',
           'hover:border-secondarystrong focus-visible:border-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 focus-visible:ring-offset-2 focus-visible:ring-offset-bg',
           'disabled:cursor-not-allowed disabled:opacity-50',
@@ -286,7 +286,7 @@ export function Select({
         <RSelect.Content
           position="popper"
           sideOffset={6}
-          className="z-50 max-h-[var(--radix-select-content-available-height)] min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-lg border border-secondary bg-primary p-1 shadow-lg"
+          className="z-50 max-h-[var(--radix-select-content-available-height)] max-w-[var(--radix-select-content-available-width)] min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-lg border border-secondary bg-primary p-1 shadow-lg wrap-anywhere"
         >
           <RSelect.Viewport className="overflow-y-auto">
             {options.map((o) => (
@@ -324,11 +324,19 @@ export function EmptyState({
   title,
   hint,
   action,
+  titleAs: Title = 'p',
 }: {
   icon: ComponentType<{ className?: string }>
   title: string
   hint?: string
   action?: ReactNode
+  /**
+   * Element for the title. A state that fills a whole route is the only thing on that screen, so
+   * its title has to be the page heading: a <p> there leaves the document with no heading at all,
+   * and a screen reader lands on a page it cannot name. Inside a card or a tab the surrounding
+   * heading already names the surface, so the default stays a paragraph.
+   */
+  titleAs?: 'p' | 'h1' | 'h2' | 'h3'
 }) {
   return (
     <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-secondary px-6 py-12 text-center">
@@ -336,7 +344,7 @@ export function EmptyState({
         <Icon className="size-5" />
       </div>
       <div>
-        <p className="text-sm font-medium text-primary">{title}</p>
+        <Title className="text-sm font-medium text-primary">{title}</Title>
         {hint && <p className="mt-1 text-sm text-tertiary">{hint}</p>}
       </div>
       {action}
@@ -344,6 +352,11 @@ export function EmptyState({
   )
 }
 
+/**
+ * A failed read or an unreadable record. The `high` token is tuned as a fill and reads at under
+ * 3:1 as text on a light card, so the message uses its `hightext` pair, and long identifiers wrap
+ * instead of running past a narrow screen.
+ */
 export function ErrorState({
   message,
   id,
@@ -360,7 +373,7 @@ export function ErrorState({
       id={id}
       tabIndex={tabIndex}
       role="alert"
-      className={cn('rounded-lg border border-high/30 bg-high/10 px-4 py-3 text-sm text-high outline-none', className)}
+      className={cn('rounded-lg border border-high/30 bg-high/10 px-4 py-3 text-sm text-hightext wrap-anywhere outline-none', className)}
     >
       {message}
     </div>

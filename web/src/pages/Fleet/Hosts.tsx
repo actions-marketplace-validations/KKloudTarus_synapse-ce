@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { SearchSm } from '@untitledui/icons'
 import { api } from '../../lib/api'
@@ -73,7 +73,7 @@ const COLUMNS: Column<HostRow>[] = [
       return (
         <span
           className={cn('font-mono text-sm tabular-nums', n ? 'text-secondary' : 'text-quaternary')}
-          title={degraded ? 'A package database on this host could not be read; the list is incomplete.' : r.packages ? 'Recorded and scanned' : n ? 'Reported by the agent, not recorded' : 'The agent sent no package list'}
+          title={degraded ? 'A package database on this host could not be read; the list is incomplete.' : r.packages ? 'Package inventory recorded' : n ? 'Reported by the agent, not recorded' : 'The agent sent no package list'}
         >
           {n ? n.toLocaleString() : 'none'}{degraded ? <span className="text-warning-primary"> ·incomplete</span> : null}
         </span>
@@ -120,6 +120,7 @@ function hostCount(n: number) {
 
 export function Hosts() {
   const navigate = useNavigate()
+  const searchHelpId = useId()
   const [filter, setFilter] = useState<StateFilter>('all')
   const [query, setQuery] = useState('')
   const { data: rows, loading, error, refetch } = useFetch<HostRow[]>(() => api.listHosts(), { deps: [] })
@@ -173,18 +174,24 @@ export function Hosts() {
       )}
 
       <Card bodyClass="p-0">
-        <div className="flex flex-wrap items-center gap-3 border-b border-secondary px-4 py-3">
-          <div className="relative min-w-[16rem] flex-1">
-            <SearchSm className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-quaternary" />
-            <Input
-              aria-label="Search hosts"
-              placeholder="Search host, machine id, agent, OS, cloud instance"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              className="pl-9"
-            />
+        <div className="flex flex-wrap items-start gap-3 border-b border-secondary px-4 py-3">
+          <div className="min-w-[min(16rem,100%)] flex-1 space-y-1.5">
+            <div className="relative">
+              <SearchSm aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-quaternary" />
+              <Input
+                aria-label="Search hosts"
+                aria-describedby={searchHelpId}
+                placeholder="Search hosts"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="pl-9"
+              />
+            </div>
+            <p id={searchHelpId} className="text-xs leading-relaxed text-tertiary">
+              Matches host, machine ID, agent, OS, and cloud instance.
+            </p>
           </div>
-          <div className="flex flex-wrap gap-1" role="group" aria-label="Filter hosts">
+          <div className="flex flex-wrap items-center gap-1 sm:min-h-[42px]" role="group" aria-label="Filter hosts">
             {FILTERS.map((f) => (
               <button
                 key={f.value}
@@ -193,6 +200,7 @@ export function Hosts() {
                 onClick={() => setFilter(f.value)}
                 className={cn(
                   'rounded-md px-2.5 py-1 text-xs font-semibold transition-colors',
+                  'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand',
                   filter === f.value ? 'bg-brand-solid text-primary_on-brand' : 'text-tertiary hover:bg-secondary',
                 )}
               >
@@ -201,7 +209,7 @@ export function Hosts() {
             ))}
           </div>
           {rows && (
-            <span className="ml-auto font-mono text-xs tabular-nums text-quaternary">
+            <span className="ml-auto flex items-center font-mono text-xs tabular-nums text-quaternary sm:min-h-[42px]">
               {visible.length === rows.length ? hostCount(rows.length) : `${visible.length} of ${hostCount(rows.length)}`}
             </span>
           )}
@@ -220,7 +228,7 @@ export function Hosts() {
         ) : rows && rows.length === 0 ? (
           <OperationalState
             title="No hosts received yet"
-            detail="A host appears after an enrolled synapse-agent posts its first inventory. Packages it reports are scanned on the same sync."
+            detail="A host appears after an enrolled synapse-agent posts its first inventory. When the host reports packages, results come later from a separate scan that runs when a worker picks it up, so a new host can show a queued scan first."
             action={<Button variant="secondary" onClick={() => navigate('/fleet')}>Open fleet agents</Button>}
           />
         ) : visible.length === 0 ? (

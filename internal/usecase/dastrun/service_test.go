@@ -20,10 +20,12 @@ type fakeProber struct {
 	result dastrunner.Result
 	err    error
 	calls  int
+	probe  dastrunner.Probe
 }
 
-func (f *fakeProber) Run(_ context.Context, _ string, _, _ shared.ID, _ dastrunner.Probe) (dastrunner.Result, error) {
+func (f *fakeProber) Run(_ context.Context, _ string, _, _ shared.ID, probe dastrunner.Probe) (dastrunner.Result, error) {
 	f.calls++
+	f.probe = probe
 	return f.result, f.err
 }
 
@@ -87,8 +89,8 @@ func TestRunJobExecutesAndRecordsVerdict(t *testing.T) {
 	if err := svc.RunJob(tenantCtx(), job.Payload); err != nil {
 		t.Fatalf("RunJob: %v", err)
 	}
-	if prober.calls != 1 {
-		t.Errorf("prober called %d times, want 1", prober.calls)
+	if prober.calls != 1 || prober.probe.RunID != run.ID {
+		t.Errorf("prober calls=%d run identity=%q, want 1 and %q", prober.calls, prober.probe.RunID, run.ID)
 	}
 	got, _ := runs.GetDASTRun(tenantCtx(), "t1", run.ID)
 	if got.Status != ddast.RunSucceeded || got.Verdict != "confirmed" || got.HTTPStatus != 200 || got.EvidenceID != "ev-1" {
@@ -290,5 +292,13 @@ func TestRunJobWithoutProberDoesNotClobberWhenStartLost(t *testing.T) {
 	}
 	if store.finishCalls != 0 || store.terminWrites != 0 {
 		t.Fatalf("worker that lost the claim wrote the run: finishCalls=%d terminWrites=%d", store.finishCalls, store.terminWrites)
+	}
+}
+
+func TestSubmitRefusesAddressProbe(t *testing.T) {
+	svc, _, _ := newHarness(t, &fakeProber{})
+	_, err := svc.Submit(tenantCtx(), "eng-1", "act-1", "alice", dastrunner.Probe{URL: "https://203.0.113.10/"})
+	if !errors.Is(err, shared.ErrValidation) {
+		t.Fatalf("want validation before queueing, got %v", err)
 	}
 }

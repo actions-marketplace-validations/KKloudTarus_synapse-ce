@@ -15,6 +15,7 @@ export const REPORT_SECTIONS: { key: string; label: string }[] = [
   { key: 'top', label: 'Top findings' },
   { key: 'findings', label: 'Findings overview (table)' },
   { key: 'details', label: 'Finding details' },
+  { key: 'compliance', label: 'Compliance control mapping' },
   { key: 'scan', label: 'Scan & SBOM insight' },
   { key: 'evidence', label: 'Evidence & chain of custody' },
   { key: 'exhibits', label: 'Evidence exhibits (screenshots)' },
@@ -27,7 +28,7 @@ export const REPORT_TYPES: { key: ReportType; label: string }[] = [
   { key: 'retest', label: 'Retest' },
 ]
 
-export const ASSESSMENT_SECTIONS = ['engagement', 'scope', 'methodology', 'summary', 'risk', 'top', 'findings', 'details', 'evidence', 'exhibits']
+export const ASSESSMENT_SECTIONS = ['engagement', 'scope', 'methodology', 'summary', 'risk', 'top', 'findings', 'details', 'compliance', 'evidence', 'exhibits']
 
 export const TYPE_DEFAULT_SECTIONS: Record<ReportType, string[]> = {
   sca: REPORT_SECTIONS.filter((s) => s.key !== 'remediation').map((s) => s.key),
@@ -160,7 +161,7 @@ export function ReportBuilderModal({ engagementId, onClose }: { engagementId: st
 
           {!customizable ? (
             <p className="rounded-lg border border-secondary bg-secondary px-3.5 py-2.5 text-xs text-tertiary">
-              {demo ? 'Playground exports contain a compact summary of this assessment and its recorded findings. PDF, HTML and DOCX are marked as synthetic examples; production sections, exhibits and cryptographic sealing are not simulated.' : 'The PDF is the full canonical report (all sections, all findings), sealed with a SHA-256 for chain of custody. Switch to HTML or DOCX to customize sections, finding statuses, and the title.'}
+              {demo ? 'Playground exports contain a compact summary of this assessment and its recorded findings. PDF, HTML and DOCX are marked as synthetic examples; production sections, exhibits and cryptographic sealing are not simulated.' : 'The PDF is the canonical report: summary, scope, methodology, every finding, the compliance control mapping, scan coverage and evidence integrity, sealed with a SHA-256 for chain of custody. Finding details and evidence exhibits appear only in HTML and DOCX. Switch to HTML or DOCX to customize sections, finding statuses, and the title.'}
             </p>
           ) : (
             <>

@@ -11,16 +11,19 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/compliance"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/engagement"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/finding"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/judgment"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/sbom"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/scanrun"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/report/narrative"
 )
 
 // Section keys the report builder can select/order. The canonical order below is
@@ -30,7 +33,7 @@ import (
 const (
 	SectionEngagement  = "engagement"  // engagement summary (client, dates, prepared-by)
 	SectionScope       = "scope"       // scope statement + authorization window
-	SectionMethodology = "methodology" // what was performed + standards + ordering
+	SectionMethodology = "methodology" // stored activity and inputs
 	SectionSummary     = "summary"     // executive summary (narrative posture)
 	SectionRemediation = "remediation" // retest / remediation status (retest reports)
 	SectionRisk        = "risk"        // risk overview (severity + priority breakdown)
@@ -50,11 +53,7 @@ var sectionOrder = []string{
 	SectionRemediation, SectionRisk, SectionTop, SectionFindings, SectionDetails, SectionCompliance, SectionScan, SectionEvidence, SectionExhibits,
 }
 
-// Report types frame the deliverable: each picks a title, an
-// executive-summary posture line, a methodology narrative, and a default section set.
-// The underlying finding data is identical – only the framing + selection differ, so
-// nothing is invented. TypeRetest additionally surfaces real retest
-// verdicts in a Remediation Status section.
+// Profiles select headings and sections. Only stored records describe activity.
 const (
 	TypeSCA      = "sca"      // dependency / SCA report (the default, current behavior)
 	TypeExternal = "external" // external / perimeter assessment
@@ -65,10 +64,8 @@ const (
 // reportProfile is the per-type framing. Empty title falls back to the engagement
 // name; sections is the default section set when a request names none.
 type reportProfile struct {
-	title       string
-	posture     string   // leading line in the executive summary
-	methodology []string // methodology narrative (the common standards lines are appended)
-	sections    []string // default section selection + order for this type
+	title    string
+	sections []string
 }
 
 // fullSections is the SCA/default section set. The retest-only remediation section
@@ -87,34 +84,13 @@ var assessmentSections = []string{
 }
 
 var reportProfiles = map[string]reportProfile{
-	TypeSCA: {
-		title:    "",
-		sections: fullSections,
-	},
-	TypeExternal: {
-		title:   "External Security Assessment",
-		posture: "This report presents the results of an authorized EXTERNAL assessment of the client's internet-facing attack surface within the stated scope.",
-		methodology: []string{
-			"External assessment: testing was conducted from an external (internet) vantage against the in-scope perimeter – reconnaissance of exposed assets, identification of externally-reachable services, and analysis of the resulting findings. No internal network position was assumed.",
-		},
-		sections: assessmentSections,
-	},
-	TypeInternal: {
-		title:   "Internal Network Assessment",
-		posture: "This report presents the results of an authorized INTERNAL assessment conducted from a position inside the client's network within the stated scope.",
-		methodology: []string{
-			"Internal assessment: testing was conducted from an authenticated/internal network position against the in-scope assets – enumeration of internal services and exposure, and analysis of the resulting findings. The starting position reflects an assumed-breach or insider scenario as agreed in scope.",
-		},
-		sections: assessmentSections,
-	},
+	TypeSCA:      {sections: fullSections},
+	TypeExternal: {title: "External Security Assessment", sections: assessmentSections},
+	TypeInternal: {title: "Internal Network Assessment", sections: assessmentSections},
 	TypeRetest: {
-		title:   "Remediation Retest Report",
-		posture: "This report verifies remediation of previously-reported findings; each finding's current retest verdict is summarized below.",
-		methodology: []string{
-			"Retest: each previously-reported finding was re-tested to confirm whether the underlying issue has been remediated. Verdicts are remediated (fix confirmed), still vulnerable (issue reproduced), or not reproducible (could not be confirmed). No new findings are introduced by a retest.",
-		},
+		title: "Remediation Retest Report",
 		sections: []string{
-			SectionEngagement, SectionScope, SectionSummary, SectionRemediation,
+			SectionEngagement, SectionScope, SectionMethodology, SectionSummary, SectionRemediation,
 			SectionRisk, SectionFindings, SectionEvidence, SectionExhibits,
 		},
 	},
@@ -174,11 +150,21 @@ type Service struct {
 	evidence     ports.ReportEvidenceProvider // optional; nil disables the image-exhibits section
 	renderer     ports.ReportRenderer
 	insight      ports.ReportInsightProvider
-	judgments    judgmentReader // optional; ACCEPTED risk-narrative + correlation judgments → insight tokens
+	judgments    judgmentReader     // optional; ACCEPTED risk-narrative + correlation judgments → insight tokens
+	proofs       dastProofPresenter // optional; DAST findings are shown against their sealed proof
 	clock        ports.Clock
 	version      string
 	docRenderers map[string]ports.DocRenderer
 }
+
+// dastProofPresenter relabels DAST findings whose sealed proof does not support them.
+// *dastworkflow.FindingPresenter satisfies it.
+type dastProofPresenter interface {
+	PresentFindings(ctx context.Context, engagementID shared.ID, findings []finding.Finding) ([]finding.Finding, error)
+}
+
+// SetDASTProofs wires the review of stored DAST proofs. nil shows DAST findings as stored.
+func (s *Service) SetDASTProofs(p dastProofPresenter) { s.proofs = p }
 
 // NewService wires the report service. insight/retests/evidence may each be nil – the
 // report then omits the corresponding sections (scan-level executive sections, the
@@ -202,9 +188,11 @@ type loaded struct {
 	eng         *engagement.Engagement
 	findings    []finding.Finding
 	insight     ports.ReportInsight
-	retests     map[shared.ID][]finding.Retest // per-finding retest history (retest reports only)
-	images      []ports.ReportImage            // evidence image exhibits (when the exhibits section is wanted)
+	retests     map[shared.ID]finding.Retest // latest verdict per selected finding
+	exhibits    exhibitSelection
+	artifacts   ports.ReportEvidenceProvider
 	generatedAt time.Time
+	unresolved  map[string][]string // reasons of the findings whose reachability is undecided
 }
 
 // load reads the engagement + findings + scan insight, enforces the chain-of-custody
@@ -214,13 +202,25 @@ func (s *Service) load(ctx context.Context, tenantID, engagementID shared.ID) (l
 	if err != nil {
 		return loaded{}, fmt.Errorf("load engagement: %w", err)
 	}
-	// Publishability gate: read through the single repository path
-	// (ListPublishableByEngagement) that SARIF, OpenVEX, and the engagement bundle also
-	// use, so EVERY report format (PDF via Generate, HTML/DOCX via Render) shares one
-	// enforced gate and no surface can leak an unproven exploitation finding.
-	findings, err := s.findings.ListPublishableByEngagement(ctx, engagementID)
+	// Publishability gate: read through the narrower report read when the repository
+	// offers it (the adapter applies the same single domain gate and skips the columns
+	// no renderer consumes), falling back to the shared ListPublishableByEngagement that
+	// SARIF, OpenVEX, and the engagement bundle also use, so EVERY report format (PDF via
+	// Generate, HTML/DOCX via Render) shares one enforced gate and no surface can leak an
+	// unproven exploitation finding.
+	var findings []finding.Finding
+	if reader, ok := s.findings.(ports.ReportFindingReader); ok {
+		findings, err = reader.ListPublishableForReport(ctx, engagementID)
+	} else {
+		findings, err = s.findings.ListPublishableByEngagement(ctx, engagementID)
+	}
 	if err != nil {
 		return loaded{}, fmt.Errorf("load findings: %w", err)
+	}
+	if s.proofs != nil {
+		if findings, err = s.proofs.PresentFindings(ctx, engagementID, findings); err != nil {
+			return loaded{}, fmt.Errorf("review DAST proofs: %w", err)
+		}
 	}
 	var insight ports.ReportInsight
 	if s.insight != nil {
@@ -230,16 +230,19 @@ func (s *Service) load(ctx context.Context, tenantID, engagementID shared.ID) (l
 		}
 		// Chain-of-custody: a tampered evidence ledger blocks the report regardless of
 		// whether a scan ran – recon-only/manual engagements seal evidence too, and the
-		// insight provider fails closed if it cannot verify the chain.
-		if insight.EvidenceCount > 0 && !insight.EvidenceIntact {
+		// insight provider fails closed if it cannot verify the chain. The verdict is
+		// authoritative at every record count: a failed or missing verification with zero
+		// stored records blocks too, so a fully truncated ledger cannot publish as empty.
+		if insight.EvidenceBlocksPublication() {
 			return loaded{}, fmt.Errorf("%w: evidence chain verification failed – report blocked", shared.ErrValidation)
 		}
 	}
 	// Project ACCEPTED (human-confirmed) risk-narrative + correlation judgments into the insight as
 	// closed tokens (LLM-free — the report path never sees model prose). Best-effort: a judgment-store
 	// error leaves the report unchanged rather than blocking it.
+	var unresolved map[string][]string
 	if s.judgments != nil {
-		projectAcceptedJudgments(ctx, s.judgments, engagementID, &insight)
+		unresolved = projectAcceptedJudgments(ctx, s.judgments, engagementID, &insight)
 	}
 	// Pin the report timestamp to stored source state (not generation time) so output
 	// is byte-identical + SHA-256-stable across repeated generations. Engagements
@@ -255,7 +258,12 @@ func (s *Service) load(ctx context.Context, tenantID, engagementID shared.ID) (l
 	if insight.HasScan && !insight.ScanTime.IsZero() {
 		generatedAt = insight.ScanTime
 	}
-	return loaded{eng: eng, findings: findings, insight: insight, generatedAt: generatedAt.UTC()}, nil
+	artifacts := insight.VerifiedExhibits
+	insight.VerifiedExhibits = nil
+	if artifacts == nil {
+		artifacts = s.evidence
+	}
+	return loaded{eng: eng, findings: findings, insight: insight, artifacts: artifacts, generatedAt: generatedAt.UTC(), unresolved: unresolved}, nil
 }
 
 // Generate renders the engagement's PDF report from stored data and returns the
@@ -278,6 +286,12 @@ func (s *Service) BuildEngagementPublication(ctx context.Context, tenantID, enga
 	if err != nil {
 		return ports.EngagementReportPublication{}, err
 	}
+	if len(l.unresolved) > 0 {
+		l.insight.UndecidedReachability = make(map[string]string, len(l.unresolved))
+		for id, reasons := range l.unresolved {
+			l.insight.UndecidedReachability[id] = judgment.UndecidedReachabilityText(reasons)
+		}
+	}
 	pdf, err := s.renderer.Render(ctx, l.eng, l.findings, l.insight, l.generatedAt, s.version)
 	if err != nil {
 		return ports.EngagementReportPublication{}, fmt.Errorf("render report: %w", err)
@@ -296,6 +310,9 @@ func (s *Service) BuildEngagementPublication(ctx context.Context, tenantID, enga
 func highestSeverity(findings []finding.Finding) shared.Severity {
 	var highest shared.Severity
 	for _, item := range findings {
+		if item.Class == finding.ClassFirstPartyHistoric || item.Status.PagerTerminal() {
+			continue
+		}
 		if shared.SeverityRank(item.Severity) > shared.SeverityRank(highest) {
 			highest = item.Severity
 		}
@@ -319,12 +336,11 @@ func (s *Service) Render(ctx context.Context, tenantID, engagementID shared.ID, 
 	if err != nil {
 		return nil, "", "", err
 	}
-	// Resolve the section set once so we only fetch what the report will show.
+	// Apply the status filter after the publishability gate and before fetching verdicts.
+	l.findings = filterByStatus(l.findings, opts.Statuses)
 	want := sectionSet(opts.Sections, profileFor(opts.Type).sections)
-	// A retest report surfaces real retest verdicts – fetch them only for that type so
-	// the other reports cost no extra queries.
-	if opts.Type == TypeRetest && s.retests != nil {
-		l.retests, err = s.loadRetests(ctx, engagementID, l.findings)
+	if opts.Type == TypeRetest && want[SectionRemediation] && s.retests != nil {
+		l.retests, err = s.loadLatestRetests(ctx, engagementID, l.findings)
 		if err != nil {
 			return nil, "", "", err
 		}
@@ -332,7 +348,7 @@ func (s *Service) Render(ctx context.Context, tenantID, engagementID shared.ID, 
 	// Evidence image exhibits: fetch the captured screenshots only when the section is
 	// included and a provider is configured.
 	if want[SectionExhibits] && s.evidence != nil {
-		l.images, err = s.loadExhibits(ctx, engagementID)
+		l.exhibits, err = loadExhibits(ctx, engagementID, l.artifacts)
 		if err != nil {
 			return nil, "", "", err
 		}
@@ -357,10 +373,7 @@ func contentTypeFor(format string) string {
 
 // buildDocument assembles the format-agnostic report from the loaded data + options.
 func (s *Service) buildDocument(l loaded, opts Options) ports.ReportDocument {
-	// l.findings is already publishability-gated by load() (via ListPublishableByEngagement),
-	// so it holds only promotable findings for every format. Here we only
-	// apply the optional status filter on top of that gate.
-	findings := filterByStatus(l.findings, opts.Statuses)
+	findings := l.findings
 	profile := profileFor(opts.Type)
 
 	title := strings.TrimSpace(opts.Title)
@@ -375,6 +388,8 @@ func (s *Service) buildDocument(l loaded, opts Options) ports.ReportDocument {
 
 	// An explicit section request wins; otherwise use the type's default set.
 	want := sectionSet(opts.Sections, profile.sections)
+	current, historical := narrative.SplitFindings(findings)
+	open := narrative.OpenFindings(current)
 	var sections []ports.ReportSection
 	for _, key := range sectionOrder {
 		if !want[key] {
@@ -388,30 +403,37 @@ func (s *Service) buildDocument(l loaded, opts Options) ports.ReportDocument {
 		case SectionScope:
 			sec, ok = scopeSection(l.eng)
 		case SectionMethodology:
-			sec, ok = methodologySection(profile, l.insight)
+			sec, ok = ports.ReportSection{Heading: "Methodology", Paragraphs: narrative.Methodology(findings, l.insight)}, true
 		case SectionSummary:
-			sec, ok = summarySection(profile, findings, l.insight)
+			sec, ok = summarySection(open, l.insight)
 		case SectionRemediation:
 			sec, ok = remediationSection(findings, l.retests)
 		case SectionRisk:
-			sec, ok = riskOverviewSection(findings)
+			sec, ok = riskOverviewSection(open)
 		case SectionTop:
-			sec, ok = topFindingsSection(findings)
+			sec, ok = topFindingsSection(open)
 		case SectionFindings:
-			sec, ok = findingsSection(findings)
+			sec, ok = findingsSection(current)
 		case SectionDetails:
-			sec, ok = detailsSection(findings)
+			sec, ok = detailsSection(current, l.unresolved)
 		case SectionCompliance:
-			sec, ok = complianceSection(findings)
+			sec, ok = complianceSection(current), true
 		case SectionScan:
 			sec, ok = scanSection(l.insight)
 		case SectionEvidence:
 			sec, ok = evidenceSection(l.insight)
 		case SectionExhibits:
-			sec, ok = exhibitsSection(l.images)
+			sec, ok = exhibitsSection(l.exhibits)
 		}
 		if ok {
 			sections = append(sections, sec)
+		}
+		if len(historical) > 0 && (key == SectionFindings || key == SectionDetails && !want[SectionFindings]) {
+			history := ports.ReportSection{Heading: fmt.Sprintf("First-party historical advisories (%d) – informational", len(historical))}
+			for _, f := range historical {
+				history.Paragraphs = append(history.Paragraphs, f.ID.String()+" – "+f.Title)
+			}
+			sections = append(sections, history)
 		}
 	}
 
@@ -424,63 +446,112 @@ func (s *Service) buildDocument(l loaded, opts Options) ports.ReportDocument {
 	}
 }
 
-// loadRetests fetches the per-finding retest history for the engagement, keyed by
-// finding id, preserving the repository's append order (deterministic output).
-func (s *Service) loadRetests(ctx context.Context, engagementID shared.ID, findings []finding.Finding) (map[shared.ID][]finding.Retest, error) {
-	out := make(map[shared.ID][]finding.Retest, len(findings))
-	for _, f := range findings {
-		rs, err := s.retests.ListByEngagementFinding(ctx, engagementID, f.ID)
-		if err != nil {
-			return nil, fmt.Errorf("load retests for %s: %w", f.ID, err)
+// Remediation needs only the last entry from each selected finding's history.
+func (s *Service) loadLatestRetests(ctx context.Context, engagementID shared.ID, findings []finding.Finding) (map[shared.ID]finding.Retest, error) {
+	out := make(map[shared.ID]finding.Retest)
+	if reader, ok := s.retests.(ports.ReportRetestReader); ok {
+		for batch := range slices.Chunk(findings, 1000) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			ids := make([]shared.ID, len(batch))
+			for i := range batch {
+				ids[i] = batch[i].ID
+			}
+			latest, err := reader.LatestReportRetests(ctx, engagementID, ids)
+			if err != nil {
+				return nil, fmt.Errorf("load latest retests: %w", err)
+			}
+			for _, id := range ids {
+				verdict, ok := latest[id]
+				if !ok {
+					continue
+				}
+				if verdict.EngagementID != engagementID || verdict.FindingID != id {
+					return nil, fmt.Errorf("%w: mismatched retest scope", shared.ErrValidation)
+				}
+				out[id] = verdict
+			}
 		}
-		if len(rs) > 0 {
-			out[f.ID] = rs
+		return out, ctx.Err()
+	}
+	// Preserve the repository's own tie order for history-only adapters.
+	for i := range findings {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		id := findings[i].ID
+		history, err := s.retests.ListByEngagementFinding(ctx, engagementID, id)
+		if err != nil {
+			return nil, fmt.Errorf("load retests for %s: %w", id, err)
+		}
+		if len(history) > 0 {
+			out[id] = history[len(history)-1]
 		}
 	}
-	return out, nil
+	return out, ctx.Err()
 }
 
-// loadExhibits fetches the engagement's captured image artifacts (chain order) and
-// returns the raster ones as report images, bounded by the deterministic caps. Each
-// exhibit's bytes are re-verified against its sha by the vault read path; non-image or
-// oversized artifacts are skipped. A purely additive section – never fails the report.
-func (s *Service) loadExhibits(ctx context.Context, engagementID shared.ID) ([]ports.ReportImage, error) {
-	arts, err := s.evidence.ListArtifacts(ctx, engagementID)
+type exhibitSelection struct {
+	images  []ports.ReportImage
+	omitted []string
+}
+
+// Eligibility depends on verified bytes, even for artifacts past the embed limits. The report
+// reads and re-verifies every artifact it could embed. An artifact whose server-sniffed content
+// type is sealed in the chain and is not an allowed raster type can never be embedded, so its
+// body is not fetched: the sealed type comes from the same leading bytes rasterMIME inspects. A
+// link without a sealed type (captured before the field existed) is read and classified as before.
+//
+// Availability contract: an export fails when an artifact it could show is missing or does not
+// match its digest. It does not check the body of an artifact it can never show: one above
+// maxExhibitBytes, or one whose sealed sniff is not a raster type. Ledger verification is separate
+// and does not read bodies, so a lost non-image body leaves both the export and the chain verdict
+// unchanged.
+func loadExhibits(ctx context.Context, engagementID shared.ID, provider ports.ReportEvidenceProvider) (exhibitSelection, error) {
+	arts, err := provider.ListArtifacts(ctx, engagementID)
 	if err != nil {
-		return nil, fmt.Errorf("list evidence artifacts: %w", err)
+		return exhibitSelection{}, fmt.Errorf("list evidence artifacts: %w", err)
 	}
-	var images []ports.ReportImage
+	var selection exhibitSelection
 	total := 0
 	for _, a := range arts {
-		if len(images) >= maxExhibitImages {
-			break
+		if err := ctx.Err(); err != nil {
+			return exhibitSelection{}, err
 		}
 		if a.Size > maxExhibitBytes {
 			continue
 		}
-		data, err := s.evidence.ArtifactBytes(ctx, engagementID, a.SHA256)
+		if a.ContentType != "" {
+			if _, ok := rasterType(a.ContentType); !ok {
+				continue
+			}
+		}
+		data, err := provider.ArtifactBytes(ctx, engagementID, a.SHA256)
 		if err != nil {
-			continue // a tampered/missing blob is skipped, not fatal to the report
+			return exhibitSelection{}, fmt.Errorf("read evidence exhibit: %w", err)
 		}
 		if len(data) > maxExhibitBytes {
 			continue
-		}
-		if total+len(data) > maxExhibitTotalBytes {
-			break // total budget reached – stop adding (deterministic: first-N in order)
 		}
 		mime, ok := rasterMIME(data)
 		if !ok {
 			continue // only embed raster images (no SVG/HTML/other)
 		}
+		// Keep the first eligible prefix in chain order, even if a later, smaller image would fit.
+		if len(selection.omitted) > 0 || len(selection.images) >= maxExhibitImages || total+len(data) > maxExhibitTotalBytes {
+			selection.omitted = append(selection.omitted, exhibitCaption(a))
+			continue
+		}
 		total += len(data)
-		images = append(images, ports.ReportImage{
+		selection.images = append(selection.images, ports.ReportImage{
 			Caption: exhibitCaption(a),
 			MIME:    mime,
 			Data:    data,
 			SHA256:  a.SHA256,
 		})
 	}
-	return images, nil
+	return selection, ctx.Err()
 }
 
 // rasterMIME reports the image MIME if data is an allowed raster format. SVG is
@@ -488,7 +559,12 @@ func (s *Service) loadExhibits(ctx context.Context, engagementID shared.ID) ([]p
 // URI). http.DetectContentType returns image/png|jpeg|gif for these; SVG sniffs as
 // text/xml and is rejected.
 func rasterMIME(data []byte) (string, bool) {
-	switch http.DetectContentType(data) {
+	return rasterType(http.DetectContentType(data))
+}
+
+// rasterType maps a sniffed content type to an allowed embed MIME.
+func rasterType(contentType string) (string, bool) {
+	switch contentType {
 	case "image/png":
 		return "image/png", true
 	case "image/jpeg":
@@ -500,32 +576,26 @@ func rasterMIME(data []byte) (string, bool) {
 	}
 }
 
-// exhibitCaption builds a human caption for an exhibit, ending with the short sha so a
-// reader can tie it back to the evidence chain.
+// Stored filenames may use either path separator, regardless of the report host.
 func exhibitCaption(a ports.EvidenceArtifact) string {
-	label := nonEmpty(a.Filename, nonEmpty(a.Note, a.Kind))
-	if label == "" {
-		label = "Evidence artifact"
-	}
-	short := a.SHA256
-	if len(short) > 12 {
-		short = short[:12]
-	}
-	return label + "  ·  sha256 " + short
+	name := a.Filename[strings.LastIndexAny(a.Filename, `/\`)+1:]
+	return nonEmpty(name, "Evidence artifact") + "  ·  sha256 " + a.SHA256
 }
 
-// exhibitsSection renders the captured image exhibits as a gallery. Each image is
-// captioned with its source + chain sha (so it is verifiable against the ledger).
-// Omitted when there are no embeddable images.
-func exhibitsSection(images []ports.ReportImage) (ports.ReportSection, bool) {
-	if len(images) == 0 {
+func exhibitsSection(selection exhibitSelection) (ports.ReportSection, bool) {
+	shown, omitted := len(selection.images), len(selection.omitted)
+	if shown+omitted == 0 {
 		return ports.ReportSection{}, false
 	}
-	return ports.ReportSection{
+	sec := ports.ReportSection{
 		Heading:    "Evidence Exhibits",
-		Paragraphs: []string{"Captured evidence below. Each exhibit carries the SHA-256 under which it is sealed in the engagement's evidence chain, so it can be verified against the ledger."},
-		Images:     images,
-	}, true
+		Paragraphs: []string{fmt.Sprintf("Showing %d of %d eligible images. Each SHA-256 identifies an artifact in the evidence ledger.", shown, shown+omitted)},
+		Images:     selection.images,
+	}
+	for i, ref := range selection.omitted {
+		sec.Paragraphs = append(sec.Paragraphs, fmt.Sprintf("Omitted image %d of %d due to report limits  ·  %s", i+1, omitted, ref))
+	}
+	return sec, true
 }
 
 // sectionSet returns the set of section keys to include. An empty selection falls
@@ -568,28 +638,18 @@ func engagementSection(eng *engagement.Engagement, insight ports.ReportInsight, 
 	row("Engagement", eng.Name)
 	row("Client", eng.Client)
 	row("Status", titleCase(string(eng.Status)))
-	row("Authorization window", authorizationWindow(eng))
+	row("Authorization window", narrative.AuthorizationWindow(eng))
 	if insight.HasScan && insight.ScanTarget != "" {
 		row("Primary target", insight.ScanTarget)
 	}
 	row("Report date", at.Format("2006-01-02 15:04 UTC"))
 	row("Prepared by", "Synapse "+version)
-	sec := ports.ReportSection{
-		Heading: "Engagement Summary",
-		Paragraphs: []string{
-			"This report documents the results of an authorized security assessment conducted under the scope and authorization window stated below. It is intended for the named client and their designated recipients.",
-		},
-		Table: tbl,
-	}
-	return sec, true
+	return ports.ReportSection{Heading: "Engagement Summary", Table: tbl}, true
 }
 
-// scopeSection states exactly what was authorized for testing – the legal + technical
-// boundary of the engagement. Always present.
+// Scope records describe the engagement boundaries without attesting to execution.
 func scopeSection(eng *engagement.Engagement) (ports.ReportSection, bool) {
 	sec := ports.ReportSection{Heading: "Scope Statement"}
-	sec.Paragraphs = append(sec.Paragraphs,
-		"Testing was authorized only against the in-scope targets listed below, within the stated authorization window. Out-of-scope assets were excluded by policy.")
 	tbl := &ports.ReportTable{Headers: []string{"Disposition", "Type", "Target"}}
 	for _, t := range eng.Scope.InScope {
 		tbl.Rows = append(tbl.Rows, []string{"In scope", string(t.Kind), t.Value})
@@ -602,68 +662,41 @@ func scopeSection(eng *engagement.Engagement) (ports.ReportSection, bool) {
 	} else {
 		sec.Table = tbl
 	}
-	sec.Paragraphs = append(sec.Paragraphs, "Authorization window: "+authorizationWindow(eng)+".")
+	sec.Paragraphs = append(sec.Paragraphs, "Authorization window: "+narrative.AuthorizationWindow(eng)+".")
 	return sec, true
 }
 
-// methodologySection describes what was performed and to which standards – so a
-// client (or an auditor) can judge coverage. Deterministic, derived from the scan
-// insight; no narrative is invented.
-func methodologySection(profile reportProfile, insight ports.ReportInsight) (ports.ReportSection, bool) {
-	sec := ports.ReportSection{Heading: "Methodology"}
-	// A typed report leads with its own methodology narrative; the SCA/default report
-	// derives the narrative from whether a scan ran.
-	if len(profile.methodology) > 0 {
-		sec.Paragraphs = append(sec.Paragraphs, profile.methodology...)
-	} else if insight.HasScan {
-		sec.Paragraphs = append(sec.Paragraphs,
-			"Software Composition Analysis (SCA): the target's source was acquired into an isolated workspace (never executed), an SBOM was generated, and its components were correlated against vulnerability advisories. Findings are de-duplicated per advisory+component+version.")
-		sec.Paragraphs = append(sec.Paragraphs,
-			"Detection sources were correlated (OSV and Grype); a finding confirmed by more than one source is treated as higher confidence.")
-	} else {
-		sec.Paragraphs = append(sec.Paragraphs,
-			"Findings in this report were recorded manually by the assessment team against the authorized scope.")
-	}
-	sec.Paragraphs = append(sec.Paragraphs,
-		"Risk priority orders remediation by CISA KEV (known exploited) first, then EPSS exploitation probability weighted by CVSS – not by raw CVSS alone.")
-	sec.Paragraphs = append(sec.Paragraphs,
-		"Standards: CycloneDX 1.7 and SPDX 3.0 (SBOM), SARIF 2.1 (findings), OpenVEX/CSAF (exploitability), CISA KEV and FIRST EPSS (prioritization).")
-	sec.Paragraphs = append(sec.Paragraphs,
-		"Every recorded artifact is sealed into a per-engagement hash chain (chain of custody); this report is templated from that stored data with no AI in the report path.")
-	return sec, true
-}
-
-// remediationSection summarizes the latest retest verdict per finding (retest
-// reports). Built from real retest history; omitted when there is none. The latest
-// retest per finding is the last record (append order), so the verdict reflects the
-// most recent re-test.
-func remediationSection(findings []finding.Finding, retests map[shared.ID][]finding.Retest) (ports.ReportSection, bool) {
+// remediationSection keeps findings in report order and omits tester names and free-form notes.
+func remediationSection(findings []finding.Finding, retests map[shared.ID]finding.Retest) (ports.ReportSection, bool) {
 	if len(retests) == 0 {
 		return ports.ReportSection{}, false
 	}
 	tbl := &ports.ReportTable{Headers: []string{"ID", "Finding", "Severity", "Retest verdict", "Re-tested"}}
-	var remediated, stillVuln, notRepro, retested int
+	var remediated, stillVuln, notRepro, retested, unresolved int
 	for _, f := range findings {
-		rs := retests[f.ID]
-		if len(rs) == 0 {
+		latest, ok := retests[f.ID]
+		if !ok {
 			continue
 		}
-		// The latest retest (append-order: oldest-first) is the current verdict. Tester
-		// and Note are intentionally omitted from this client deliverable – Note is
-		// free-form operator text and the verdict + date are what the customer needs.
-		latest := rs[len(rs)-1]
 		retested++
 		switch latest.Outcome {
 		case finding.RetestRemediated:
 			remediated++
 		case finding.RetestStillVulnerable:
 			stillVuln++
+			if f.Class != finding.ClassFirstPartyHistoric && !f.Status.PagerTerminal() {
+				unresolved++
+			}
 		case finding.RetestNotReproducible:
 			notRepro++
 		}
+		label := nonEmpty(f.Title, "Untitled finding")
+		if f.Class == finding.ClassFirstPartyHistoric {
+			label += " (historical, informational)"
+		}
 		tbl.Rows = append(tbl.Rows, []string{
 			string(f.ID),
-			nonEmpty(f.Title, "Untitled finding"),
+			label,
 			titleCase(string(f.Severity)),
 			retestVerdictLabel(latest.Outcome),
 			latest.At.UTC().Format("2006-01-02"),
@@ -679,8 +712,8 @@ func remediationSection(findings []finding.Finding, retests map[shared.ID][]find
 		},
 		Table: tbl,
 	}
-	if stillVuln > 0 {
-		sec.Paragraphs = append(sec.Paragraphs, fmt.Sprintf("%d finding(s) remain exploitable and require further remediation.", stillVuln))
+	if unresolved > 0 {
+		sec.Paragraphs = append(sec.Paragraphs, fmt.Sprintf("%d finding(s) remain exploitable and require further remediation.", unresolved))
 	}
 	return sec, true
 }
@@ -702,19 +735,16 @@ func retestVerdictLabel(o finding.RetestOutcome) string {
 // summarySection is the narrative executive summary (posture in prose + headline
 // numbers). The severity table lives in the Risk Overview so narrative and data are
 // not conflated.
-func summarySection(profile reportProfile, findings []finding.Finding, insight ports.ReportInsight) (ports.ReportSection, bool) {
+func summarySection(findings []finding.Finding, insight ports.ReportInsight) (ports.ReportSection, bool) {
 	sec := ports.ReportSection{Heading: "Executive Summary"}
-	if profile.posture != "" {
-		sec.Paragraphs = append(sec.Paragraphs, profile.posture)
-	}
 	sec.Paragraphs = append(sec.Paragraphs, executivePosture(findings, insight))
-	sec.Paragraphs = append(sec.Paragraphs, fmt.Sprintf("This report covers %d finding(s) for the engagement.", len(findings)))
+	sec.Paragraphs = append(sec.Paragraphs, fmt.Sprintf("Open findings in this report: %d.", len(findings)))
 	if insight.HasScan {
 		conf := "preliminary"
 		if insight.Confident {
 			conf = "confident"
 		}
-		sec.Paragraphs = append(sec.Paragraphs, fmt.Sprintf("Actionable third-party findings: %d of %d raw (analysis confidence: %s).", insight.Actionable, insight.RawFindings, conf))
+		sec.Paragraphs = append(sec.Paragraphs, fmt.Sprintf("Actionable third-party findings: %d of %d raw (dependency confidence: %s).", insight.Actionable, insight.RawFindings, conf))
 		sec.Paragraphs = append(sec.Paragraphs, fmt.Sprintf("Coverage – version: %.0f%%, path: %.0f%%; license detection: %.0f%%.", insight.VersionCoveragePct, insight.PathCoveragePct, insight.LicensePct))
 	}
 	return sec, true
@@ -770,9 +800,8 @@ func topFindingsSection(findings []finding.Finding) (ports.ReportSection, bool) 
 		})
 	}
 	return ports.ReportSection{
-		Heading:    "Top Findings",
-		Paragraphs: []string{"The findings below are ordered by risk priority (CISA KEV, then EPSS × CVSS) – address them first."},
-		Table:      tbl,
+		Heading: "Top Findings",
+		Table:   tbl,
 	}, true
 }
 
@@ -794,7 +823,7 @@ func findingsSection(findings []finding.Finding) (ports.ReportSection, bool) {
 	return ports.ReportSection{Heading: "Findings Overview", Table: tbl}, true
 }
 
-func detailsSection(findings []finding.Finding) (ports.ReportSection, bool) {
+func detailsSection(findings []finding.Finding, unresolved map[string][]string) (ports.ReportSection, bool) {
 	if len(findings) == 0 {
 		return ports.ReportSection{}, false
 	}
@@ -840,6 +869,9 @@ func detailsSection(findings []finding.Finding) (ports.ReportSection, bool) {
 		if f.ClassReachability == sbom.ReachabilityUnreferenced {
 			meta = append(meta, "Reachability: unreferenced (no static reference from app code)")
 		}
+		if reasons := unresolved[f.ID.String()]; len(reasons) > 0 {
+			meta = append(meta, judgment.UndecidedReachabilityText(reasons))
+		}
 		sec.Paragraphs = append(sec.Paragraphs, strings.Join(meta, "  ·  "))
 	}
 	return sec, true
@@ -865,30 +897,9 @@ func complianceLabel(cwe, ruleKey string) string {
 // partial mapping for certification. It renders, per assessed framework, how many of its assessable controls a
 // finding maps to (FAILED) against the full assessable-control denominator; the rest are NOT ASSESSED, and
 // Synapse never asserts a control PASS. Only the curated frameworks are assessed; interpretive frameworks
-// (NIST 800-53, HIPAA, SOC 2, full PCI DSS) are deliberately not mapped (ADR 0009 / issue #1041). It self-omits
-// when no finding maps to any control, so a findings-only report is unchanged.
-func complianceSection(findings []finding.Finding) (ports.ReportSection, bool) {
-	rollup := compliance.Rollup(findings)
-	if len(rollup) == 0 {
-		return ports.ReportSection{}, false
-	}
-	tbl := &ports.ReportTable{Headers: []string{"Framework", "Controls Failed", "Assessable Controls", "Findings Mapped"}}
-	for _, fc := range rollup {
-		tbl.Rows = append(tbl.Rows, []string{
-			fc.Framework,
-			fmt.Sprintf("%d", fc.Failed),
-			fmt.Sprintf("%d", fc.Assessable),
-			fmt.Sprintf("%d", fc.Findings),
-		})
-	}
-	return ports.ReportSection{
-		Heading: "Compliance Control Mapping",
-		Paragraphs: []string{
-			"Each framework below is assessed by mapping findings to specific published controls. A control is either FAILED (a finding maps to it) or NOT ASSESSED (no finding maps, or Synapse does not evaluate it); Synapse never asserts that a control PASSES.",
-			"\"Controls Failed\" is counted against the assessable-control denominator only. This is a partial control mapping for the listed weakness classes, NOT a certification, attestation, or statement of full-framework compliance. Interpretive frameworks (NIST 800-53, HIPAA, SOC 2, and PCI DSS beyond requirement 6.2.4) are deliberately not assessed.",
-		},
-		Table: tbl,
-	}, true
+// (NIST 800-53, HIPAA, SOC 2, full PCI DSS) are deliberately excluded. An empty OWASP row states the evidence limit.
+func complianceSection(findings []finding.Finding) ports.ReportSection {
+	return narrative.ComplianceSection(findings)
 }
 
 func scanSection(insight ports.ReportInsight) (ports.ReportSection, bool) {
@@ -908,7 +919,8 @@ func scanSection(insight ports.ReportInsight) (ports.ReportSection, bool) {
 		if insight.CompletenessNote != "" {
 			sec.Paragraphs = append(sec.Paragraphs, insight.CompletenessNote)
 		}
-		sec.Paragraphs = append(sec.Paragraphs, fmt.Sprintf("Reproducibility score: %d/100.", insight.ReproScore))
+		sec.Paragraphs = append(sec.Paragraphs, insight.CoverageWarnings...)
+		sec.Paragraphs = append(sec.Paragraphs, narrative.Reproducibility(insight)...)
 		if insight.VulnDBSnapshot != "" {
 			sec.Paragraphs = append(sec.Paragraphs, "Vulnerability DB snapshot: "+insight.VulnDBSnapshot)
 		}
@@ -935,7 +947,7 @@ func scanSection(insight ports.ReportInsight) (ports.ReportSection, bool) {
 }
 
 func evidenceSection(insight ports.ReportInsight) (ports.ReportSection, bool) {
-	if insight.EvidenceCount == 0 {
+	if insight.EvidenceCount == 0 && insight.EvidenceIntact {
 		return ports.ReportSection{}, false
 	}
 	sec := ports.ReportSection{Heading: "Evidence & Chain of Custody"}
@@ -951,20 +963,11 @@ func evidenceSection(insight ports.ReportInsight) (ports.ReportSection, bool) {
 		sec.Paragraphs = append(sec.Paragraphs,
 			"Origin: the chain head is signed (ed25519) by key "+insight.EvidenceKeyID+", proving this evidence originated from this instance – not only that it is internally consistent.")
 	}
+	if lines, rows := narrative.DASTPhases(insight); len(rows) > 0 {
+		sec.Paragraphs = append(sec.Paragraphs, lines...)
+		sec.Table = &ports.ReportTable{Headers: narrative.DASTPhaseHeaders, Rows: rows}
+	}
 	return sec, true
-}
-
-// authorizationWindow renders the engagement's legal testing window (UTC dates).
-func authorizationWindow(eng *engagement.Engagement) string {
-	const layout = "2006-01-02"
-	from, to := "open", "open"
-	if eng.AuthorizedFrom != nil {
-		from = eng.AuthorizedFrom.UTC().Format(layout)
-	}
-	if eng.AuthorizedTo != nil {
-		to = eng.AuthorizedTo.UTC().Format(layout)
-	}
-	return from + " → " + to
 }
 
 // executivePosture is the one-line risk verdict, derived from the (filtered) findings
@@ -972,34 +975,7 @@ func authorizationWindow(eng *engagement.Engagement) string {
 func executivePosture(findings []finding.Finding, insight ports.ReportInsight) string {
 	counts := severityCounts(findings)
 	crit, high := counts[shared.SeverityCritical], counts[shared.SeverityHigh]
-	coverage := reportEngineCoverage(insight)
-	incompleteCoverage := insight.HasScan && !coverage.Complete()
-	mixedResults := insight.HasScan && insight.IncludesPreviousResults
-	qualifier := ""
-	if incompleteCoverage {
-		qualifier = fmt.Sprintf(" Required-engine coverage is %s (%d/%d completed), so these findings are a lower bound.", coverage.Status, coverage.Completed, coverage.Required)
-	} else if mixedResults {
-		qualifier = " This report includes retained findings from a previous result; current required-engine coverage does not establish whole-assessment coverage."
-	}
-	switch {
-	case crit > 0:
-		return fmt.Sprintf("Overall posture: HIGH RISK – %d critical and %d high-severity finding(s) require prompt remediation.%s", crit, high, qualifier)
-	case high > 0:
-		return fmt.Sprintf("Overall posture: ELEVATED RISK – %d high-severity finding(s) should be remediated.%s", high, qualifier)
-	case incompleteCoverage || mixedResults:
-		return fmt.Sprintf("Overall posture: INCONCLUSIVE – %d finding(s) were identified, but %s; treat the result as indicative.", len(findings), reportCoverageLimitation(coverage, mixedResults))
-	case len(findings) > 0:
-		return "Overall posture: LOW RISK – findings were identified, none critical or high."
-	default:
-		return "Overall posture: no findings at or above the reporting threshold were identified."
-	}
-}
-
-func reportCoverageLimitation(coverage scanrun.EngineCoverage, mixedResults bool) string {
-	if mixedResults {
-		return "the result includes retained findings from a previous execution and current coverage does not establish whole-assessment coverage"
-	}
-	return fmt.Sprintf("required-engine coverage is %s (%d/%d completed)", coverage.Status, coverage.Completed, coverage.Required)
+	return narrative.Posture(crit, high, len(findings), insight)
 }
 
 // reportEngineCoverage derives the aggregate from canonical outcomes rather than

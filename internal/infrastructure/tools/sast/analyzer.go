@@ -9,15 +9,22 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/go-enry/go-enry/v2"
+
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/notebook"
+	"github.com/KKloudTarus/synapse-ce/internal/platform/fssecurity"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 )
 
@@ -36,8 +43,14 @@ const (
 	// remaining file match every rule. Past the default ten-minute stage budget the stage is cut and reports a
 	// lower bound anyway, which is worse than an honest 500 with the truncation stated. A higher cap needs the
 	// matcher to get cheaper first, not a bigger number.
-	maxFindings        = 500
-	maxFindingsPerFile = 50 // per-file share of the budget so one huge file can't consume it all
+	maxFindings        = ports.DefaultSASTMaxFindings
+	maxFindingsPerFile = ports.DefaultSASTMaxFindingsPerFile // per-file share of the budget so one huge file can't consume it all
+
+	// maxWalkEntries bounds the tree entries the walk visits, matching the misconfig scanner's maxEntries.
+	// The retained-source caps stop holding files, but without this the walk kept visiting and counting
+	// every entry after them, so a build tree with ten million entries scanned as the root was walked to
+	// the end. Reaching it stops the walk and marks the report truncated.
+	maxWalkEntries = 1_000_000
 
 	// Minified/bundled-content probe. A generated bundle is not hand-written source: every hit in it
 	// is noise, and a single 200 KB line burns the whole finding budget.
@@ -62,6 +75,10 @@ var skipDirs = map[string]bool{
 	".venv": true, "venv": true, "__pycache__": true, "target": true, ".idea": true, ".tox": true,
 	"bower_components": true, "third_party": true, "thirdparty": true, "third-party": true,
 }
+
+// SkipDir reports whether the analyzer skips a directory with this name below the scan root, so a
+// preflight can tell which unreadable directories hide source the analyzer would read.
+func SkipDir(name string) bool { return skipDirs[name] }
 
 // assetDirs hold BOTH first-party source and vendored/bundled web assets: a Rails app/assets, a
 // Django static/, a Next.js public/. Skipping the directory outright would drop real first-party
@@ -137,10 +154,11 @@ func thirdPartyBanner(lines []string) bool {
 }
 
 // requestSinkRules are the rules whose evidence is "request data reaches a sink" but whose sink pattern
-// alone (a file open, a formatted write) is everyday code. They run only in files that handle requests.
+// alone (a file open, a formatted write, a shell-quoted command operand) is everyday code. They run only in files that handle requests.
 var requestSinkRules = map[string]bool{
-	"reflected-response-write":   true,
-	"path-traversal-file-access": true,
+	"reflected-response-write":       true,
+	"path-traversal-file-access":     true,
+	"python-quoted-option-injection": true,
 }
 
 // requestContextRe marks a file as request-handling: an HTTP framework import or type, a request
@@ -193,8 +211,16 @@ var skipSuffixes = []string{
 	".min.js", ".min.mjs", ".min.css", ".bundle.js", ".bundle.css", ".pack.js", "-min.js",
 }
 
-// skippedSourceFile reports whether the file name alone disqualifies a path from scanning.
-func skippedSourceFile(path string) bool {
+// ReadsSize reports whether SAST opens a regular candidate of this size.
+func ReadsSize(path string, size int64) bool {
+	if notebook.IsPath(path) {
+		return size > 0 && size <= maxNotebookBytes
+	}
+	return size > 0 && size <= maxFileBytes
+}
+
+// SkipFile reports whether the file name alone disqualifies a path from scanning.
+func SkipFile(path string) bool {
 	name := strings.ToLower(filepath.Base(path))
 	for _, suffix := range skipSuffixes {
 		if strings.HasSuffix(name, suffix) {
@@ -276,12 +302,66 @@ func isGeneratedSource(lines []string) bool {
 	return false
 }
 
+// The oversized patterns are looser than generatedBannerRe. They are only used for a file over maxFileBytes,
+// which no rule reads either way, to decide whether leaving it out is worth a gap.
+var (
+	// oversizedGeneratedRe needs a statement about the file, so a comment on auto-generated IDs does not match.
+	oversizedGeneratedRe = regexp.MustCompile(`(?i)@generated\b` +
+		`|\bthis (?:file|code|source|module|parser) (?:is|was|has been) auto(?:matically)?[- ]?generated\b` +
+		`|^\W*auto(?:matically)?[- ]?generated(?: (?:by|from|with|using|file|code|source)\b|\W*$)` +
+		`|\bgenerated\b.*\bdo not (?:edit|modify)\b|\bdo not (?:edit|modify)\b.*\bgenerated\b` +
+		`|\bthis file is an amalgamation\b`)
+	notGeneratedRe = regexp.MustCompile(`(?i)\b(?:not|never) (?:been )?(?:auto(?:matically)?[- ]?)?generated\b`)
+	// oversizedVendorDirs are the names of package manager directories that skipDirs does not have. A name such
+	// as "external", "cache" or a lower-case "pods" is also used for first-party code.
+	oversizedVendorDirs = map[string]bool{"deps": true, "Godeps": true, "vendors": true, "Pods": true, "Carthage": true}
+)
+
+// excludedOversized reports whether a file over maxFileBytes is third-party or generated, judged by its path
+// and its first lines.
+func excludedOversized(rel string, lines []string) bool {
+	for _, line := range lines[:min(len(lines), bannerProbeLines)] {
+		if oversizedGeneratedRe.MatchString(line) && !notGeneratedRe.MatchString(line) {
+			return true
+		}
+		// The tree-sitter generator wrote no banner for a long time.
+		if path.Base(rel) == "parser.c" && strings.HasPrefix(line, "#define LANGUAGE_VERSION ") {
+			return true
+		}
+	}
+	return oversizedVendorPath(rel) || enry.IsGenerated(rel, []byte(strings.Join(lines, "\n")))
+}
+
+func oversizedVendorPath(rel string) bool {
+	return slices.ContainsFunc(strings.Split(path.Dir(rel), "/"), func(dir string) bool { return oversizedVendorDirs[dir] })
+}
+
 // Analyzer is the pure-Go pattern-SAST adapter.
 type Analyzer struct {
 	rules []rule
 	byID  map[string]*rule
 	// sourceBudget is the bytes of source retained for cross-file context analysis. Zero means the default.
 	sourceBudget int64
+	// findingBudget is the whole-report and per-file finding cap. The zero value means the defaults.
+	findingBudget ports.SASTFindingBudget
+	// scope, when set, limits the findings the report keeps and the budget counts to the lines a caller can
+	// act on. Nil means the whole tree.
+	scope FindingScope
+	// oversizedScope, when set, limits which files over the size limit make the report incomplete.
+	oversizedScope FindingScope
+	// noJSLineMemo turns off the per-file reuse of JavaScript rule results, so tests can compare the two.
+	noJSLineMemo bool
+}
+
+// FindingScope restricts an analysis to part of the tree, such as the lines a change introduced. The whole
+// tree is still walked, so cross-file context is unchanged; only findings inside the scope are kept and
+// counted against the finding budget, and only a cap that could hide an in-scope finding marks the report
+// truncated.
+type FindingScope interface {
+	// IncludesFile reports whether any finding in the file can be inside the scope. It may over-include.
+	IncludesFile(rel string) bool
+	// IncludesLine reports whether a finding at rel:line is inside the scope.
+	IncludesLine(rel string, line int) bool
 }
 
 type sourceFile struct {
@@ -314,6 +394,48 @@ func (a *Analyzer) WithSourceBudget(bytes int64) *Analyzer {
 	return a
 }
 
+// WithFindingBudget sets the whole-report and per-file finding cap. A budget outside the bounds of
+// ports.SASTFindingBudget.Validate is refused, because a cap of nothing would silently report nothing and an
+// unbounded one makes every remaining file match every rule.
+func (a *Analyzer) WithFindingBudget(b ports.SASTFindingBudget) (*Analyzer, error) {
+	if err := b.Validate(); err != nil {
+		return nil, err
+	}
+	a.findingBudget = b
+	return a, nil
+}
+
+// WithScope returns a copy of the analyzer that keeps and counts only findings inside scope. The receiver
+// is unchanged, so one analyzer can serve scoped and unscoped callers.
+func (a *Analyzer) WithScope(scope FindingScope) *Analyzer {
+	scoped := *a
+	scoped.scope = scope
+	return &scoped
+}
+
+// WithOversizedScope returns a copy of the analyzer that analyzes the whole tree, but reports a file over the
+// size limit as unscanned only when it is inside scope. A large file that a change does not touch then does not
+// make the analysis of that change incomplete.
+func (a *Analyzer) WithOversizedScope(scope FindingScope) *Analyzer {
+	scoped := *a
+	scoped.oversizedScope = scope
+	return &scoped
+}
+
+// findings is the finding budget, falling back to the defaults for a zero-valued Analyzer.
+func (a *Analyzer) findings() ports.SASTFindingBudget {
+	if a.findingBudget.Total > 0 && a.findingBudget.PerFile > 0 {
+		return a.findingBudget
+	}
+	return ports.DefaultSASTFindingBudget()
+}
+
+func (a *Analyzer) fileInScope(rel string) bool { return a.scope == nil || a.scope.IncludesFile(rel) }
+
+func (a *Analyzer) lineInScope(rel string, line int) bool {
+	return a.scope == nil || a.scope.IncludesLine(rel, line)
+}
+
 var (
 	_ ports.SASTAnalyzer       = (*Analyzer)(nil)
 	_ ports.SASTSourceReporter = (*Analyzer)(nil)
@@ -326,15 +448,16 @@ func (a *Analyzer) Name() string { return "synapse-pattern-sast" }
 // cancellation and never aborts the whole scan on a single unreadable file. Callers that need to
 // know whether a safety cap cut the scan short use AnalyzeSourceReport.
 func (a *Analyzer) AnalyzeSource(ctx context.Context, root string) ([]ports.SASTRawFinding, error) {
-	report, err := a.analyzeSource(ctx, root, maxSourceFiles, a.budget())
+	report, err := a.analyzeSource(ctx, root, maxSourceFiles, maxWalkEntries, a.budget())
 	return report.Findings, err
 }
 
 // AnalyzeSourceReport is AnalyzeSource plus the honest completeness flag: Truncated is true when a
-// safety cap (per-file finding budget, whole-tree finding budget, retained-source budget, or an
-// oversized line) stopped the scan, so Findings is a lower bound and must not back a clean result.
+// safety cap (per-file finding budget, whole-tree finding budget, retained-source budget, walked-entry
+// cap, a source file over the size limit, or an oversized line) stopped the scan, so Findings is a lower bound
+// and must not back a clean result.
 func (a *Analyzer) AnalyzeSourceReport(ctx context.Context, root string) (ports.SASTSourceReport, error) {
-	return a.analyzeSource(ctx, root, maxSourceFiles, a.budget())
+	return a.analyzeSource(ctx, root, maxSourceFiles, maxWalkEntries, a.budget())
 }
 
 // budget is the retained-source budget, falling back to the derived default for a zero-valued Analyzer.
@@ -345,7 +468,7 @@ func (a *Analyzer) budget() int64 {
 	return defaultSourceBudget()
 }
 
-func (a *Analyzer) analyzeSource(ctx context.Context, root string, maxFiles int, maxBytes int64) (ports.SASTSourceReport, error) {
+func (a *Analyzer) analyzeSource(ctx context.Context, root string, maxFiles, maxEntries int, maxBytes int64) (ports.SASTSourceReport, error) {
 	if root == "" {
 		return ports.SASTSourceReport{}, nil
 	}
@@ -360,37 +483,84 @@ func (a *Analyzer) analyzeSource(ctx context.Context, root string, maxFiles int,
 	// already full. They differ from skippedFiles, which are files deliberately excluded as vendored,
 	// minified or generated.
 	unscannedFiles := 0
+	// walked counts every entry the walk visits. Past maxEntries the walk stops, so unscannedFiles
+	// becomes a lower bound: the files beyond the cap were neither scanned nor counted.
+	walked := 0
+	entryCapReached := false
+	runtimeSourcesComplete := true
+	// unreadable names what the walk would have scanned and could not read: a directory it could not list, or
+	// a file it could not stat or open. Every rule reports nothing there, so the report has to say where.
+	var unreadable ports.UnreadablePaths
+	// oversized names the source files over the size limit. They count as unscanned in the report, but not in
+	// unscannedFiles, which also decides whether the cross-file JavaScript context is usable.
+	var oversized ports.UnreadablePaths
+	noteOversized := func(rel string) {
+		if a.fileInScope(rel) && (a.oversizedScope == nil || a.oversizedScope.IncludesFile(rel)) {
+			truncated = true
+			oversized.Add(rel)
+		}
+	}
+	// languages records admission and evaluation separately per source language, so an admitted file
+	// that no language rule inspected is reported as such instead of reading as covered.
+	languages := newLanguageTally()
 	appendFile := func(file sourceFile, bytes int64) bool {
 		if len(files) >= maxFiles || bytes > maxBytes-retainedBytes {
+			languages.admit(file.Ext, file.Path, false)
 			// The tree outgrew the retained-source budget. Saying only "lower bound" leaves the reader
 			// unable to judge how much was missed: a 2.1 GB monorepo holds 163 MiB of source against a
 			// 64 MiB budget, so roughly 60% of it went unscanned and every rule reported nothing there.
 			// Counting the dropped files turns that into a number the reader can act on.
-			truncated = true
+			// A file outside the caller's scope cannot hold a finding it would keep, so dropping it is
+			// counted but does not make the in-scope result a lower bound.
+			truncated = truncated || a.fileInScope(file.Rel)
 			unscannedFiles++
 			return false
 		}
 		files = append(files, file)
 		retainedBytes += bytes
+		languages.admit(file.Ext, file.Path, true)
 		return true
 	}
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			return nil // skip unreadable entries; don't abort the engagement's scan
+			if path == root {
+				return fmt.Errorf("walk source root: %w", err)
+			}
+			// Skip the entry and keep scanning the rest of the tree, but name it: a directory the walk
+			// could not list hides every file under it. Directories the analyzer skips by name never get
+			// here, since WalkDir asks before it reads them.
+			runtimeSourcesComplete = false
+			unreadable.Add(relPath(root, path))
+			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		walked++
+		if walked > maxEntries {
+			entryCapReached = true
+			truncated = true
+			return filepath.SkipAll
+		}
 		if d.IsDir() {
-			if skipDirs[d.Name()] {
+			if path == root {
+				return fssecurity.CheckDirectorySearch(path)
+			}
+			if skipDirs[d.Name()] { // the root's own name (a checkout called build/) is not a vendored tree
 				return fs.SkipDir
 			}
 			return nil
 		}
 		if !d.Type().IsRegular() { // never follow symlinks/devices
+			if jsRuntimeContextSource(path) {
+				runtimeSourcesComplete = false
+			}
 			return nil
 		}
-		if skippedSourceFile(path) {
+		if SkipFile(path) {
+			if jsRuntimeContextSource(path) {
+				runtimeSourcesComplete = false
+			}
 			// Counted like every other policy exclusion. A .min.js dropped on its name is exactly
 			// as invisible to the reader as one dropped on its content, so the report must say so.
 			skippedFiles++
@@ -403,11 +573,26 @@ func (a *Analyzer) analyzeSource(ctx context.Context, root string, maxFiles int,
 		rel = filepath.ToSlash(rel)
 		if notebook.IsPath(path) {
 			info, statErr := os.Lstat(path)
-			if statErr != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxNotebookBytes {
+			if statErr != nil {
+				unreadable.Add(rel)
+				return nil
+			}
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+			if info.Size() > maxNotebookBytes {
+				if oversizedVendorPath(rel) {
+					skippedFiles++
+				} else {
+					noteOversized(rel)
+				}
+			}
+			if !ReadsSize(path, info.Size()) {
 				return nil
 			}
 			data, readErr := os.ReadFile(path) // #nosec G304 -- regular, size-capped file from WalkDir under root
 			if readErr != nil {
+				unreadable.Add(rel)
 				return nil
 			}
 			doc, parseErr := notebook.Parse(data)
@@ -427,18 +612,41 @@ func (a *Analyzer) analyzeSource(ctx context.Context, root string, maxFiles int,
 			return nil
 		}
 		lines, readErr := readSourceLines(ctx, path)
-		if readErr != nil {
+		if errors.Is(readErr, errSourceUnreadable) {
+			if info, statErr := os.Lstat(path); statErr == nil && info.Size() > maxFileBytes && oversizedVendorPath(rel) {
+				skippedFiles++ // left out at any permission
+				return nil
+			}
+			unreadable.Add(rel)
+			lines, readErr = nil, nil
+		}
+		tooLarge := errors.Is(readErr, errSourceOversized)
+		if readErr != nil && !tooLarge {
 			return readErr
 		}
 		if len(lines) == 0 {
+			if jsRuntimeContextSource(path) {
+				runtimeSourcesComplete = false
+			}
 			return nil
 		}
 		ext := sastSourceExt(path)
-		if vendoredAssetFile(rel, ext, lines) || looksMinified(lines) || isGeneratedSource(lines) {
+		if vendoredAssetFile(rel, ext, lines) || looksMinified(lines) || isGeneratedSource(lines) || tooLarge && excludedOversized(rel, lines) {
+			if jsRuntimeContextSource(path) {
+				runtimeSourcesComplete = false
+			}
 			// Report the exclusion. Dropping a file and still returning a complete-looking
 			// report is the failure mode a scanner must never have: the caller cannot tell a
 			// clean tree from an unscanned one, and --fail-on passes either way.
 			skippedFiles++
+			return nil
+		}
+		if tooLarge {
+			if jsRuntimeContextSource(path) {
+				runtimeSourcesComplete = false
+			}
+			languages.admit(ext, path, false)
+			noteOversized(rel)
 			return nil
 		}
 		contextLines := lines
@@ -456,6 +664,13 @@ func (a *Analyzer) analyzeSource(ctx context.Context, root string, maxFiles int,
 	if err != nil {
 		return ports.SASTSourceReport{}, err
 	}
+	// Both maps come from the same traversal, so an incomplete one makes both unsafe. Leaving
+	// jsServerFiles populated meant a file dropped for being unreadable could remove the server cue
+	// from a file that WAS scanned, and the fail-open branch that reads a nil map was unreachable.
+	if !runtimeSourcesComplete || unscannedFiles > 0 || entryCapReached {
+		project.jsBrowserFiles = nil
+		project.jsServerFiles = nil
+	}
 	// The report budget is spent on SECURITY findings before code-quality ones. Walk order alone used to
 	// decide, and on a real 971-file Spring service that meant 417 low-severity code smells consumed the
 	// budget and a CWE-327 weak-hash call in a later directory was never reported. The scan said so (the
@@ -466,17 +681,32 @@ func (a *Analyzer) analyzeSource(ctx context.Context, root string, maxFiles int,
 	// the quality bucket is trimmed at the end, and only once security has taken what it needs.
 	// Pre-allocated to the old cap rather than the new one: almost every repository stays far below it, and
 	// reserving 10,000 slots per scan would cost more than the growth it saves.
+	budget := a.findings()
 	security := make([]ports.SASTRawFinding, 0, maxFindings)
 	quality := make([]ports.SASTRawFinding, 0, maxFindings)
 	seen := make(map[string]bool, maxFindings)
 	droppedQuality := false
+	// Result accounting: how much of the retained input the rules evaluated, and how many matches were
+	// dropped. omitted is exact until a file is abandoned early or a line or statement limit is hit.
+	evaluated, fileLimitFiles, stoppedFiles, omitted := 0, 0, 0, 0
+	omissionsExact := true
+	inScopeFiles := 0
+	for _, file := range files {
+		if a.fileInScope(file.Rel) {
+			inScopeFiles++
+		}
+	}
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			return ports.SASTSourceReport{}, err
 		}
+		if !a.fileInScope(file.Rel) {
+			// Retained for cross-file context only: nothing in it can be kept, so it spends no budget.
+			continue
+		}
 		// The per-file cap is applied BEFORE the tree-wide one so a single generated or vendored file
 		// that matches thousands of times cannot spend the whole report budget on itself.
-		limit := min(maxFindingsPerFile, maxFindings-len(security))
+		limit := min(budget.PerFile, budget.Total-len(security))
 		if limit <= 0 {
 			// Security alone has filled the report. Anything further would be dropped, so stop rather
 			// than pay to scan it, and say the result is a lower bound.
@@ -487,40 +717,89 @@ func (a *Analyzer) analyzeSource(ctx context.Context, root string, maxFiles int,
 		if scanErr != nil {
 			return ports.SASTSourceReport{}, scanErr
 		}
+		languages.evaluate(file.Ext, file.Path, status)
+		evaluated++
+		if status.findingsTruncated {
+			fileLimitFiles++
+		}
+		if status.stoppedEarly {
+			stoppedFiles++
+			omitted++ // Count the refused match that stopped the file.
+		}
+		omitted += status.droppedQuality
+		if status.stoppedEarly || status.lineLimitReached || status.statementLimitReached {
+			omissionsExact = false
+		}
 		for _, hit := range hits {
 			if isSecurityFinding(hit) {
 				security = append(security, hit)
 				continue
 			}
-			if len(quality) < maxFindings {
+			if len(quality) < budget.Total {
 				quality = append(quality, hit)
 			} else {
 				droppedQuality = true
+				omitted++
 			}
 		}
 		truncated = truncated || status.findingsTruncated || status.lineLimitReached || status.statementLimitReached
+	}
+	if evaluated < inScopeFiles {
+		omissionsExact = false
 	}
 	if err := ctx.Err(); err != nil {
 		return ports.SASTSourceReport{}, err
 	}
 	out := security
-	if room := maxFindings - len(out); room > 0 {
+	if room := budget.Total - len(out); room > 0 {
 		if room < len(quality) {
 			droppedQuality = true
+			omitted += len(quality) - room
 			quality = quality[:room]
 		}
 		out = append(out, quality...)
 	} else if len(quality) > 0 {
 		droppedQuality = true
+		omitted += len(quality)
 	}
 	return ports.SASTSourceReport{
-		Findings:       dedupeFindings(out),
-		Truncated:      truncated || droppedQuality,
-		SkippedFiles:   skippedFiles,
-		UnscannedFiles: unscannedFiles,
-		SourceBudget:   maxBytes,
+		Findings:          dedupeFindings(out),
+		Truncated:         truncated || droppedQuality,
+		SkippedFiles:      skippedFiles,
+		UnscannedFiles:    unscannedFiles + oversized.Total,
+		OversizedFiles:    oversized,
+		SourceBudget:      maxBytes,
+		EntryCapReached:   entryCapReached,
+		EntryCap:          maxEntries,
+		Unreadable:        unreadable,
+		RetainedFiles:     inScopeFiles,
+		EvaluatedFiles:    evaluated,
+		NotEvaluatedFiles: inScopeFiles - evaluated,
+		FileLimitFiles:    fileLimitFiles,
+		StoppedEarlyFiles: stoppedFiles,
+		FindingLimit:      budget.Total,
+		OmittedFindings:   omitted,
+		OmissionsExact:    omissionsExact,
+		Languages:         languages.report(a),
 	}, nil
 }
+
+// relPath is path relative to root for a report, or path itself when it does not sit under root.
+func relPath(root, path string) string {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return path
+	}
+	return rel
+}
+
+// errSourceUnreadable reports a file the walk listed but could not stat or open: permission denied, or a
+// directory the walk can list but not search. It is a coverage gap, never a scan failure.
+var errSourceUnreadable = errors.New("source file could not be read")
+
+// errSourceOversized reports a source-language file over maxFileBytes. The lines returned with it are the head
+// of the file, enough to tell a bundle or a generated file from one that somebody wrote.
+var errSourceOversized = errors.New("source file is over the size limit")
 
 func sourceLinesBytes(lines []string) int64 {
 	var total int64
@@ -530,15 +809,22 @@ func sourceLinesBytes(lines []string) int64 {
 	return total
 }
 
-// readSourceLines reads one file (bounded, binary-skipping) and returns source lines.
+// readSourceLines reads one file (bounded, binary-skipping) and returns source lines. For a source-language file
+// over the size limit it returns the head of the file with errSourceOversized.
 func readSourceLines(ctx context.Context, path string) ([]string, error) {
 	info, err := os.Lstat(path)
-	if err != nil || info.Size() == 0 || info.Size() > maxFileBytes {
+	if err != nil {
+		return nil, errSourceUnreadable // the caller only records the path; a wrapped cause would cost 5 allocations per file
+	}
+	ext := sastSourceExt(path)
+	// JSP holds Java code, but has no row in the language coverage.
+	oversized := info.Size() > maxFileBytes && (sourceLanguageExts[ext] != "" || ext == ".jsp")
+	if !ReadsSize(path, info.Size()) && !oversized {
 		return nil, nil
 	}
 	f, err := os.Open(path) // #nosec G304 -- path is from WalkDir under the acquired workspace root, verified a regular (non-symlink) file via d.Type().IsRegular() + os.Lstat
 	if err != nil {
-		return nil, nil
+		return nil, errSourceUnreadable
 	}
 	defer func() { _ = f.Close() }()
 
@@ -552,7 +838,11 @@ func readSourceLines(ctx context.Context, path string) ([]string, error) {
 		return nil, nil
 	}
 
-	sc := bufio.NewScanner(f)
+	var src io.Reader = f
+	if oversized {
+		src = io.LimitReader(f, maxFileBytes-1) // one byte less than the scanner's buffer, so one long line still fits
+	}
+	sc := bufio.NewScanner(src)
 	sc.Buffer(make([]byte, 0, 64*1024), maxFileBytes)
 	var lines []string
 	for sc.Scan() {
@@ -564,6 +854,9 @@ func readSourceLines(ctx context.Context, path string) ([]string, error) {
 	if err := sc.Err(); err != nil {
 		return nil, nil
 	}
+	if oversized {
+		return lines, errSourceOversized
+	}
 	return lines, nil
 }
 
@@ -571,6 +864,12 @@ type scanStatus struct {
 	findingsTruncated     bool
 	lineLimitReached      bool
 	statementLimitReached bool
+	// droppedQuality counts quality matches the per-file share refused. The file keeps being scanned, so
+	// the count is exact.
+	droppedQuality int
+	// stoppedEarly is set when the per-file security share filled and the file was abandoned, so matches
+	// after that point were never counted.
+	stoppedEarly bool
 }
 
 // scanLines applies rules to an already-read source file. The shared seen set makes the
@@ -588,6 +887,11 @@ func (a *Analyzer) scanLines(ctx context.Context, rel, ext string, lines []strin
 	// keeps going, because the security rules below it must still get their chance; only a full security
 	// bucket ends the file.
 	add := func(h ports.SASTRawFinding) bool {
+		if !a.lineInScope(h.File, h.Line) {
+			// Outside the caller's scope: neither kept nor counted, so a backlog outside a change cannot
+			// spend the budget the change's own findings need.
+			return true
+		}
 		key := findingIdentity(h)
 		if seen[key] {
 			return true
@@ -595,6 +899,7 @@ func (a *Analyzer) scanLines(ctx context.Context, rel, ext string, lines []strin
 		if !isSecurityFinding(h) {
 			if qualityHits >= limit {
 				status.findingsTruncated = true
+				status.droppedQuality++
 				return true
 			}
 			qualityHits++
@@ -620,7 +925,15 @@ func (a *Analyzer) scanLines(ctx context.Context, rel, ext string, lines []strin
 	// So is "does this file handle requests at all": a file reader in a CLI is not a request sink,
 	// whatever the variable is called.
 	requestFile := requestContextFile(lines)
+	jsServerFile := isJS && (project.jsServerFiles == nil || project.jsServerFiles[rel])
 	isPHP := phpExts[ext]
+	// A Python command call is judged with the lines its arguments continue on.
+	isPython := pyExts[ext]
+	// A Java query built only from literals and string constants needs the file's constants, which are
+	// collected once, and only when a SQL concatenation rule matches.
+	isJava := javaExts[ext]
+	var javaConsts map[string]bool
+	javaConstsReady := false
 	// A translation catalogue is text for humans keyed by identifier, so a credential-shaped rule has
 	// nothing to find there. Decided once per file rather than per line.
 	localization := isLocalizationCatalogue(rel)
@@ -630,6 +943,11 @@ func (a *Analyzer) scanLines(ctx context.Context, rel, ext string, lines []strin
 		phpViews = phpLineViews(ext, rel, lines)
 		phpTextLines, phpCodeLines = phpContextLines(ext, lines, phpViews)
 	}
+	var swift swiftSource
+	if swiftExts[ext] {
+		swift = a.swiftSource(lines)
+	}
+	var jsMemo jsLineMemo
 	for i, text := range lines {
 		if err := ctx.Err(); err != nil {
 			return hits, status, err
@@ -640,6 +958,7 @@ func (a *Analyzer) scanLines(ctx context.Context, rel, ext string, lines []strin
 		isScala := scalaExts[ext]
 		isRuby := rubyExts[ext]
 		isVB := vbExts[ext]
+		isSwift := swiftExts[ext]
 		if isScala {
 			matchText = scalaLex.codeOnly(text)
 		} else if isRuby {
@@ -657,10 +976,19 @@ func (a *Analyzer) scanLines(ctx context.Context, rel, ext string, lines []strin
 			matchText = phpViews[i].code
 		}
 		if len(text) > maxLineBytes {
-			status.lineLimitReached = true
+			// Only a skipped line inside the scope can hide a finding the caller would keep.
+			status.lineLimitReached = status.lineLimitReached || a.lineInScope(rel, line)
 			continue // advance lexer state; callers mark the bounded scan incomplete
 		}
 		insideGoExitFunc := isGo && goExitFunc.advance(text)
+		// Every gate in front of jsRuleMatches is fixed for the whole file, so a JavaScript line whose raw and
+		// lexed text repeat an earlier line reaches the same rules with the same inputs. Reuse that answer.
+		var jsLine jsLineResult
+		if isJS && !a.noJSLineMemo {
+			jsLine = jsMemo.begin(text, matchText)
+		}
+		var commandCall string
+		commandCallReady := false
 		for ri := range a.rules {
 			if ri%64 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -686,35 +1014,69 @@ func (a *Analyzer) scanLines(ctx context.Context, rel, ext string, lines []strin
 			if r.id == "go-log-fatal-in-code" && insideGoExitFunc {
 				continue // main/init is exactly where ending the process is correct
 			}
-			if r.id == "ssrf-fetch-user-url" && browserFile {
+			if r.id == "ssrf-fetch-user-url" && (browserFile || project.jsBrowserFiles[rel]) {
 				continue // a fetch in a DOM-touching file is a browser request, not server-side SSRF
+			}
+			if r.id == "generic-ssrf-request-url" && isJS && !jsServerFile {
+				continue // a client http.get(BASE_URL) wrapper is not evidence of an inbound request
 			}
 			if requestSinkRules[r.id] && !requestFile {
 				continue // no request reaches this file, so nothing in it reflects or traverses on request data
 			}
 			var matched bool
+			// judgedCall is the joined command call the rule was judged on, when it is more than the line.
+			judgedCall := ""
 			if isScala && strings.HasPrefix(r.id, "scala:") {
 				matched = scalaRuleMatches(r, text, matchText)
 			} else if isRuby && strings.HasPrefix(r.id, "rb:") {
 				matched = rubyRuleMatches(r, text, matchText)
+			} else if isSwift && strings.HasPrefix(r.id, "swift-") {
+				matched = swift.matches(r, i)
 			} else if isVB && strings.HasPrefix(r.id, "vb:") {
 				matched = vbRuleMatches(r, text, matchText)
 			} else if isVB {
 				matched = vbGenericRuleMatches(r, text, matchText)
 			} else if isJS {
-				matched = jsRuleMatches(r, text, matchText)
+				if jsLine.replay {
+					matched = jsLine.replayed(ri)
+				} else if matched = jsRuleMatches(r, text, matchText); matched {
+					jsLine.recordMatch(ri)
+				}
 			} else if isPHP && r.id == "php:closing-tag" {
 				matched = phpClosingTagEligible(ext) && phpRuleMatches(r, phpText, matchText)
 			} else if isPHP && phpRuleNeedsCodePosition(r.id) {
 				matched = phpRuleMatches(r, phpText, matchText)
 			} else if isPHP {
 				matched = r.re.MatchString(phpText) && !r.skip(phpText)
+			} else if isPython && pythonCommandCallRules[r.id] {
+				// Black puts every argument of a long call on its own line, below the opening line.
+				if !commandCallReady {
+					commandCall, commandCallReady = pythonCommandCallText(lines, i), true
+				}
+				matched = r.re.MatchString(commandCall) && !r.skip(commandCall) &&
+					(r.id != "generic-command-injection-sink" || !constantPythonCommand(commandCall))
+				if commandCall != text {
+					judgedCall = commandCall
+				}
 			} else {
 				matched = r.re.MatchString(text) && !r.skip(text)
 			}
 			if !matched {
+				if r.id == "generic-ssrf-request-url" && (isJS || dartExts[ext]) {
+					matched = dynamicHTTPURLRe.MatchString(matchText) && !r.skip(matchText)
+				}
+			}
+			if !matched {
 				// The concatenation that makes this sink dangerous may sit on an earlier line.
 				matched = crossLineMatch(r.id, ext, lines, i)
+			}
+			if matched && isJava && javaSQLConstantRules[r.id] {
+				if !javaConstsReady {
+					javaConsts, javaConstsReady = javaStringConstants(lines), true
+				}
+				if javaSQLSinkConstantOnly(lines, i, javaConsts) {
+					continue // the query is built only from literals and compile-time string constants
+				}
 			}
 			if matched && isPHP && phpRuleOwnsGeneric(r.id, a, ext, phpText, matchText) {
 				continue
@@ -728,13 +1090,21 @@ func (a *Analyzer) scanLines(ctx context.Context, rel, ext string, lines []strin
 					Severity: r.severity, Title: r.title, Description: r.desc,
 					RuleType: string(r.ruleType()), RuleQuality: string(r.ruleQuality()),
 				}
-				enrichAppSecContext(&h, phpTextLines, line, rel, project)
+				contextLines := phpTextLines
+				if judgedCall != "" {
+					// The finding describes the call the rule judged, with the arguments of its later lines.
+					contextLines = append([]string(nil), phpTextLines...)
+					contextLines[i] = judgedCall
+				}
+				enrichAppSecContext(&h, contextLines, line, rel, project)
 				if !add(h) {
 					status.findingsTruncated = true
+					status.stoppedEarly = true
 					return hits, status, nil
 				}
 			}
 		}
+		jsMemo.finish(text, matchText, jsLine)
 	}
 	if phpExts[ext] {
 		for start := range lines {
@@ -766,6 +1136,7 @@ func (a *Analyzer) scanLines(ctx context.Context, rel, ext string, lines []strin
 				enrichAppSecContext(&h, phpTextLines, line, rel, project)
 				if !add(h) {
 					status.findingsTruncated = true
+					status.stoppedEarly = true
 					return hits, status, nil
 				}
 			}
@@ -778,11 +1149,17 @@ func (a *Analyzer) scanLines(ctx context.Context, rel, ext string, lines []strin
 	for _, h := range contextual {
 		if !add(h) {
 			status.findingsTruncated = true
+			status.stoppedEarly = true
 			return hits, status, nil
 		}
 	}
-	if err := a.vbContextualFindings(ctx, rel, ext, lines, project, &hits, limit); err != nil {
+	more, err := a.vbContextualFindings(ctx, rel, ext, lines, project, add)
+	if err != nil {
 		return hits, status, err
+	}
+	if !more {
+		status.findingsTruncated = true
+		status.stoppedEarly = true
 	}
 	return hits, status, nil
 }

@@ -11,10 +11,12 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/KKloudTarus/synapse-ce/internal/domain/dastcheck"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/judgment"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/verdict"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/agent"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/dastprobe"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/dastsession"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/dastsurface"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/engagement"
@@ -29,10 +31,13 @@ import (
 const (
 	ToolAuthenticatedScan   = "run_authenticated_dast"
 	ActionAuthenticatedScan = "dast.authenticated_scan"
-	evidenceKindScanProofs  = "dast_scan_proofs"
+	evidenceKindScanProofs  = EvidenceKindScanProofs
 	evidenceKindScanProof   = "dast_scan_proof"
-	scanProposerIdentity    = "system:dast-engine"
-	scanVerifierIdentity    = "system:dast-verifier"
+	// evidenceKindPolicyStatus holds what the sanitized observations can support about response
+	// policy (HSTS, cookie attributes). It carries states and counts only, never header values.
+	evidenceKindPolicyStatus = "dast_policy_status"
+	scanProposerIdentity     = "system:dast-engine"
+	scanVerifierIdentity     = "system:dast-verifier"
 )
 
 type scanSession interface {
@@ -69,6 +74,9 @@ type ScanConfig struct {
 	RatePerSec       int                `json:"rate_per_sec"`
 	Concurrency      int                `json:"concurrency"`
 	SelectedCheckIDs []string           `json:"selected_check_ids,omitempty"`
+	// Active selects the active check suite. It is omitted from the canonical form when nil, so
+	// passive configurations keep the digests their approvals already bind.
+	Active *ports.DASTActivePlan `json:"active,omitempty"`
 }
 
 type ScanResult struct {
@@ -78,6 +86,27 @@ type ScanResult struct {
 	Incomplete bool                 `json:"incomplete"`
 	Reason     string               `json:"reason,omitempty"`
 	Proofs     []ports.DASTProof    `json:"proofs"`
+	// Claims states, per proof, whether the claim was confirmed or left for review. Proofs keeps
+	// every sealed record; a proof without structural evidence is listed here as unverified or
+	// unknown and is not promoted to a finding.
+	Claims []ScanClaim `json:"claims,omitempty"`
+	// PolicyStatus states, per observed endpoint, whether the stored record supports, contradicts
+	// or cannot support a conclusion about HSTS and cookie attributes. Empty for an incomplete scan.
+	PolicyStatus []dastcheck.PolicyStatus `json:"policy_status,omitempty"`
+	Active       *ActiveScanResult        `json:"active,omitempty"`
+}
+
+// ScanClaim is the reporting eligibility of one passive proof. It carries identifiers and closed
+// tokens only, never response content.
+type ScanClaim struct {
+	CheckID            string                 `json:"check_id"`
+	Endpoint           string                 `json:"endpoint"`
+	ProofHash          string                 `json:"proof_hash"`
+	ProofEvidenceID    string                 `json:"proof_evidence_id"`
+	JudgmentID         string                 `json:"judgment_id"`
+	Support            dastcheck.ClaimSupport `json:"support"`
+	StructuralEvidence string                 `json:"structural_evidence,omitempty"`
+	Confirmed          bool                   `json:"confirmed"`
 }
 
 func (c ScanConfig) canonical(ceilings ScanCeilings) ([]byte, error) {
@@ -85,6 +114,11 @@ func (c ScanConfig) canonical(ceilings ScanCeilings) ([]byte, error) {
 		return nil, fmt.Errorf("%w: DAST target must match crawler target", shared.ErrValidation)
 	}
 	if err := validateDASTURL(c.Target); err != nil {
+		return nil, err
+	}
+	// The scan helper pins the target's DNS name in its egress policy, so an address target would
+	// pass approval and then fail at run time. Refuse it here, before the proposal is stored.
+	if err := dastprobe.RequireHostName(c.Target); err != nil {
 		return nil, err
 	}
 	if strings.Contains(strings.ToLower(string(mustJSON(c))), "{{secret:") {
@@ -130,6 +164,13 @@ func (c ScanConfig) canonical(ceilings ScanCeilings) ([]byte, error) {
 		seen[id] = struct{}{}
 	}
 	sort.Strings(c.SelectedCheckIDs)
+	if c.Active != nil {
+		active, err := canonicalActive(*c.Active, c.Limits.WallClock, ceilings)
+		if err != nil {
+			return nil, err
+		}
+		c.Active = &active
+	}
 	return json.Marshal(c)
 }
 
@@ -162,6 +203,19 @@ func (s *Service) normalizeScanConfig(config ScanConfig) ScanConfig {
 	if config.Limits.Requests == 0 {
 		config.Limits.Requests = s.ceilings.Limits.Requests
 	}
+	if config.Active != nil {
+		active := *config.Active
+		if active.WallClock == 0 {
+			active.WallClock = min(ports.DefaultDASTActiveWallClock, s.ceilings.Limits.WallClock/3)
+		}
+		active = activeDefaults(active)
+		// The helper runs the crawl and the active phase under one process timeout, so a defaulted
+		// crawl budget leaves room for the active phase and for login and result encoding.
+		if config.Limits.WallClock == 0 {
+			config.Limits.WallClock = s.ceilings.Limits.WallClock - active.WallClock - activeMargin(s.ceilings.Limits.WallClock)
+		}
+		config.Active = &active
+	}
 	if config.Limits.WallClock == 0 {
 		config.Limits.WallClock = s.ceilings.Limits.WallClock
 	}
@@ -177,11 +231,19 @@ func (s *Service) ProposeScan(ctx context.Context, actor string, engagementID sh
 	if err != nil {
 		return Proposal{}, err
 	}
+	if config.Active != nil && s.activeSession == nil {
+		return Proposal{}, ErrActiveUnavailable
+	}
 	digest := sha256.Sum256(canonical)
 	encoded := hex.EncodeToString(digest[:])
-	p := agent.ProposedAction{ID: s.ids.NewID(), SessionID: shared.ID("dast-scan:" + encoded), EngagementID: engagementID,
-		Tool: ToolAuthenticatedScan, Action: ActionAuthenticatedScan, Target: engagement.Target{Kind: engagement.TargetURL, Value: config.Target},
-		Argv: []string{s.helperBin, "run", "--config-sha256=" + encoded}, Risk: agent.RiskIntrusive, Rationale: "authenticated DAST scan", ProposedAt: s.clock.Now()}
+	tool, action, rationale := scanApproval(config)
+	session := shared.ID("dast-scan:" + encoded)
+	if config.Active != nil {
+		session = activeSessionID(encoded, actor)
+	}
+	p := agent.ProposedAction{ID: s.ids.NewID(), SessionID: session, EngagementID: engagementID,
+		Tool: tool, Action: action, Target: engagement.Target{Kind: engagement.TargetURL, Value: config.Target},
+		Argv: []string{s.helperBin, "run", "--config-sha256=" + encoded}, Risk: agent.RiskIntrusive, Rationale: rationale, ProposedAt: s.clock.Now()}
 	_, err = s.gate.Admit(ctx, p, actor)
 	if err != nil && !errors.Is(err, safety.ErrPendingApproval) {
 		return Proposal{}, err
@@ -197,6 +259,9 @@ func (s *Service) RunScan(ctx context.Context, actor string, engagementID, actio
 	if s.session == nil {
 		return ScanResult{}, fmt.Errorf("%w: DAST scan workflow is unavailable", shared.ErrNotFound)
 	}
+	if config.Active != nil && s.activeSession == nil {
+		return ScanResult{}, ErrActiveUnavailable
+	}
 	config = s.normalizeScanConfig(config)
 	canonical, err := config.canonical(s.ceilings)
 	if err != nil {
@@ -204,11 +269,23 @@ func (s *Service) RunScan(ctx context.Context, actor string, engagementID, actio
 	}
 	digest := sha256.Sum256(canonical)
 	encoded := hex.EncodeToString(digest[:])
-	p, _, err := s.store.Get(ctx, actionID)
+	p, decision, err := s.store.Get(ctx, actionID)
 	if err != nil {
 		return ScanResult{}, err
 	}
-	if p.EngagementID != engagementID || p.Tool != ToolAuthenticatedScan || p.Action != ActionAuthenticatedScan || len(p.Argv) != 3 || p.Argv[0] != s.helperBin || p.Argv[1] != "run" || subtle.ConstantTimeCompare([]byte(p.Argv[2]), []byte("--config-sha256="+encoded)) != 1 {
+	tool, action, _ := scanApproval(config)
+	if config.Active != nil {
+		// The approval may have been decided through any route that reaches the shared approval
+		// service, so separation of duties is enforced here, where the scan executes.
+		proposer, ok := activeProposer(p.SessionID)
+		if !ok || p.SessionID != activeSessionID(encoded, proposer) {
+			return ScanResult{}, fmt.Errorf("%w: approval was not proposed as this active DAST scan", shared.ErrValidation)
+		}
+		if decision.State == agent.ApprovalApproved && decision.DecidedBy == proposer {
+			return ScanResult{}, fmt.Errorf("%w: an active DAST scan must be approved by someone other than its proposer", shared.ErrForbidden)
+		}
+	}
+	if p.EngagementID != engagementID || p.Tool != tool || p.Action != action || p.Risk != agent.RiskIntrusive || len(p.Argv) != 3 || p.Argv[0] != s.helperBin || p.Argv[1] != "run" || subtle.ConstantTimeCompare([]byte(p.Argv[2]), []byte("--config-sha256="+encoded)) != 1 {
 		return ScanResult{}, fmt.Errorf("%w: DAST approval does not bind this scan configuration", shared.ErrValidation)
 	}
 	admitted, err := s.gate.Admit(ctx, p, actor)
@@ -218,18 +295,41 @@ func (s *Service) RunScan(ctx context.Context, actor string, engagementID, actio
 	if err := s.consume(ctx, engagementID, actionID, actor); err != nil {
 		return ScanResult{}, err
 	}
-	result, err := s.session.CrawlWithRate(ctx, admitted, p.Argv[0], encoded, config.Session, config.Crawler, config.Limits, config.RatePerSec, config.Concurrency)
+	var result dastcrawl.Result
+	var active ports.DASTActiveOutcome
+	if config.Active != nil {
+		result, active, err = s.activeSession.CrawlAndProbe(ctx, admitted, p.Argv[0], encoded, config.Session, config.Crawler, config.Limits, config.RatePerSec, config.Concurrency, *config.Active)
+	} else {
+		result, err = s.session.CrawlWithRate(ctx, admitted, p.Argv[0], encoded, config.Session, config.Crawler, config.Limits, config.RatePerSec, config.Concurrency)
+	}
 	if err != nil {
 		return ScanResult{}, err
 	}
 	if result.Incomplete {
-		return ScanResult{Digest: encoded, Surface: result.Surface, Coverage: result.Coverage, Incomplete: true, Reason: result.Reason}, nil
+		out := ScanResult{Digest: encoded, Surface: result.Surface, Coverage: result.Coverage, Incomplete: true, Reason: result.Reason}
+		// The passive phase makes no claim from a partial crawl, but the chain still records that it
+		// ran and stopped, so a report can tell a stopped scan from one that never ran.
+		passiveID, err := s.sealPassiveIncomplete(ctx, engagementID, result, admitted.DecidedBy())
+		if err != nil {
+			return ScanResult{}, err
+		}
+		if config.Active != nil {
+			// Active proofs from a budget-limited crawl are still confirmations on approved,
+			// authorized requests. Passive checks keep their rule: no claim from a partial crawl.
+			activeResult, err := s.promoteActive(ctx, engagementID, config.Target, admitted.DecidedBy(), passiveID, active)
+			if err != nil {
+				return ScanResult{}, err
+			}
+			out.Active = &activeResult
+		}
+		return out, nil
 	}
 	findings, err := s.evaluator.Evaluate(result.Observations, config.SelectedCheckIDs)
 	if err != nil {
 		return ScanResult{}, err
 	}
 	proofs := make([]ports.DASTProof, 0, len(findings))
+	claims := make([]ScanClaim, 0, len(findings))
 	for _, finding := range findings {
 		proofPayload, err := json.Marshal(finding.Proof)
 		if err != nil {
@@ -239,9 +339,12 @@ func (s *Service) RunScan(ctx context.Context, actor string, engagementID, actio
 		if err != nil {
 			return ScanResult{}, fmt.Errorf("seal DAST proof: %w", err)
 		}
-		sealedProof, err := s.evidence.Get(ctx, engagementID, proofEvidence.ID)
+		sealedProof, found, err := s.evidence.LookupSealedByID(ctx, engagementID, proofEvidence.ID)
 		if err != nil {
 			return ScanResult{}, fmt.Errorf("load sealed DAST proof: %w", err)
+		}
+		if !found {
+			return ScanResult{}, fmt.Errorf("%w: sealed DAST proof %s", shared.ErrNotFound, proofEvidence.ID)
 		}
 		var verifierProof ports.DASTProof
 		if err := json.Unmarshal(sealedProof.Content, &verifierProof); err != nil {
@@ -252,27 +355,74 @@ func (s *Service) RunScan(ctx context.Context, actor string, engagementID, actio
 		}
 		claim := judgment.DASTClaim{
 			CWE: finding.CWE, Location: finding.Endpoint, Rule: finding.CheckID,
-			Source: "first_party", Fingerprint: "sha256_" + finding.Proof.Hash, ProofEvidenceID: proofEvidence.ID.String(),
+			Source: scanClaimSource, Fingerprint: "sha256_" + finding.Proof.Hash, ProofEvidenceID: proofEvidence.ID.String(),
 		}
 		proposed, err := s.judgments.Propose(ctx, scanProposerIdentity, engagementID, judgment.CapDAST, judgment.SubjectEngagement, engagementID, claim)
 		if err != nil {
 			return ScanResult{}, fmt.Errorf("propose DAST judgment: %w", err)
 		}
-		if _, err := s.verifier.Apply(ctx, engagementID, dastverifier.Result{
-			JudgmentID: proposed.ID, Verifier: scanVerifierIdentity, Score: verdict.EvidenceThreshold,
-			ProofClass: dastverifier.ProofClassRuntimeConfirmed,
-			Rationale:  "closed first-party proof re-evaluated from sealed evidence " + proofEvidence.ID.String(), ExpectedVersion: proposed.Version,
-		}); err != nil {
-			return ScanResult{}, fmt.Errorf("apply DAST verifier judgment: %w", err)
+		support, structure := dastcheck.ClassifyClaim(verifierProof.CheckID, verifierProof.Version, verifierProof.Observation.PredicateTokens)
+		scanClaim := ScanClaim{
+			CheckID: finding.CheckID, Endpoint: finding.Endpoint, ProofHash: finding.Proof.Hash, ProofEvidenceID: proofEvidence.ID.String(),
+			JudgmentID: proposed.ID.String(), Support: support, StructuralEvidence: structure,
 		}
+		// Only a claim whose stored proof carries structural evidence is confirmed. A keyword match
+		// stays a proposal bound to its sealed proof, so it never reads as established exposure and
+		// a verifier can still review it. No verdict is recorded for it: missing evidence is not a
+		// refutation.
+		if support == dastcheck.SupportStructural {
+			rationale := "closed first-party proof re-evaluated from sealed evidence " + proofEvidence.ID.String()
+			if structure != "" {
+				rationale += "; structural_evidence=" + structure
+			}
+			if _, err := s.verifier.Apply(ctx, engagementID, dastverifier.Result{
+				JudgmentID: proposed.ID, Verifier: scanVerifierIdentity, Score: verdict.EvidenceThreshold,
+				ProofClass: dastverifier.ProofClassRuntimeConfirmed,
+				Rationale:  rationale, ExpectedVersion: proposed.Version,
+			}); err != nil {
+				return ScanResult{}, fmt.Errorf("apply DAST verifier judgment: %w", err)
+			}
+			scanClaim.Confirmed = true
+		}
+		claims = append(claims, scanClaim)
 		proofs = append(proofs, finding.Proof)
 	}
 	payload, err := json.Marshal(proofs)
 	if err != nil {
 		return ScanResult{}, fmt.Errorf("marshal DAST proofs: %w", err)
 	}
-	if _, err := s.evidence.Seal(ctx, engagementID, evidenceKindScanProofs, payload, admitted.DecidedBy()); err != nil {
+	passiveRecord, err := s.evidence.Seal(ctx, engagementID, evidenceKindScanProofs, payload, admitted.DecidedBy())
+	if err != nil {
 		return ScanResult{}, fmt.Errorf("seal DAST proofs: %w", err)
 	}
-	return ScanResult{Digest: encoded, Surface: result.Surface, Coverage: result.Coverage, Proofs: proofs}, nil
+	policy := policyStatus(result.Observations)
+	if len(policy) > 0 {
+		policyPayload, err := json.Marshal(policy)
+		if err != nil {
+			return ScanResult{}, fmt.Errorf("marshal DAST policy status: %w", err)
+		}
+		if _, err := s.evidence.Seal(ctx, engagementID, evidenceKindPolicyStatus, policyPayload, admitted.DecidedBy()); err != nil {
+			return ScanResult{}, fmt.Errorf("seal DAST policy status: %w", err)
+		}
+	}
+	out := ScanResult{Digest: encoded, Surface: result.Surface, Coverage: result.Coverage, Proofs: proofs, Claims: claims, PolicyStatus: policy}
+	if config.Active != nil {
+		activeResult, err := s.promoteActive(ctx, engagementID, config.Target, admitted.DecidedBy(), passiveRecord.ID, active)
+		if err != nil {
+			return ScanResult{}, err
+		}
+		out.Active = &activeResult
+	}
+	return out, nil
+}
+
+// policyStatus interprets each sanitized observation and merges the observations of one endpoint
+// (query string dropped), so a revisited page is listed once and a weak response is not hidden behind
+// a supported one.
+func policyStatus(observations []ports.DASTObservation) []dastcheck.PolicyStatus {
+	var out []dastcheck.PolicyStatus
+	for _, o := range observations {
+		out = append(out, dastcheck.InterpretPolicy(o.URL, o.HeadersCaptured, o.Headers))
+	}
+	return dastcheck.SummarizePolicy(out)
 }

@@ -72,6 +72,7 @@ func TestCatalogParity(t *testing.T) {
 		"linear-api-key":          "CWE-798",
 		"jfrog-token":             "CWE-798",
 		"dockerhub-pat":           "CWE-798",
+		"docker-registry-auth":    "CWE-798",
 		"stripe-restricted-key":   "CWE-798",
 
 		"gitlab-pipeline-trigger-token": "CWE-798",
@@ -108,6 +109,12 @@ func TestCatalogParity(t *testing.T) {
 		"discord-webhook-url":           "CWE-798",
 	}
 	for _, id := range parityExpansionRuleIDs() {
+		expectedCWE[id] = "CWE-798"
+	}
+	// The datasource rules are listed by id rather than as map entries: an entry keyed
+	// "spring-datasource-password" with a string value reads as a hardcoded password to a generic secret
+	// detector run over this file.
+	for _, id := range []string{"jdbc-connection-string", "jdbc-oracle-connection-string", "spring-datasource-password"} {
 		expectedCWE[id] = "CWE-798"
 	}
 	builtin := defaultRules()

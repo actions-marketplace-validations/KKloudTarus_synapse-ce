@@ -21,6 +21,7 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/signing"
 	evidenceuc "github.com/KKloudTarus/synapse-ce/internal/usecase/evidence"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/execution"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/jobcompletion"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 )
 
@@ -47,6 +48,7 @@ type fakeTool struct {
 	accepts engagement.TargetKind
 	capSens bool
 	results []recon.Result
+	parse   func([]byte) ([]recon.Result, error) // when set, Parse reads the bytes it is given
 }
 
 func (f fakeTool) Name() string                         { return f.name }
@@ -57,7 +59,12 @@ func (f fakeTool) CapabilitySensitive() bool            { return f.capSens }
 func (f fakeTool) BuildArgs(t engagement.Target) (ports.ToolSpec, error) {
 	return ports.ToolSpec{Name: f.name, Args: []string{"-d", t.Value}}, nil
 }
-func (f fakeTool) Parse([]byte) ([]recon.Result, error) { return f.results, nil }
+func (f fakeTool) Parse(out []byte) ([]recon.Result, error) {
+	if f.parse != nil {
+		return f.parse(out)
+	}
+	return f.results, nil
+}
 
 type recordingAudit struct {
 	mu      sync.Mutex
@@ -541,8 +548,120 @@ func TestSweepStaleRunsBindsAuthoritativeEngagementTenant(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("expected owned stale run reclaimed, got %d", n)
 	}
-	if got, _ := h.runs.Get(context.Background(), stale.ID); got.Status != recon.StatusFailed {
+	if got, _ := h.runs.Get(shared.WithTenant(context.Background(), ownerTenant), stale.ID); got.Status != recon.StatusFailed {
 		t.Fatalf("stale run must be persisted failed under its owner's tenant, got %q", got.Status)
+	}
+}
+
+// tenantBoundReconGets refuses a Get outside the expected tenant, as the PostgreSQL store refuses
+// an unbound or foreign read.
+type tenantBoundReconGets struct {
+	staleReconRuns
+	tenant shared.ID
+}
+
+func (r tenantBoundReconGets) Get(ctx context.Context, id shared.ID) (recon.Run, error) {
+	if tenantID, ok := shared.TenantFrom(ctx); !ok || tenantID != r.tenant {
+		return recon.Run{}, fmt.Errorf("recon run %s: %w", id, shared.ErrNotFound)
+	}
+	return r.staleReconRuns.Get(ctx, id)
+}
+
+// TestSweepStaleRunsRereadsUnderTheRunTenant: the sweep re-reads a candidate under its
+// owner's tenant before finalizing. The store answers only the owning tenant, so a re-read in the
+// tenantless maintenance context would miss that a final delivery already finished the run and
+// would count it reclaimed.
+func TestSweepStaleRunsRereadsUnderTheRunTenant(t *testing.T) {
+	h := newHarness(t, fakeRunner{}, subfinderTool(), false)
+	h.svc.SetRunLock(memory.NewRunLock())
+	const ownerTenant shared.ID = "tenant-owner"
+	if err := h.eng.Create(context.Background(), &engagement.Engagement{ID: "e1", TenantID: ownerTenant, Name: "owner", Status: engagement.StatusActive}); err != nil {
+		t.Fatalf("seed engagement: %v", err)
+	}
+	ownerCtx := shared.WithTenant(context.Background(), ownerTenant)
+	snapshot := recon.Run{ID: "run-done", EngagementID: "e1", Status: recon.StatusRunning, StartedAt: time.Date(2026, 6, 21, 11, 0, 0, 0, time.UTC)}
+	finished := snapshot
+	finished.Status = recon.StatusSucceeded
+	if err := h.runs.Save(ownerCtx, finished); err != nil {
+		t.Fatal(err)
+	}
+	h.svc.runs = tenantBoundReconGets{
+		staleReconRuns: staleReconRuns{ReconRunStore: h.runs, stale: []ports.StaleReconRun{{Run: snapshot, TenantID: ownerTenant}}},
+		tenant:         ownerTenant,
+	}
+
+	n, err := h.svc.SweepStaleRuns(context.Background(), 5*time.Minute)
+	if err != nil {
+		t.Fatalf("SweepStaleRuns: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("a run already finished must not be counted reclaimed, got %d", n)
+	}
+	if got, _ := h.runs.Get(ownerCtx, snapshot.ID); got.Status != recon.StatusSucceeded {
+		t.Fatalf("finished run status = %q, want succeeded", got.Status)
+	}
+}
+
+// unreadableReconGets fails every Get with a transient error and counts the writes made
+// through it, so a sweep that acts on its stale snapshot is visible.
+type unreadableReconGets struct {
+	staleReconRuns
+	readErr error
+	saves   *int
+}
+
+func (r unreadableReconGets) Get(context.Context, shared.ID) (recon.Run, error) {
+	return recon.Run{}, r.readErr
+}
+
+func (r unreadableReconGets) Save(ctx context.Context, run recon.Run) error {
+	*r.saves++
+	return r.staleReconRuns.Save(ctx, run)
+}
+
+// TestSweepStaleRunsKeepsAnUnconfirmedRunUntouched: when the re-read under the run tenant
+// fails, the sweep cannot tell whether a final delivery already finished the run. It must
+// return the read error, write nothing, and count nothing reclaimed.
+func TestSweepStaleRunsKeepsAnUnconfirmedRunUntouched(t *testing.T) {
+	h := newHarness(t, fakeRunner{}, subfinderTool(), false)
+	lock := memory.NewRunLock()
+	h.svc.SetRunLock(lock)
+	const ownerTenant shared.ID = "tenant-owner"
+	if err := h.eng.Create(context.Background(), &engagement.Engagement{ID: "e1", TenantID: ownerTenant, Name: "owner", Status: engagement.StatusActive}); err != nil {
+		t.Fatalf("seed engagement: %v", err)
+	}
+	ownerCtx := shared.WithTenant(context.Background(), ownerTenant)
+	snapshot := recon.Run{ID: "run-unconfirmed", EngagementID: "e1", Status: recon.StatusRunning, StartedAt: time.Date(2026, 6, 21, 11, 0, 0, 0, time.UTC)}
+	finished := snapshot
+	finished.Status = recon.StatusSucceeded
+	if err := h.runs.Save(ownerCtx, finished); err != nil {
+		t.Fatal(err)
+	}
+	readErr := errors.New("connection reset")
+	saves := 0
+	h.svc.runs = unreadableReconGets{
+		staleReconRuns: staleReconRuns{ReconRunStore: h.runs, stale: []ports.StaleReconRun{{Run: snapshot, TenantID: ownerTenant}}},
+		readErr:        readErr,
+		saves:          &saves,
+	}
+
+	n, err := h.svc.SweepStaleRuns(context.Background(), 5*time.Minute)
+	if !errors.Is(err, readErr) {
+		t.Fatalf("SweepStaleRuns error = %v, want the read error", err)
+	}
+	if n != 0 {
+		t.Fatalf("an unconfirmed run must not be counted reclaimed, got %d", n)
+	}
+	if saves != 0 {
+		t.Fatalf("an unconfirmed run must not be written, got %d writes", saves)
+	}
+	if got, _ := h.runs.Get(ownerCtx, snapshot.ID); got.Status != recon.StatusSucceeded {
+		t.Fatalf("finished run status = %q, want succeeded", got.Status)
+	}
+	if release, ok, err := lock.TryLock(context.Background(), snapshot.ID.String()); err != nil || !ok {
+		t.Fatalf("sweep must release the run lock after a failed re-read: ok=%v err=%v", ok, err)
+	} else {
+		release()
 	}
 }
 
@@ -772,8 +891,8 @@ func TestRunJobAbortsOnLeaseLoss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.svc.RunJob(ctx, payload); err != nil {
-		t.Fatalf("RunJob: %v", err)
+	if err := h.svc.RunJob(ctx, payload); !errors.Is(err, ports.ErrRetryable) {
+		t.Fatalf("RunJob after lease loss = %v, want ErrRetryable so the job is released, not acknowledged", err)
 	}
 	got, _ := h.runs.Get(ctx, "run-1")
 	if got.Status != recon.StatusFailed {
@@ -855,5 +974,140 @@ func TestRunRecordsContainmentPosture(t *testing.T) {
 	})
 	if profile.EgressAllowDomains != 1 || !strings.Contains(profile.Summary(), "1 destination(s)") {
 		t.Errorf("structured URL hostname omitted from containment profile: %+v / %q", profile, profile.Summary())
+	}
+}
+
+// fencingQueue answers claim checks for the fenced recon writes.
+type fencingQueue struct {
+	stale     bool
+	completed int
+}
+
+func (q *fencingQueue) check() error {
+	if q.stale {
+		return ports.ErrStaleLease
+	}
+	return nil
+}
+func (q *fencingQueue) CompleteLeased(context.Context, string, int64) error {
+	if err := q.check(); err != nil {
+		return err
+	}
+	q.completed++
+	return nil
+}
+func (q *fencingQueue) Complete(context.Context, string, int64) error    { return nil }
+func (q *fencingQueue) VerifyClaim(context.Context, string, int64) error { return q.check() }
+
+type heldLock struct{}
+
+func (heldLock) TryLock(context.Context, string) (func(), bool, error) { return func() {}, false, nil }
+
+func queuedReconRun(t *testing.T, h *harness, ctx context.Context) []byte {
+	t.Helper()
+	run := recon.Run{ID: "run-1", EngagementID: "e1", Tool: "subfinder", Target: "example.com", Status: recon.StatusQueued, StartedAt: time.Date(2026, 6, 21, 12, 0, 0, 0, time.UTC)}
+	if err := h.runs.Save(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	tenant := shared.DefaultTenant.String()
+	payload, err := json.Marshal(reconJob{Actor: "alice", TenantID: &tenant, RunID: "run-1", Tool: "subfinder", Target: "example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+// TestReconRunUnderAClaimCommitsWithTheAck (#1559 section 2): a queued run's terminal state commits with
+// the queue acknowledgement, and the worker is told the job is complete.
+func TestReconRunUnderAClaimCommitsWithTheAck(t *testing.T) {
+	h := newHarness(t, fakeRunner{res: ports.ToolResult{Stdout: []byte("sub.example.com\n")}}, subfinderTool(), false)
+	h.seedEngagement(t, true)
+	q := &fencingQueue{}
+	h.svc.SetClaimFencing(memory.NewTenantTransactionRunner(), q)
+	ctx, claim := ports.WithQueueClaim(shared.WithTenant(context.Background(), shared.DefaultTenant), "job-1", 4)
+	payload := queuedReconRun(t, h, ctx)
+	if err := h.svc.RunJob(ctx, payload); err != nil {
+		t.Fatalf("RunJob: %v", err)
+	}
+	got, _ := h.runs.Get(ctx, "run-1")
+	if got.Status != recon.StatusSucceeded || q.completed != 1 || !claim.Completed() {
+		t.Fatalf("status=%s completed=%d claimCompleted=%t", got.Status, q.completed, claim.Completed())
+	}
+}
+
+type countingReconRunner struct{ calls *int }
+
+func (r countingReconRunner) Run(context.Context, ports.ToolSpec) (ports.ToolResult, error) {
+	*r.calls++
+	return ports.ToolResult{Stdout: []byte("sub.example.com\n")}, nil
+}
+
+// TestReconRunWithALostClaimWritesNothing: a delivery whose claim passed to another worker cannot mark
+// the run running or finalize it, never runs the tool against the host, seals no evidence, and RunJob
+// reports the lost claim so the worker abandons the job.
+func TestReconRunWithALostClaimWritesNothing(t *testing.T) {
+	calls := 0
+	h := newHarness(t, countingReconRunner{calls: &calls}, subfinderTool(), false)
+	h.seedEngagement(t, true)
+	h.svc.SetClaimFencing(memory.NewTenantTransactionRunner(), &fencingQueue{stale: true})
+	ctx, claim := ports.WithQueueClaim(shared.WithTenant(context.Background(), shared.DefaultTenant), "job-1", 4)
+	payload := queuedReconRun(t, h, ctx)
+	if err := h.svc.RunJob(ctx, payload); !errors.Is(err, ports.ErrStaleLease) {
+		t.Fatalf("RunJob = %v, want ErrStaleLease", err)
+	}
+	got, _ := h.runs.Get(ctx, "run-1")
+	if got.Status != recon.StatusQueued || claim.Completed() {
+		t.Fatalf("a lost claim wrote the run: status=%s completed=%t", got.Status, claim.Completed())
+	}
+	if calls != 0 {
+		t.Fatalf("a delivery with a lost claim ran the tool %d times", calls)
+	}
+	if links, err := h.ev.List(ctx, "e1"); err == nil && len(links) != 0 {
+		t.Fatalf("a delivery with a lost claim sealed %d evidence links", len(links))
+	}
+}
+
+// TestReconRunHeldByAnotherDeliveryIsReleased: a delivery that cannot take the run lock releases the job
+// for redelivery instead of acknowledging it while the run has no outcome.
+func TestReconRunHeldByAnotherDeliveryIsReleased(t *testing.T) {
+	h := newHarness(t, fakeRunner{res: ports.ToolResult{Stdout: []byte("x")}}, subfinderTool(), false)
+	h.seedEngagement(t, true)
+	h.svc.SetRunLock(heldLock{})
+	ctx := shared.WithTenant(context.Background(), shared.DefaultTenant)
+	payload := queuedReconRun(t, h, ctx)
+	if err := h.svc.RunJob(ctx, payload); !errors.Is(err, ports.ErrRetryable) {
+		t.Fatalf("RunJob = %v, want ErrRetryable", err)
+	}
+}
+
+// TestReconRunClaimedWithoutFencingIsRefused: a worker that binds claims but did not configure fencing
+// cannot write a queued run through unfenced writes.
+func TestReconRunClaimedWithoutFencingIsRefused(t *testing.T) {
+	h := newHarness(t, fakeRunner{res: ports.ToolResult{Stdout: []byte("x")}}, subfinderTool(), false)
+	h.seedEngagement(t, true)
+	ctx, _ := ports.WithQueueClaim(shared.WithTenant(context.Background(), shared.DefaultTenant), "job-1", 4)
+	payload := queuedReconRun(t, h, ctx)
+	if err := h.svc.RunJob(ctx, payload); !errors.Is(err, jobcompletion.ErrUnavailable) {
+		t.Fatalf("RunJob = %v, want ErrUnavailable", err)
+	}
+	if got, _ := h.runs.Get(ctx, "run-1"); got.Status != recon.StatusQueued {
+		t.Fatalf("an unfenced claimed run was written: %s", got.Status)
+	}
+}
+
+// TestReconRunStoreKeepsATerminalRunFinal: a late write cannot move a finished run.
+func TestReconRunStoreKeepsATerminalRunFinal(t *testing.T) {
+	runs := memory.NewReconRunRepository()
+	ctx := shared.WithTenant(context.Background(), shared.DefaultTenant)
+	run := recon.Run{ID: "r", EngagementID: "e1", Status: recon.StatusSucceeded, Stage: "done"}
+	if err := runs.Save(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	run.Status, run.Stage = recon.StatusRunning, "late"
+	if err := runs.Save(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := runs.Get(ctx, "r"); got.Status != recon.StatusSucceeded {
+		t.Fatalf("terminal run moved to %s", got.Status)
 	}
 }

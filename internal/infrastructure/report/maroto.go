@@ -10,12 +10,16 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/johnfercher/go-tree/node"
 	"github.com/johnfercher/maroto/v2"
+	"github.com/johnfercher/maroto/v2/pkg/components/row"
 	"github.com/johnfercher/maroto/v2/pkg/components/text"
 	"github.com/johnfercher/maroto/v2/pkg/consts/align"
 	"github.com/johnfercher/maroto/v2/pkg/consts/fontstyle"
 	"github.com/johnfercher/maroto/v2/pkg/core"
+	"github.com/johnfercher/maroto/v2/pkg/core/entity"
 	"github.com/johnfercher/maroto/v2/pkg/props"
 	"github.com/phpdave11/gofpdf"
 
@@ -24,6 +28,7 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/domain/scanrun"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/report/narrative"
 )
 
 // gofpdf assigns font/image object ids by Go map-iteration order unless
@@ -48,16 +53,30 @@ func (Renderer) Render(_ context.Context, eng *engagement.Engagement, findings [
 	if err != nil {
 		return nil, err
 	}
-	m := maroto.New(cfg)
+	m := &drawableMaroto{Maroto: maroto.New(cfg)}
+	// A hair of footer space keeps float drift from starting a page early and leaving a blank page.
+	if err := m.RegisterFooter(row.New(0.001)); err != nil {
+		return nil, fmt.Errorf("register PDF footer: %w", err)
+	}
+	measure, err := newColumnMeasurer(m)
+	if err != nil {
+		return nil, err
+	}
 
 	// Title block.
 	m.AddRow(16, text.NewCol(12, "Security Assessment Report", props.Text{Size: 20, Style: fontstyle.Bold, Align: align.Center}))
-	m.AddRow(8, text.NewCol(12, nonEmpty(eng.Name, "Untitled engagement"), props.Text{Size: 13, Style: fontstyle.Bold, Align: align.Center}))
+	// The name row grows when the name wraps, so a long name pushes the subtitle down
+	// instead of printing over it. A one-line name keeps the original 8 mm row.
+	m.AddRows(minHeightRow{
+		Row: row.New().Add(text.NewCol(12, nonEmpty(eng.Name, "Untitled engagement"), props.Text{Size: 13, Style: fontstyle.Bold, Align: align.Center, Bottom: titleNameGap})),
+		min: 8,
+	})
 	sub := "Generated " + at.Format("2006-01-02 15:04 UTC") + "  ·  Synapse " + version
 	if eng.Client != "" {
 		sub = "Client: " + eng.Client + "  ·  " + sub
 	}
 	m.AddRow(6, text.NewCol(12, sub, props.Text{Size: 9, Align: align.Center, Color: gray()}))
+	m.placeNote(findings, true)
 
 	// Engagement summary – who the report is for + the testing window, up front so the
 	// deliverable reads as a client report.
@@ -66,20 +85,20 @@ func (Renderer) Render(_ context.Context, eng *engagement.Engagement, findings [
 		text.NewCol(6, "Client: "+nonEmpty(eng.Client, "–"), props.Text{Size: 9}),
 		text.NewCol(6, "Status: "+nonEmpty(string(eng.Status), "–"), props.Text{Size: 9, Color: gray()}))
 	m.AddRow(5,
-		text.NewCol(6, "Authorization window: "+authWindow(eng), props.Text{Size: 9, Color: gray()}),
+		text.NewCol(6, "Authorization window: "+narrative.AuthorizationWindow(eng), props.Text{Size: 9, Color: gray()}),
 		text.NewCol(6, "Report date: "+at.Format("2006-01-02 15:04 UTC"), props.Text{Size: 9, Color: gray()}))
-	m.AddRow(5, text.NewCol(12, "Prepared by Synapse "+version+" – authorized security testing only.", props.Text{Size: 8, Color: gray()}))
+	m.AddRow(5, text.NewCol(12, "Prepared by Synapse "+version, props.Text{Size: 8, Color: gray()}))
 
-	// Split actionable third-party findings from first-party historical advisories
-	// Only third-party findings count toward risk posture + remediation.
-	thirdParty, historical := splitByClass(findings)
-	crit, high := severityOf(thirdParty, "critical"), severityOf(thirdParty, "high")
+	// Historical advisories stay separate from remediation items.
+	current, historical := narrative.SplitFindings(findings)
+	open := narrative.OpenFindings(current)
+	crit, high := severityOf(open, "critical"), severityOf(open, "high")
 
 	// Finding quality – shown BEFORE any vulnerability count so the headline numbers
 	// are never misread (a flood of stale first-party advisories is not "criticals").
 	section(m, "Finding quality")
 	m.AddRow(5,
-		text.NewCol(4, fmt.Sprintf("Third-party findings: %d", len(thirdParty)), props.Text{Size: 9, Style: fontstyle.Bold}),
+		text.NewCol(4, fmt.Sprintf("Findings: %d", len(current)), props.Text{Size: 9, Style: fontstyle.Bold}),
 		text.NewCol(4, fmt.Sprintf("First-party historical advisories: %d", len(historical)), props.Text{Size: 9, Color: gray()}),
 		text.NewCol(4, fmt.Sprintf("Dependency confidence: %s", confidenceWord(insight)), props.Text{Size: 9}))
 	if insight.HasScan {
@@ -112,18 +131,18 @@ func (Renderer) Render(_ context.Context, eng *engagement.Engagement, findings [
 		}
 	}
 
-	// Executive summary – posture in one line + third-party headline numbers.
+	// Executive summary – posture in one line + headline numbers.
 	section(m, "Executive summary")
-	m.AddRow(10, text.NewCol(12, executivePosture(crit, high, len(thirdParty), insight), props.Text{Size: 10}))
+	m.AddAutoRow(text.NewCol(12, narrative.Posture(crit, high, len(open), insight), props.Text{Size: 10}))
 	m.AddRow(5,
-		text.NewCol(4, fmt.Sprintf("Third-party findings: %d", len(thirdParty)), props.Text{Size: 9, Style: fontstyle.Bold}),
+		text.NewCol(4, fmt.Sprintf("Open findings: %d", len(open)), props.Text{Size: 9, Style: fontstyle.Bold}),
 		text.NewCol(4, fmt.Sprintf("Critical: %d", crit), props.Text{Size: 9, Style: fontstyle.Bold, Color: sevColor("critical")}),
 		text.NewCol(4, fmt.Sprintf("High: %d", high), props.Text{Size: 9, Style: fontstyle.Bold, Color: sevColor("high")}))
 
-	// Top remediation priorities – what to fix first (third-party only).
-	if len(thirdParty) > 0 {
+	// Top remediation priorities – what to fix first.
+	if len(open) > 0 {
 		section(m, "Top remediation priorities")
-		for i, f := range thirdParty {
+		for i, f := range open {
 			if i >= 5 {
 				break
 			}
@@ -131,10 +150,12 @@ func (Renderer) Render(_ context.Context, eng *engagement.Engagement, findings [
 			if f.KEV {
 				label += "  [KEV]"
 			}
-			m.AddRow(5,
+			// An auto row grows with the wrapped title, so a multi-line item never runs
+			// into the next item or the following section.
+			m.AddAutoRow(
 				text.NewCol(1, fmt.Sprintf("%d.", i+1), props.Text{Size: 9}),
 				text.NewCol(2, string(f.Severity), props.Text{Size: 9, Style: fontstyle.Bold, Color: sevColor(f.Severity)}),
-				text.NewCol(9, label, props.Text{Size: 9}))
+				text.NewCol(9, measure.fit(label, 9, 9), props.Text{Size: 9}))
 		}
 	}
 
@@ -149,29 +170,23 @@ func (Renderer) Render(_ context.Context, eng *engagement.Engagement, findings [
 	for _, t := range eng.Scope.OutOfScope {
 		m.AddRow(5, text.NewCol(12, "  out  "+string(t.Kind)+"   "+t.Value, props.Text{Size: 9, Color: gray()}))
 	}
-	m.AddRow(5, text.NewCol(12, "Authorization window: "+authWindow(eng), props.Text{Size: 9, Color: gray()}))
+	m.AddRow(5, text.NewCol(12, "Authorization window: "+narrative.AuthorizationWindow(eng), props.Text{Size: 9, Color: gray()}))
 
-	// Methodology – what was performed + standards + ordering, so a client/auditor can
-	// judge coverage. Deterministic static text + scan-derived flags.
 	section(m, "Methodology")
-	if insight.HasScan {
-		m.AddRow(10, text.NewCol(12,
-			"Software Composition Analysis: the target was acquired into an isolated workspace (never executed), an SBOM was generated, and components were correlated against vulnerability advisories (OSV + Grype) and de-duplicated per advisory+component+version.",
-			props.Text{Size: 8, Color: gray()}))
-	} else {
-		m.AddRow(6, text.NewCol(12,
-			"Findings were recorded manually by the assessment team against the authorized scope.",
-			props.Text{Size: 8, Color: gray()}))
+	for _, paragraph := range narrative.Methodology(findings, insight) {
+		m.AddAutoRow(text.NewCol(12, paragraph, props.Text{Size: 8, Color: gray()}))
 	}
-	m.AddRow(8, text.NewCol(12,
-		"Risk priority orders remediation by CISA KEV first, then EPSS × CVSS – not raw CVSS. Standards: CycloneDX 1.7 + SPDX 3.0, SARIF 2.1, OpenVEX/CSAF, KEV + EPSS. Every artifact is sealed into a per-engagement hash chain.",
-		props.Text{Size: 8, Color: gray()}))
 
-	// Severity summary (third-party only).
-	section(m, "Third-party findings by severity")
-	counts := severityCounts(thirdParty)
+	// Severity summary. The table keeps every current record, including closed
+	// ones, so the disposition history stays reconcilable next to the open-only
+	// executive summary; the label and note say which population is counted.
+	section(m, "Findings by severity (including closed findings)")
+	m.AddAutoRow(text.NewCol(12,
+		"Includes closed findings (remediated or false positive) and excludes first-party historical advisories. The executive summary counts open findings only.",
+		props.Text{Size: 8, Color: gray()}))
+	counts := severityCounts(current)
 	if len(counts) == 0 {
-		m.AddRow(5, text.NewCol(12, "No actionable third-party findings at or above the threshold.", props.Text{Size: 9, Color: gray()}))
+		m.AddRow(5, text.NewCol(12, "No current findings are included in this report.", props.Text{Size: 9, Color: gray()}))
 	}
 	for _, c := range counts {
 		m.AddRow(5,
@@ -179,36 +194,11 @@ func (Renderer) Render(_ context.Context, eng *engagement.Engagement, findings [
 			text.NewCol(9, fmt.Sprintf("%d", c.n), props.Text{Size: 9}))
 	}
 
-	// Detection sources summary – third-party findings only.
-	if ds := detectionSummary(thirdParty); ds.total > 0 {
-		section(m, "Detection sources")
-		m.AddRow(5,
-			text.NewCol(6, fmt.Sprintf("Findings with advisories: %d", ds.total), props.Text{Size: 9}),
-			text.NewCol(6, fmt.Sprintf("High-confidence (multi-source): %d", ds.highConf), props.Text{Size: 9}))
-		m.AddRow(5,
-			text.NewCol(4, fmt.Sprintf("Detected by OSV: %d", ds.osv), props.Text{Size: 9, Color: gray()}),
-			text.NewCol(4, fmt.Sprintf("Detected by Grype: %d", ds.grype), props.Text{Size: 9, Color: gray()}),
-			text.NewCol(4, fmt.Sprintf("Correlated by both: %d", ds.correlated), props.Text{Size: 9, Color: gray()}))
-	}
-
-	// Findings detail (third-party, actionable).
-	if len(thirdParty) > 0 {
-		section(m, "Third-party findings")
-		m.AddRow(6,
-			text.NewCol(2, "SEVERITY", hdr()),
-			text.NewCol(6, "FINDING", hdr()),
-			text.NewCol(2, "STATUS", hdr()),
-			text.NewCol(2, "RISK", hdr()))
-		for _, f := range thirdParty {
-			title := f.Title
-			if f.KEV {
-				title += "  [KEV]"
-			}
-			m.AddRow(6,
-				text.NewCol(2, string(f.Severity), props.Text{Size: 8, Style: fontstyle.Bold, Color: sevColor(f.Severity)}),
-				text.NewCol(6, title, props.Text{Size: 8}),
-				text.NewCol(2, statusText(f.Status), props.Text{Size: 8}),
-				text.NewCol(2, fmt.Sprintf("%.2f", f.RiskScore), props.Text{Size: 8, Align: align.Right}))
+	// Findings detail.
+	addFindingTable(m, measure, current)
+	for _, f := range current {
+		if reason := insight.UndecidedReachability[f.ID.String()]; reason != "" {
+			m.AddAutoRow(text.NewCol(12, f.ID.String()+": "+reason, props.Text{Size: 8, Color: gray()}))
 		}
 	}
 
@@ -216,42 +206,40 @@ func (Renderer) Render(_ context.Context, eng *engagement.Engagement, findings [
 	// are matched against the project's own unversioned modules and cannot be
 	// confirmed; they are NOT remediation items.
 	if len(historical) > 0 {
-		section(m, fmt.Sprintf("First-party historical advisories (%d) – informational, not actionable", len(historical)))
+		section(m, fmt.Sprintf("First-party historical advisories (%d) – informational", len(historical)))
 		m.AddRow(6, text.NewCol(12,
-			"Matched against the project's own modules (no resolvable version). Shown for completeness; excluded from risk counts.",
+			"These records concern the project's own modules without a resolvable version. Current risk counts exclude them.",
 			props.Text{Size: 8, Color: gray()}))
-		for i, f := range historical {
-			if i >= 15 {
-				m.AddRow(5, text.NewCol(12, fmt.Sprintf("  … and %d more", len(historical)-15), props.Text{Size: 8, Color: gray()}))
-				break
-			}
-			m.AddRow(5, text.NewCol(12, "  "+f.Title, props.Text{Size: 8, Color: gray()}))
+		for _, f := range historical {
+			m.AddAutoRow(text.NewCol(12, "  "+f.ID.String()+"  "+f.Title, props.Text{Size: 8, Color: gray()}))
 		}
 	}
 
+	addComplianceMapping(m, narrative.ComplianceSection(current))
+
 	if insight.HasScan {
 		// License summary.
-		section(m, "License summary")
-		m.AddRow(5,
+		sectionWithFirstValue(m, "License summary",
 			text.NewCol(6, fmt.Sprintf("Coverage: %.0f%%", insight.LicensePct), props.Text{Size: 9, Style: fontstyle.Bold}),
 			text.NewCol(3, fmt.Sprintf("Detected: %d", insight.LicenseDetected), props.Text{Size: 9, Color: gray()}),
 			text.NewCol(3, fmt.Sprintf("Unknown: %d", insight.LicenseUnknown), props.Text{Size: 9, Color: gray()}))
 
 		// Required-engine coverage is distinct from dependency resolution confidence.
-		section(m, "Scan completeness")
 		coverage := reportEngineCoverage(insight)
-		m.AddRow(5, text.NewCol(12, fmt.Sprintf("Required-engine coverage: %s (%d/%d completed).", coverage.Status, coverage.Completed, coverage.Required), props.Text{Size: 9, Style: fontstyle.Bold}))
+		sectionWithFirstValue(m, "Scan completeness", text.NewCol(12, fmt.Sprintf("Required-engine coverage: %s (%d/%d completed).", coverage.Status, coverage.Completed, coverage.Required), props.Text{Size: 9, Style: fontstyle.Bold}))
 		if insight.ExecutionMode != "" {
 			m.AddAutoRow(text.NewCol(12, "Current execution mode: "+insight.ExecutionMode+".", props.Text{Size: 8, Color: gray()}))
 		}
 		if insight.IncludesPreviousResults {
 			m.AddAutoRow(text.NewCol(12, "This report includes retained findings from a previous result. Required-engine coverage applies only to the current execution and does not establish whole-assessment coverage.", props.Text{Size: 8, Color: gray()}))
 		}
-		note := insight.CompletenessNote
-		if note == "" {
-			note = "Dependency versions resolved with confidence."
+		if len(insight.CoverageWarnings) == 0 {
+			if insight.CompletenessNote != "" {
+				m.AddAutoRow(text.NewCol(12, insight.CompletenessNote, props.Text{Size: 9, Color: gray()}))
+			}
+		} else if err := addCoverageNotes(m, append([]string{insight.CompletenessNote}, insight.CoverageWarnings...)); err != nil {
+			return nil, err
 		}
-		m.AddAutoRow(text.NewCol(12, note, props.Text{Size: 9, Color: gray()}))
 		if outcomes := reportEngineOutcomes(insight.EngineOutcomes); len(outcomes) > 0 {
 			m.AddRow(5,
 				text.NewCol(3, "ENGINE", hdr()),
@@ -266,43 +254,41 @@ func (Renderer) Render(_ context.Context, eng *engagement.Engagement, findings [
 					text.NewCol(3, string(outcome.Reason), props.Text{Size: 8, Color: gray()}))
 			}
 		}
+	}
 
-		// Evidence integrity – the chain-of-custody attestation.
-		section(m, "Evidence integrity")
-		status := "VERIFIED – evidence chain intact"
-		if insight.EvidenceCount == 0 {
-			status = "no evidence recorded"
-		} else if !insight.EvidenceIntact {
-			status = "FAILED – evidence chain broken"
-		}
-		m.AddRow(5, text.NewCol(12, status, props.Text{Size: 9, Style: fontstyle.Bold}))
+	if insight.HasScan || insight.EvidenceCount > 0 {
+		sectionWithFirstValue(m, "Evidence integrity", text.NewCol(12, evidenceStatus(insight), props.Text{Size: 9, Style: fontstyle.Bold}))
+		m.AddRow(5, text.NewCol(12, fmt.Sprintf("Evidence entries: %d", insight.EvidenceCount), props.Text{Size: 8, Color: gray()}))
 		if insight.EvidenceHead != "" {
 			m.AddRow(5, text.NewCol(12, "Chain head (sha256): "+insight.EvidenceHead, props.Text{Size: 8, Color: gray()}))
 		}
 		if insight.EvidenceAttested {
 			m.AddRow(5, text.NewCol(12, "Origin attested (ed25519) by key "+insight.EvidenceKeyID+" – proves origin, not just integrity.", props.Text{Size: 8, Color: gray()}))
 		}
+	}
 
+	if insight.HasScan {
 		// Reproducibility.
-		section(m, "Reproducibility")
-		m.AddRow(5, text.NewCol(12, fmt.Sprintf("Reproducibility score: %d%%", insight.ReproScore), props.Text{Size: 9, Style: fontstyle.Bold}))
-		if len(insight.PinnedInputs) > 0 {
-			m.AddRow(5, text.NewCol(12, "Pinned: "+strings.Join(insight.PinnedInputs, ", "), props.Text{Size: 8, Color: gray()}))
-		}
-		if len(insight.UnpinnedInputs) > 0 {
-			m.AddRow(5, text.NewCol(12, "Live (unpinned): "+strings.Join(insight.UnpinnedInputs, ", "), props.Text{Size: 8, Color: gray()}))
+		if inputs := narrative.Reproducibility(insight); len(inputs) > 0 {
+			sectionWithFirstValue(m, "Reproducibility", text.NewCol(12, inputs[0], props.Text{Size: 9, Style: fontstyle.Bold}))
+			for _, line := range inputs[1:] {
+				m.AddAutoRow(text.NewCol(12, line, props.Text{Size: 8, Color: gray()}))
+			}
 		}
 		if insight.GrypeDBVersion != "" {
 			m.AddRow(5, text.NewCol(12, "Grype DB: "+insight.GrypeDBVersion, props.Text{Size: 8, Color: gray()}))
 		}
-		m.AddRow(5, text.NewCol(12, "Vuln DB snapshot: "+nonEmpty(insight.VulnDBSnapshot, "–"), props.Text{Size: 8, Color: gray()}))
+		if insight.VulnDBSnapshot != "" {
+			m.AddRow(5, text.NewCol(12, "Vuln DB snapshot: "+insight.VulnDBSnapshot, props.Text{Size: 8, Color: gray()}))
+		}
 	}
+
+	addDASTPhases(m, insight)
 
 	// Footer / provenance note.
 	section(m, "")
 	m.AddRow(10, text.NewCol(12,
 		"Templated from stored data – no AI is in the report path. "+
-			"Findings are ordered by risk priority (CISA KEV, then EPSS x CVSS). "+
 			"The delivered PDF is sealed with a SHA-256 returned at download.",
 		props.Text{Size: 7, Align: align.Center, Color: gray()}))
 
@@ -316,7 +302,127 @@ func (Renderer) Render(_ context.Context, eng *engagement.Engagement, findings [
 var (
 	creationDateRe = regexp.MustCompile(`/CreationDate \((D:[^)]*)\)`)
 	modDateRe      = regexp.MustCompile(`/ModDate \(D:[^)]*\)`)
+	nonBMP         = regexp.MustCompile(`[\x{10000}-\x{10ffff}]`)
 )
+
+// gofpdf embeds a two-byte character map. Keep supplementary code points identifiable in
+// PDF text while leaving the original filename intact in storage and other formats.
+func pdfCoverageText(s string) string {
+	return nonBMP.ReplaceAllStringFunc(s, func(ch string) string {
+		r, _ := utf8.DecodeRuneInString(ch)
+		return fmt.Sprintf(`\U%08x`, r)
+	})
+}
+
+// addCoverageNotes lays out individual lines so a long path can wrap within the margins and a
+// long warning can continue on the next page. The font and units match the PDF renderer.
+func addCoverageNotes(m core.Maroto, notes []string) error {
+	const size = 9
+	cfg := m.GetCurrentConfig()
+	width := cfg.Dimensions.Width - cfg.Margins.Left - cfg.Margins.Right
+	font := gofpdf.New("P", "mm", "A4", "")
+	font.AddUTF8FontFromBytes(reportFontFamily, "", reportRegularFont)
+	font.SetFont(reportFontFamily, "", size)
+	if err := font.Error(); err != nil {
+		return fmt.Errorf("measure coverage text: %w", err)
+	}
+	style := props.Text{Size: size, Color: gray()}
+	for _, note := range notes {
+		start, lastSpace := 0, -1
+		var used float64
+		for i := 0; i < len(note); {
+			ch, n := utf8.DecodeRuneInString(note[i:])
+			glyphWidth := font.GetStringWidth(pdfText(note[i : i+n]))
+			if ch == '\n' || (i > start && used+glyphWidth > width) {
+				end := i
+				if ch != '\n' && lastSpace > start {
+					end = lastSpace
+				}
+				m.AddAutoRow(text.NewCol(12, note[start:end], style))
+				i = end
+				if i < len(note) && (note[i] == ' ' || note[i] == '\n') {
+					i++
+				}
+				start, lastSpace, used = i, -1, 0
+				continue
+			}
+			if ch == ' ' {
+				lastSpace = i
+			}
+			used += glyphWidth
+			i += n
+		}
+		if start < len(note) {
+			m.AddAutoRow(text.NewCol(12, note[start:], style))
+		}
+	}
+	return nil
+}
+
+// columnMeasurer measures text in the regular report font so a token wider than its column
+// can be split at the column edge. maroto wraps only at spaces, so an unbroken reference such
+// as a long URL or package path would otherwise run past the page edge.
+type columnMeasurer struct {
+	pdf     *gofpdf.Fpdf
+	content float64
+}
+
+func newColumnMeasurer(m core.Maroto) (*columnMeasurer, error) {
+	cfg := m.GetCurrentConfig()
+	pdf := gofpdf.New("P", "mm", "A4", "")
+	pdf.AddUTF8FontFromBytes(reportFontFamily, "", reportRegularFont)
+	if err := pdf.Error(); err != nil {
+		return nil, fmt.Errorf("load PDF measuring font: %w", err)
+	}
+	return &columnMeasurer{pdf: pdf, content: cfg.Dimensions.Width - cfg.Margins.Left - cfg.Margins.Right}, nil
+}
+
+// fit returns s with every space-separated word that is wider than a cols-of-12 column split
+// into pieces that each fit, joined by single spaces. Each piece except the last fills the
+// column up to the next glyph, so maroto places every inserted space at a line end: the text
+// gains line breaks only, and no character is dropped or replaced except white space the font
+// lacks. Words that already fit are left unchanged.
+func (c *columnMeasurer) fit(s string, cols int, size float64) string {
+	return c.fitInset(s, cols, size, 0)
+}
+
+// fitInset is fit for a column whose text keeps inset millimetres clear of its right edge.
+// It must match the Right padding passed to maroto for that column, so a split word and
+// maroto's own wrapping agree on the usable width.
+func (c *columnMeasurer) fitInset(s string, cols int, size, inset float64) string {
+	s = plainSpaces(s)
+	c.pdf.SetFont(reportFontFamily, "", size)
+	width := c.content*float64(cols)/12 - inset
+	words := strings.Split(s, " ")
+	changed := false
+	for i, word := range words {
+		if word == "" || c.pdf.GetStringWidth(pdfText(word)) <= width {
+			continue
+		}
+		words[i] = strings.Join(c.splitWord(word, width), " ")
+		changed = true
+	}
+	if !changed {
+		return s
+	}
+	return strings.Join(words, " ")
+}
+
+// splitWord breaks word greedily by rune into pieces no wider than width. A piece always holds
+// at least one rune, so a single glyph wider than the column still advances.
+func (c *columnMeasurer) splitWord(word string, width float64) []string {
+	var pieces []string
+	start := 0
+	for i := 0; i < len(word); {
+		_, n := utf8.DecodeRuneInString(word[i:])
+		if i > start && c.pdf.GetStringWidth(pdfText(word[start:i+n])) > width {
+			pieces = append(pieces, word[start:i])
+			start = i
+		}
+		i += n
+	}
+	return append(pieces, word[start:])
+}
 
 // pinModDate copies the pinned /CreationDate onto /ModDate. maroto v2 only exposes
 // WithCreationDate; the underlying gofpdf fills /ModDate with the wall clock, which
@@ -333,9 +439,105 @@ func pinModDate(pdf []byte) []byte {
 
 // section adds vertical space and a bold section header (skipped when empty).
 func section(m core.Maroto, title string) {
-	m.AddRow(4, text.NewCol(12, "", props.Text{}))
+	m.AddRows(sectionRows(title)...)
+}
+
+func sectionRows(title string) []core.Row {
+	rows := []core.Row{text.NewRow(4, "")}
 	if title != "" {
-		m.AddRow(7, text.NewCol(12, title, props.Text{Size: 12, Style: fontstyle.Bold}))
+		rows = append(rows, text.NewRow(7, title, props.Text{Size: 12, Style: fontstyle.Bold}))
+	}
+	return rows
+}
+
+func sectionWithFirstValue(m core.Maroto, title string, cols ...core.Col) {
+	m.AddRows(sectionStart{Row: row.New().Add(cols...), prefix: sectionRows(title)})
+}
+
+// sectionStart gives Maroto one height to paginate while rendering each row at
+// its own position. Later section rows can still break across pages normally.
+// titleNameGap is the space, in millimetres, kept under a wrapped engagement name before
+// the subtitle line.
+const titleNameGap = 1.0
+
+// minHeightRow is an auto row that is never shorter than min millimetres.
+type minHeightRow struct {
+	core.Row
+	min float64
+}
+
+func (r minHeightRow) GetHeight(provider core.Provider, cell *entity.Cell) float64 {
+	return max(r.min, r.Row.GetHeight(provider, cell))
+}
+
+type sectionStart struct {
+	core.Row
+	prefix []core.Row
+}
+
+func (s sectionStart) SetConfig(cfg *entity.Config) {
+	for _, r := range s.prefix {
+		r.SetConfig(cfg)
+	}
+	s.Row.SetConfig(cfg)
+}
+
+func (s sectionStart) GetHeight(provider core.Provider, cell *entity.Cell) float64 {
+	height := sectionValueHeight(s.Row.GetHeight(provider, cell))
+	for _, r := range s.prefix {
+		height += r.GetHeight(provider, cell)
+	}
+	return height
+}
+
+func (s sectionStart) Render(provider core.Provider, cell entity.Cell) {
+	for _, r := range s.prefix {
+		r.Render(provider, cell)
+		cell.Y += r.GetHeight(provider, &cell)
+	}
+	s.Row.Render(provider, cell)
+	valueHeight := s.Row.GetHeight(provider, &cell)
+	provider.CreateRow(sectionValueHeight(valueHeight) - valueHeight)
+}
+
+func sectionValueHeight(textHeight float64) float64 {
+	// Keep the 5 mm single-line spacing and leave clearance below wrapped text.
+	return max(5, textHeight+0.5)
+}
+
+func (s sectionStart) GetStructure() *node.Node[core.Structure] {
+	group := node.New(core.Structure{Type: "section start"})
+	for _, r := range s.prefix {
+		group.AddNext(r.GetStructure())
+	}
+	group.AddNext(s.Row.GetStructure())
+	return group
+}
+
+// addDASTPhases prints the recorded DAST phases with the same lines and rows as the HTML and DOCX
+// reports. It adds nothing when no phase record is stored.
+func addDASTPhases(m core.Maroto, insight ports.ReportInsight) {
+	lines, rows := narrative.DASTPhases(insight)
+	if len(rows) == 0 {
+		return
+	}
+	section(m, "Recorded DAST phases")
+	for _, line := range lines {
+		m.AddAutoRow(text.NewCol(12, line, props.Text{Size: 8, Color: gray()}))
+	}
+	widths := []int{3, 1, 1, 2, 1, 1, 1, 1, 1}
+	labels := []string{"RECORD", "PHASE", "STATE", "REASON", "REQUESTS", "PREP/CHK", "POINTS", "SKIPPED", "PROOFS"}
+	header := make([]core.Col, len(labels))
+	for i, label := range labels {
+		header[i] = text.NewCol(widths[i], label, hdr())
+	}
+	m.AddRow(5, header...)
+	for _, row := range rows {
+		cols := make([]core.Col, len(row))
+		for i, value := range row {
+			cols[i] = text.NewCol(widths[i], value, props.Text{Size: 7})
+		}
+		m.AddAutoRow(cols...)
 	}
 }
 
@@ -346,15 +548,20 @@ func hdr() props.Text {
 func gray() *props.Color { return &props.Color{Red: 110, Green: 116, Blue: 130} }
 
 func sevColor(s shared.Severity) *props.Color {
+	// Severity words sit on the plain white page. These match the web
+	// light-theme severity *text* tokens in web/src/index.css
+	// (--color-criticaltext .. --color-lowtext), which were tuned to clear
+	// WCAG AA (4.5:1) on light backgrounds; the previous saturated colors
+	// measured 1.6-4.0:1. Keep the two palettes in sync.
 	switch s {
 	case shared.SeverityCritical:
-		return &props.Color{Red: 255, Green: 0, Blue: 0}
+		return &props.Color{Red: 0xc0, Green: 0x24, Blue: 0x3c} // #c0243c
 	case shared.SeverityHigh:
-		return &props.Color{Red: 255, Green: 0, Blue: 0}
+		return &props.Color{Red: 0xa9, Green: 0x4a, Blue: 0x15} // #a94a15
 	case shared.SeverityMedium:
-		return &props.Color{Red: 255, Green: 192, Blue: 0}
+		return &props.Color{Red: 0x8e, Green: 0x5d, Blue: 0x0b} // #8e5d0b
 	case shared.SeverityLow:
-		return &props.Color{Red: 0, Green: 176, Blue: 80}
+		return &props.Color{Red: 0x17, Green: 0x5c, Blue: 0xd3} // #175cd3
 	default:
 		return gray()
 	}
@@ -379,19 +586,6 @@ func priorityLine(counts map[int]int) string {
 	return strings.Join(parts, "   ")
 }
 
-// splitByClass partitions findings into actionable third-party and first-party
-// historical advisories, preserving the (already risk-sorted) order.
-func splitByClass(findings []finding.Finding) (thirdParty, historical []finding.Finding) {
-	for _, f := range findings {
-		if f.Class == finding.ClassFirstPartyHistoric {
-			historical = append(historical, f)
-		} else {
-			thirdParty = append(thirdParty, f)
-		}
-	}
-	return thirdParty, historical
-}
-
 // severityOf counts findings of a given severity.
 func severityOf(findings []finding.Finding, sev shared.Severity) int {
 	n := 0
@@ -401,35 +595,6 @@ func severityOf(findings []finding.Finding, sev shared.Severity) int {
 		}
 	}
 	return n
-}
-
-// executivePosture is the one-line risk verdict for the executive summary.
-func executivePosture(crit, high, total int, insight ports.ReportInsight) string {
-	coverage := reportEngineCoverage(insight)
-	incompleteCoverage := insight.HasScan && !coverage.Complete()
-	mixedResults := insight.HasScan && insight.IncludesPreviousResults
-	qualifier := ""
-	if incompleteCoverage {
-		qualifier = fmt.Sprintf(" Required-engine coverage is %s (%d/%d completed), so these findings are a lower bound.", coverage.Status, coverage.Completed, coverage.Required)
-	} else if mixedResults {
-		qualifier = " This report includes retained findings from a previous result; current required-engine coverage does not establish whole-assessment coverage."
-	}
-	switch {
-	case crit > 0:
-		return fmt.Sprintf("This project is at HIGH RISK: %d critical and %d high-severity findings require prompt remediation.%s", crit, high, qualifier)
-	case high > 0:
-		return fmt.Sprintf("This project has ELEVATED RISK: %d high-severity findings should be remediated.%s", high, qualifier)
-	case incompleteCoverage || mixedResults:
-		limitation := fmt.Sprintf("required-engine coverage is %s (%d/%d completed)", coverage.Status, coverage.Completed, coverage.Required)
-		if mixedResults {
-			limitation = "the result includes retained findings from a previous execution and current coverage does not establish whole-assessment coverage"
-		}
-		return fmt.Sprintf("This project has an INCONCLUSIVE result: %d findings were identified, but %s.", total, limitation)
-	case total > 0:
-		return fmt.Sprintf("This project has LOW RISK: %d findings, none critical or high.", total)
-	default:
-		return "No findings at or above the promotion threshold were identified."
-	}
 }
 
 func reportEngineCoverage(insight ports.ReportInsight) scanrun.EngineCoverage {
@@ -459,42 +624,6 @@ func confidenceWord(insight ports.ReportInsight) string {
 		return "high"
 	}
 	return "partial"
-}
-
-type detSummary struct{ total, osv, grype, correlated, highConf int }
-
-// detectionSummary tallies which sources detected each finding + confidence, for
-// the report's Detection sources section (deterministic; counts only).
-func detectionSummary(findings []finding.Finding) detSummary {
-	var s detSummary
-	for _, f := range findings {
-		if len(f.Sources) == 0 {
-			continue
-		}
-		s.total++
-		osv, grype := false, false
-		for _, src := range f.Sources {
-			switch src {
-			case "osv":
-				osv = true
-			case "grype":
-				grype = true
-			}
-		}
-		if osv {
-			s.osv++
-		}
-		if grype {
-			s.grype++
-		}
-		if osv && grype {
-			s.correlated++
-		}
-		if f.Confidence == "high" || f.Confidence == "very_high" {
-			s.highConf++
-		}
-	}
-	return s
 }
 
 // severityCounts returns the non-zero severity tallies in fixed display order
@@ -536,21 +665,22 @@ func statusText(s finding.Status) string {
 	return string(out)
 }
 
-func authWindow(eng *engagement.Engagement) string {
-	const layout = "2006-01-02"
-	from, to := "open", "open"
-	if eng.AuthorizedFrom != nil {
-		from = eng.AuthorizedFrom.UTC().Format(layout)
-	}
-	if eng.AuthorizedTo != nil {
-		to = eng.AuthorizedTo.UTC().Format(layout)
-	}
-	return from + " → " + to
-}
-
 func nonEmpty(s, fallback string) string {
 	if s == "" {
 		return fallback
 	}
 	return s
+}
+
+// evidenceStatus states the stored custody verdict. A failed verdict is reported as FAILED at
+// every record count, so a broken or unverified empty ledger never reads as "no evidence".
+func evidenceStatus(insight ports.ReportInsight) string {
+	switch {
+	case !insight.EvidenceIntact:
+		return "FAILED – evidence chain broken"
+	case insight.EvidenceCount == 0:
+		return "no evidence recorded"
+	default:
+		return "VERIFIED – evidence chain intact"
+	}
 }

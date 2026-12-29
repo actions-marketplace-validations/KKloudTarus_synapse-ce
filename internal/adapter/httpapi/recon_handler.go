@@ -50,7 +50,7 @@ func (rt *Router) startReconRun(w http.ResponseWriter, r *http.Request) {
 // listReconRuns returns an engagement's recon runs, newest first.
 func (rt *Router) listReconRuns(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	runs, err := rt.recon.List(r.Context(), shared.ID(id))
+	runs, err := rt.recon.List(reconTenantContext(r), shared.ID(id))
 	if err != nil {
 		writeError(w, rt.log, err)
 		return
@@ -65,6 +65,18 @@ func (rt *Router) getReconRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, run)
+}
+
+// getReconRunResults returns a run's in-scope results re-read from its sealed tool output. Each URL
+// result carries the recorded HTTP status and, separately, the certificate verdict that record
+// supports. Nothing is executed and no network operation happens.
+func (rt *Router) getReconRunResults(w http.ResponseWriter, r *http.Request) {
+	res, err := rt.recon.Results(reconTenantContext(r), shared.ID(r.PathValue("id")), shared.ID(r.PathValue("rid")))
+	if err != nil {
+		writeError(w, rt.log, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // streamReconLogs tails a run's logs as Server-Sent Events. Browsers' EventSource
@@ -123,12 +135,19 @@ func (rt *Router) streamReconLogs(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// reconTenantContext binds the principal's tenant for the run store, which answers only inside a
+// bound tenant. The auth middleware binds the same tenant; binding it here ties the store's
+// answer to the principal on every path into these handlers.
+func reconTenantContext(r *http.Request) context.Context {
+	return shared.WithTenant(r.Context(), shared.ID(TenantFrom(r.Context())))
+}
+
 // lookupRun loads the run named by {rid} and verifies it belongs to {id}; it writes
 // the error/404 response and returns ok=false on any miss (no cross-engagement read).
 func (rt *Router) lookupRun(w http.ResponseWriter, r *http.Request) (recon.Run, bool) {
 	id := r.PathValue("id")
 	rid := r.PathValue("rid")
-	got, err := rt.recon.Get(r.Context(), shared.ID(rid))
+	got, err := rt.recon.Get(reconTenantContext(r), shared.ID(rid))
 	if err != nil {
 		writeError(w, rt.log, err)
 		return recon.Run{}, false

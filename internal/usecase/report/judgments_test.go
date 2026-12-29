@@ -39,7 +39,7 @@ func acceptedCorrelation(subjectID shared.ID, reporters, missing []string) judgm
 // TestReportProjectsAcceptedJudgments proves ACCEPTED risk-narrative + correlation judgments surface in
 // the scan section as closed tokens (drivers/priority, reporter/missing lists) — no model prose.
 func TestReportProjectsAcceptedJudgments(t *testing.T) {
-	svc, cap := newService(ports.ReportInsight{HasScan: true, ScanTarget: "/srv/app", Actionable: 1}, sampleFindings())
+	svc, cap := newService(ports.ReportInsight{HasScan: true, ScanTarget: "/srv/app", Actionable: 1, EvidenceIntact: true}, sampleFindings())
 	svc.SetJudgments(fakeJudgments{list: []judgment.Judgment{
 		acceptedNarrative("manual:1", []string{"kev", "epss-high"}, 4),
 		acceptedCorrelation("pkg:npm/left-pad@1.0.0", []string{"osv", "grype"}, []string{"owned"}),
@@ -66,7 +66,7 @@ func TestReportProjectsAcceptedJudgments(t *testing.T) {
 // TestReportJudgmentSectionAppearsWithoutScan proves the projection alone (no SBOM scan) still emits the
 // section, so accepted AI judgments are never silently dropped from a non-scan engagement.
 func TestReportJudgmentSectionAppearsWithoutScan(t *testing.T) {
-	svc, cap := newService(ports.ReportInsight{}, sampleFindings()) // HasScan == false
+	svc, cap := newService(ports.ReportInsight{EvidenceIntact: true}, sampleFindings()) // HasScan == false
 	svc.SetJudgments(fakeJudgments{list: []judgment.Judgment{
 		acceptedNarrative("manual:1", []string{"kev"}, 3),
 	}})
@@ -150,5 +150,45 @@ func TestReportJudgmentReadErrorIsBestEffort(t *testing.T) {
 	projectAcceptedJudgments(context.Background(), fakeJudgments{err: shared.ErrNotFound}, "e1", &insight)
 	if len(insight.RiskRationales) != 0 || len(insight.CorrelationNotes) != 0 {
 		t.Fatalf("read error should leave sections empty, got %+v / %+v", insight.RiskRationales, insight.CorrelationNotes)
+	}
+}
+
+func TestReportStatesWhyReachabilityIsUndecided(t *testing.T) {
+	render := func(reasons ...string) string {
+		t.Helper()
+		claim := judgment.ReachabilityClaim{Reachable: judgment.ReachUnknown, Tier: judgment.Tier2}
+		for _, r := range reasons {
+			claim.BlindConstructs = append(claim.BlindConstructs, judgment.UnresolvedReferenceLabel("cpp", r))
+		}
+		svc, cap := newService(ports.ReportInsight{HasScan: true, EvidenceIntact: true}, sampleFindings())
+		svc.SetJudgments(fakeJudgments{list: []judgment.Judgment{{
+			Capability: judgment.CapReachability, State: judgment.StateConfirmed, EvidenceScore: 90,
+			SubjectKind: judgment.SubjectFinding, SubjectID: sampleFindings()[0].ID, Claim: claim,
+		}}})
+		if _, _, _, err := svc.Render(context.Background(), "", "e1", Options{Format: FormatHTML}); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(findSection(cap.last, "Finding Details").Paragraphs, "\n")
+	}
+	const want = "Reachability: undecided (the source calls this name without naming its library)"
+	if got := render(judgment.UnresolvedUnqualifiedCall); strings.Count(got, want) != 1 {
+		t.Fatalf("details:\n%s", got)
+	}
+	if got := render(); strings.Contains(got, "undecided") {
+		t.Fatalf("a finding without a reason must not mention one:\n%s", got)
+	}
+}
+
+func TestGeneratePDFPassesUndecidedReason(t *testing.T) {
+	svc, _ := newService(ports.ReportInsight{HasScan: true, EvidenceIntact: true}, sampleFindings())
+	pdf := &capturePDF{}
+	svc.renderer = pdf
+	claim := judgment.ReachabilityClaim{Reachable: judgment.ReachUnknown, Tier: judgment.Tier2, BlindConstructs: []string{judgment.UnresolvedReferenceLabel("cpp", judgment.UnresolvedUnqualifiedCall)}}
+	svc.SetJudgments(fakeJudgments{list: []judgment.Judgment{{Capability: judgment.CapReachability, State: judgment.StateConfirmed, EvidenceScore: 90, SubjectKind: judgment.SubjectFinding, SubjectID: sampleFindings()[0].ID, Claim: claim}}})
+	if _, _, err := svc.Generate(context.Background(), "", "e1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := pdf.insight.UndecidedReachability[sampleFindings()[0].ID.String()]; got != judgment.UndecidedReachabilityText([]string{judgment.UnresolvedUnqualifiedCall}) {
+		t.Fatalf("reason = %q", got)
 	}
 }

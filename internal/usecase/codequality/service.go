@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -40,6 +41,7 @@ type Service struct {
 	historyDepth           int
 	defaultHeadCommit      string
 	behavioralUnavailable  string
+	astUnavailable         string
 	complexityMin          int
 	emitComplexityFindings bool
 	includeTestSmells      bool
@@ -88,6 +90,13 @@ func WithGitHistory(collector ports.GitHistoryCollector, depth int, head ...stri
 // distinguishable from legacy analyses that predate behavioral hotspot snapshots.
 func WithBehavioralHotspotsUnavailable(reason string) Option {
 	return func(s *Service) { s.behavioralUnavailable = strings.TrimSpace(reason) }
+}
+
+// WithASTChecksUnavailable records why the structural and bug checks cannot run in this deployment,
+// for example because no confined tool runner is configured. Grades that depend on them are then
+// qualified as unavailable with reason, rather than as checks nobody asked for.
+func WithASTChecksUnavailable(reason string) Option {
+	return func(s *Service) { s.astUnavailable = strings.TrimSpace(reason) }
 }
 
 // WithComplexityMetricsOnly adds complexity measurement to reports without emitting maintainability findings
@@ -145,40 +154,105 @@ func (s *Service) Analyze(ctx context.Context, root string) ([]finding.Finding, 
 	return findings, err
 }
 
-// analyze runs the rule engine + the metric bridges once, returning the findings, reports, and whether
-// either code analyzer reached its cap. A nil pointer means the respective metric analyzer did not run.
-func (s *Service) analyze(ctx context.Context, root string) ([]finding.Finding, *measure.DuplicationReport, *measure.ComplexityReport, bool, error) {
+// ASTOutcome records a requested analysis independently of its finding count.
+type ASTOutcome struct {
+	Dimension string `json:"dimension"`
+	Status    string `json:"status"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+type analysisGaps struct {
+	truncated  bool
+	unreadable ports.UnreadablePaths
+	ast        []ASTOutcome
+	astErr     error
+}
+
+// Keep provider diagnostics out of user-facing errors without losing errors.Is.
+type astFailure struct {
+	dimension string
+	cause     error
+}
+
+func (e astFailure) Error() string { return e.dimension + " analysis failed" }
+func (e astFailure) Unwrap() error { return e.cause }
+
+// OnlyCheckFailures reports whether err carries nothing but failed structural, complexity or bug
+// checks. BuildReport returns such an error alongside a report whose other findings, coverage and
+// qualified grades are still valid, so a caller can keep that report and record the checks as failed.
+// Any other error, including a cancellation, returns false.
+func OnlyCheckFailures(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		parts := joined.Unwrap()
+		if len(parts) == 0 {
+			return false
+		}
+		for _, part := range parts {
+			if !OnlyCheckFailures(part) {
+				return false
+			}
+		}
+		return true
+	}
+	_, ok := err.(astFailure)
+	return ok
+}
+
+func (g *analysisGaps) recordAST(dimension string, available bool, err error) bool {
+	outcome := ASTOutcome{Dimension: dimension, Status: "completed"}
+	switch {
+	case err != nil:
+		outcome.Status, outcome.Reason = "failed", "analysis_failed"
+		g.astErr = errors.Join(g.astErr, astFailure{dimension, err})
+	case !available:
+		outcome.Status, outcome.Reason = "unavailable", "backend_unavailable"
+	}
+	g.ast = append(g.ast, outcome)
+	return err == nil && available
+}
+
+// analyze runs the rule engine + the metric bridges once, returning the findings, reports, and what the code
+// analyzers did not cover. A nil pointer means the respective metric analyzer did not run.
+func (s *Service) analyze(ctx context.Context, root string) ([]finding.Finding, *measure.DuplicationReport, *measure.ComplexityReport, analysisGaps, error) {
 	var out []finding.Finding
 	var dupReport *measure.DuplicationReport
 	var compReport *measure.ComplexityReport
 
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, analysisGaps{}, err
+	}
 	analysis, err := s.analyzer.Analyze(ctx, root)
 	if err != nil {
-		return nil, nil, nil, false, fmt.Errorf("code analysis: %w", err)
+		return nil, nil, nil, analysisGaps{}, fmt.Errorf("code analysis: %w", err)
 	}
-	truncated := analysis.Truncated
+	gaps := analysisGaps{truncated: analysis.Truncated, unreadable: analysis.Unreadable}
 	appendRaws := func(raws []ports.CodeAnalysisRawFinding) {
 		for _, r := range raws {
 			if !s.includeTestSmells && r.Severity == shared.SeverityInfo && isTestPath(r.File) {
 				continue // low-value info smell in test code – suppressed by default (see WithTestScopedSmells)
 			}
-			out = append(out, newFinding(r.Kind, r.RuleID, r.CWE, r.Severity, r.Title, r.Description, r.File, r.Line))
+			out = append(out, newRawFinding(r))
 		}
 	}
 	appendRaws(analysis.Findings)
 	if s.structural != nil {
 		structural, serr := s.structural.Analyze(ctx, root)
-		if serr != nil {
-			return nil, nil, nil, false, fmt.Errorf("structural analysis: %w", serr)
+		if ctx.Err() != nil {
+			return nil, nil, nil, analysisGaps{}, ctx.Err()
 		}
-		truncated = truncated || structural.Truncated
-		appendRaws(structural.Findings)
+		if gaps.recordAST("structural", !structural.Unavailable, serr) {
+			gaps.truncated = gaps.truncated || structural.Truncated
+			appendRaws(structural.Findings)
+		}
 	}
 
 	if s.dup != nil {
 		rep, derr := s.dup.Duplication(ctx, root)
 		if derr != nil {
-			return nil, nil, nil, false, fmt.Errorf("duplication: %w", derr)
+			return nil, nil, nil, analysisGaps{}, fmt.Errorf("duplication: %w", derr)
 		}
 		dupReport = &rep
 		for _, b := range rep.Blocks {
@@ -194,11 +268,12 @@ func (s *Service) analyze(ctx context.Context, root string) ([]finding.Finding, 
 
 	if s.metrics != nil {
 		rep, available, merr := s.metrics.Complexity(ctx, root)
-		if merr != nil {
-			return nil, nil, nil, false, fmt.Errorf("complexity: %w", merr)
+		if ctx.Err() != nil {
+			return nil, nil, nil, analysisGaps{}, ctx.Err()
 		}
-		if available {
+		if gaps.recordAST("complexity", available, merr) {
 			compReport = &rep
+			gaps.truncated = gaps.truncated || rep.Truncated
 			if s.emitComplexityFindings {
 				for _, f := range rep.Functions {
 					if f.Language == "Kotlin" || f.Language == "PHP" {
@@ -233,18 +308,19 @@ func (s *Service) analyze(ctx context.Context, root string) ([]finding.Finding, 
 
 	if s.bugs != nil {
 		bugs, available, berr := s.bugs.Bugs(ctx, root)
-		if berr != nil {
-			return nil, nil, nil, false, fmt.Errorf("bug detection: %w", berr)
+		if ctx.Err() != nil {
+			return nil, nil, nil, analysisGaps{}, ctx.Err()
 		}
-		if available {
-			for _, b := range bugs {
+		if gaps.recordAST("bugs", available, berr) {
+			gaps.truncated = gaps.truncated || bugs.Truncated
+			for _, b := range bugs.Findings {
 				out = append(out, newFinding("reliability", b.Rule, bugCWE[b.Rule], shared.SeverityMedium, b.Message, b.Message, b.File, b.Line))
 			}
 		}
 	}
 
 	sort.Slice(out, func(i, j int) bool { return out[i].DedupKey < out[j].DedupKey })
-	return out, dupReport, compReport, truncated, nil
+	return out, dupReport, compReport, gaps, gaps.astErr
 }
 
 // analyzerKinds maps the kind vocabulary the deterministic analyzers emit onto the three domain kinds
@@ -293,6 +369,22 @@ func newFinding(kind, ruleID, cwe string, sev shared.Severity, title, desc, file
 		DedupKey:       dedup,
 		SourceLocation: &finding.SourceLocation{File: file, StartLine: line, EndLine: line},
 	}
+}
+
+// newRawFinding is newFinding for analyzer output, keeping the analyzer's exact source range when it
+// reports one. The identity still uses the start line only, so a range never changes a finding's ID or
+// DedupKey; a range that does not validate leaves the line-only location in place.
+func newRawFinding(r ports.CodeAnalysisRawFinding) finding.Finding {
+	f := newFinding(r.Kind, r.RuleID, r.CWE, r.Severity, r.Title, r.Description, r.File, r.Line)
+	if r.StartColumn == nil || r.EndColumn == nil {
+		return f
+	}
+	startColumn, endColumn := *r.StartColumn, *r.EndColumn
+	ranged := finding.SourceLocation{File: r.File, StartLine: r.Line, EndLine: r.EndLine, StartColumn: &startColumn, EndColumn: &endColumn}
+	if ranged.Validate() == nil {
+		f.SourceLocation = &ranged
+	}
+	return f
 }
 
 func deterministicID(dedupKey string) shared.ID {
@@ -347,19 +439,25 @@ func isTestPath(p string) bool {
 // Report is the full code-quality dashboard payload for a source tree: the per-language inventory, the
 // findings, the duplication summary, and the rolled-up A-E health ratings + technical debt.
 type Report struct {
+	ASTCoverage        []ASTOutcome                      `json:"ast_coverage,omitempty"`
 	Inventory          measure.Inventory                 `json:"inventory"`
 	Findings           []finding.Finding                 `json:"findings"`
 	Duplication        *measure.DuplicationReport        `json:"duplication,omitempty"`
 	Complexity         *measure.ComplexityReport         `json:"complexity,omitempty"`
 	Coupling           *measure.CouplingReport           `json:"coupling,omitempty"`
 	BehavioralHotspots *measure.BehavioralHotspotsReport `json:"behavioral_hotspots,omitempty"`
-	Truncated          bool                              `json:"truncated,omitempty"`
-	Rating             rating.Report                     `json:"rating"`
+	// Truncated reports that the findings are a lower bound: a cap stopped an analyzer, or Unreadable names
+	// paths the rule engine could not read.
+	Truncated bool `json:"truncated,omitempty"`
+	// Unreadable names the directories and files below the root the rule engine would have analyzed and
+	// could not read, relative to the root and bounded (ports.MaxUnreadablePaths), with the total.
+	Unreadable ports.UnreadablePaths `json:"unreadable,omitzero"`
+	Rating     rating.Report         `json:"rating"`
 }
 
 // BuildReport computes the full dashboard report for root. Findings come from Analyze (which already
 // bridges duplication + complexity); the inventory + duplication summary + ratings are added for display.
-// Missing optional dependencies degrade to empty sections rather than erroring.
+// A failed AST dimension returns its error alongside the independent findings and coverage.
 func (s *Service) BuildReport(ctx context.Context, root string) (Report, error) {
 	return s.buildReport(ctx, root, s.defaultHeadCommit)
 }
@@ -372,11 +470,14 @@ func (s *Service) BuildReportForCommit(ctx context.Context, root, headCommit str
 }
 
 func (s *Service) buildReport(ctx context.Context, root, headCommit string) (Report, error) {
-	findings, dup, comp, truncated, err := s.analyze(ctx, root) // reuse the duplication report Analyze already computed
-	if err != nil {
+	findings, dup, comp, gaps, err := s.analyze(ctx, root) // reuse the duplication report Analyze already computed
+	if err != nil && gaps.astErr == nil {
 		return Report{}, err
 	}
-	rep := Report{Findings: findings, Duplication: dup, Complexity: comp, Truncated: truncated}
+	rep := Report{
+		Findings: findings, Duplication: dup, Complexity: comp, ASTCoverage: gaps.ast,
+		Truncated: gaps.truncated || gaps.unreadable.Total > 0, Unreadable: gaps.unreadable,
+	}
 	if s.inventory != nil {
 		inv, ierr := s.inventory.Inventory(ctx, root)
 		if ierr != nil {
@@ -429,6 +530,36 @@ func (s *Service) buildReport(ctx context.Context, root, headCommit string) (Rep
 		}
 		rep.BehavioralHotspots = &hotspots
 	}
-	rep.Rating = rating.Compute(findings, rep.Inventory.Totals().CodeLines)
-	return rep, nil
+	rep.Rating = rating.Qualify(rating.Compute(findings, rep.Inventory.Totals().CodeLines), s.checkOutcomes(gaps.ast))
+	return rep, err
+}
+
+// checkOutcomes reports what happened to every check a grade can require. A check the service was
+// built without is unavailable when the deployment said why, and not requested otherwise.
+func (s *Service) checkOutcomes(ast []ASTOutcome) []rating.CheckOutcome {
+	recorded := make(map[string]ASTOutcome, len(ast))
+	for _, o := range ast {
+		recorded[o.Dimension] = o
+	}
+	absent := func(check string) rating.CheckOutcome {
+		if s.astUnavailable != "" {
+			return rating.CheckOutcome{Check: check, Status: rating.CheckUnavailable, Reason: s.astUnavailable}
+		}
+		return rating.CheckOutcome{Check: check, Status: rating.CheckNotRequested}
+	}
+	out := make([]rating.CheckOutcome, 0, 3)
+	if s.dup != nil {
+		out = append(out, rating.CheckOutcome{Check: "duplication", Status: rating.CheckCompleted})
+	} else {
+		out = append(out, rating.CheckOutcome{Check: "duplication", Status: rating.CheckNotRequested})
+	}
+	for _, check := range []string{"structural", "bugs"} {
+		o, ok := recorded[check]
+		if !ok {
+			out = append(out, absent(check))
+			continue
+		}
+		out = append(out, rating.CheckOutcome{Check: check, Status: rating.CheckStatus(o.Status), Reason: o.Reason})
+	}
+	return out
 }

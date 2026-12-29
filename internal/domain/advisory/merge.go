@@ -22,6 +22,96 @@ var (
 	cvePattern        = regexp.MustCompile(`^CVE-[0-9]{4}-[0-9]{4,}$`)
 )
 
+// DisplacedObservation is a current record withheld because a stable winner in a two-record
+// shared-alias conflict took its place. CanonicalID is the canonical the loser alone would form.
+type DisplacedObservation struct {
+	SourceID    string
+	RecordID    string
+	CanonicalID string
+	Advisory    Advisory
+	Identities  []string
+	// RawReference is where the record came from. The store sets it.
+	RawReference string
+}
+
+// Contributions returns what each document said about the displaced record, in the form in which it is delivered. The
+// record can be delivered again when the one that displaced it is gone.
+func (d DisplacedObservation) Contributions() []DocumentAdvisory {
+	parts := d.Advisory.contributions()
+	for i, part := range parts {
+		delivered := *part.Advisory
+		delivered.ID, delivered.Document, delivered.DocumentReleased = d.RecordID, part.Document, part.Released
+		// A retry delivers the advisory alone. Carry the earlier signed date
+		// without marking the current unsigned revision as verified.
+		if !part.SignedBefore.IsZero() {
+			part.Advisory = nil
+			delivered.Documents = []DocumentAdvisory{part}
+		}
+		parts[i].Advisory = &delivered
+	}
+	return parts
+}
+
+// MergeImport merges a batch against the connected current observations. A two-record conflict where
+// each record names one CVE and they share an alias is ordered by source id then record id: if the
+// incoming record is the winner, the existing loser is returned as displaced; if it is the loser, the
+// conflict stays unresolved for the caller to withhold the incoming record. Snapshots, multi-record
+// batches, ambiguous inputs and conflicts between more than two observations keep the unresolved error.
+func MergeImport(current []Observation, records []ObservationRecord, snapshot bool) (Canonical, *DisplacedObservation, error) {
+	canonical, err := Merge(current)
+	if err == nil {
+		return canonical, nil, nil
+	}
+	if ConflictReasonOf(err) != ConflictMultipleCVEs || snapshot || len(records) != 1 || len(current) != 2 {
+		return Canonical{}, nil, err
+	}
+	if observationOrder(current[0], current[1]) == 0 {
+		return Canonical{}, nil, err
+	}
+	incoming := records[0].Observation
+	winner, loser := 0, 1
+	if observationOrder(current[1], current[0]) < 0 {
+		winner, loser = 1, 0
+	}
+	if current[winner].SourceID != incoming.SourceID || current[winner].RecordID != incoming.RecordID {
+		return Canonical{}, nil, err
+	}
+	merged, mergeErr := Merge([]Observation{current[winner]})
+	if mergeErr != nil {
+		return Canonical{}, nil, err
+	}
+	loserCanonical, loserErr := Merge([]Observation{current[loser]})
+	if loserErr != nil {
+		return Canonical{}, nil, err
+	}
+	displaced := current[loser].Advisory
+	displaced.Document = "" // a stored record, not a document that was just read
+	return merged, &DisplacedObservation{
+		SourceID:    current[loser].SourceID,
+		RecordID:    current[loser].RecordID,
+		CanonicalID: loserCanonical.Advisory.ID,
+		Advisory:    displaced,
+		Identities:  ConflictIdentities(err),
+	}, nil
+}
+
+// observationOrder orders records by source id then record id; zero means their keys are equal.
+func observationOrder(left, right Observation) int {
+	if left.SourceID != right.SourceID {
+		if left.SourceID < right.SourceID {
+			return -1
+		}
+		return 1
+	}
+	if left.RecordID != right.RecordID {
+		if left.RecordID < right.RecordID {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
 // Merge materializes one canonical advisory. Input order is irrelevant. All
 // observations must describe one connected identity and at most one CVE.
 func Merge(observations []Observation) (Canonical, error) {
@@ -33,7 +123,7 @@ func Merge(observations []Observation) (Canonical, error) {
 	for _, observation := range observations {
 		ids := observationIDs(observation)
 		if len(ids) == 0 {
-			return Canonical{}, fmt.Errorf("%w: observation has no advisory id", ErrAliasConflict)
+			return Canonical{}, NewConflictError(ConflictMissingID, "observation has no advisory id", observation.RecordID)
 		}
 		idsByObservation = append(idsByObservation, ids)
 		for _, id := range ids {
@@ -41,7 +131,7 @@ func Merge(observations []Observation) (Canonical, error) {
 		}
 	}
 	if !connectedIdentity(idsByObservation) {
-		return Canonical{}, fmt.Errorf("%w: observations do not share an id or alias", ErrAliasConflict)
+		return Canonical{}, NewConflictError(ConflictDisconnected, "observations do not share an id or alias", mapKeys(allIDs)...)
 	}
 
 	cves := make([]string, 0, 1)
@@ -52,7 +142,7 @@ func Merge(observations []Observation) (Canonical, error) {
 		}
 	}
 	if len(cves) > 1 {
-		return Canonical{}, fmt.Errorf("%w: multiple CVE identities %s", ErrAliasConflict, strings.Join(cves, ", "))
+		return Canonical{}, NewConflictError(ConflictMultipleCVEs, "multiple CVE identities "+joinIDs(cves), ids...)
 	}
 	canonicalID := ids[0]
 	if len(cves) == 1 {
@@ -73,7 +163,7 @@ func Merge(observations []Observation) (Canonical, error) {
 	canonical.Advisory.Summary = selectSummary(observations)
 	canonical.Advisory.CVSSVector, canonical.Advisory.CVSSScore = selectCVSS(observations)
 	canonical.Advisory.Severity = selectSeverityBand(observations)
-	canonical.Advisory.Affected = mergeAffected(observations)
+	canonical.Advisory.Affected, canonical.affectedRecords = mergeAffectedRecords(observations)
 	canonical.Advisory.CPEs = mergeCPEs(observations)
 	canonical.PublishedAt, canonical.ModifiedAt = mergeDates(observations)
 	canonical.Status = selectStatus(observations)
@@ -435,7 +525,16 @@ func severityRank(s shared.Severity) int {
 }
 
 func mergeAffected(observations []Observation) []AffectedPackage {
+	affected, _ := mergeAffectedRecords(observations)
+	return affected
+}
+
+// mergeAffectedRecords unions the affected blocks and returns, beside each block, the ids of the records that
+// published it. Only Go blocks carry ids, because only Go ranges are compared across records
+// (Advisory.RangeDisagreement); records is nil when no block has one.
+func mergeAffectedRecords(observations []Observation) (blocks []AffectedPackage, records [][]string) {
 	byKey := map[string]AffectedPackage{}
+	recordsByKey := map[string][]string{}
 	for _, observation := range observations {
 		for _, affected := range observation.Advisory.Affected {
 			normalized := normalizeAffected(affected)
@@ -444,14 +543,23 @@ func mergeAffected(observations []Observation) []AffectedPackage {
 			}
 			encoded, _ := json.Marshal(normalized)
 			byKey[string(encoded)] = normalized
+			if normalized.Ecosystem == "Go" && strings.TrimSpace(observation.RecordID) != "" {
+				recordsByKey[string(encoded)] = append(recordsByKey[string(encoded)], observation.RecordID)
+			}
 		}
 	}
 	keys := mapKeysAny(byKey)
-	result := make([]AffectedPackage, 0, len(keys))
+	blocks = make([]AffectedPackage, 0, len(keys))
 	for _, key := range keys {
-		result = append(result, byKey[key])
+		blocks = append(blocks, byKey[key])
 	}
-	return result
+	if len(recordsByKey) > 0 {
+		records = make([][]string, 0, len(keys))
+		for _, key := range keys {
+			records = append(records, uniqueSorted(recordsByKey[key]))
+		}
+	}
+	return blocks, records
 }
 
 func mergeCPEs(observations []Observation) []CPEMatch {
@@ -483,6 +591,7 @@ func normalizeAffected(affected AffectedPackage) AffectedPackage {
 	affected.Package = strings.TrimSpace(affected.Package)
 	affected.FixedVersion = strings.TrimSpace(affected.FixedVersion)
 	affected.Versions = uniqueSorted(affected.Versions)
+	affected.Records = nil // scan-facing provenance, never part of a block's identity or hash
 	// Architectures are lowercased before sorting so ("X86_64","x86_64") collapses to one token and two
 	// observations that differ only in vendor letter case produce the same content hash and dedup key.
 	// A constraint that is present but entirely blank is malformed evidence, NOT an absent constraint, so it
@@ -510,7 +619,9 @@ func normalizeAffected(affected AffectedPackage) AffectedPackage {
 			event.Introduced = strings.TrimSpace(event.Introduced)
 			event.Fixed = strings.TrimSpace(event.Fixed)
 			event.LastAffected = strings.TrimSpace(event.LastAffected)
-			if event.Introduced != "" || event.Fixed != "" || event.LastAffected != "" {
+			// Limit caps the range; dropping it here would widen a capped range to every later version.
+			event.Limit = strings.TrimSpace(event.Limit)
+			if event.Introduced != "" || event.Fixed != "" || event.LastAffected != "" || event.Limit != "" {
 				events = append(events, event)
 			}
 		}
@@ -524,6 +635,14 @@ func normalizeAffected(affected AffectedPackage) AffectedPackage {
 		affected.Ranges = append(affected.Ranges, ranges[key])
 	}
 	return affected
+}
+
+// SameAffected reports whether two affected blocks are equal after normalization, ignoring the record ids that
+// Canonical.Project adds.
+func SameAffected(left, right AffectedPackage) bool {
+	a, errA := json.Marshal(normalizeAffected(left))
+	b, errB := json.Marshal(normalizeAffected(right))
+	return errA == nil && errB == nil && string(a) == string(b)
 }
 
 func uniqueSorted(values []string) []string {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -34,9 +36,9 @@ import (
 // online path later retracted until the dump is re-synced (the corpus-freshness warning surfaces staleness).
 type MaterializingAdvisoryWriter struct {
 	materializer *AdvisoryMaterializer
-	sourceType   string                     // adapter_type: osv | csaf | oval
-	sourceID     string                     // stable id of the bulk source row (== source_key)
-	onSkip       func(id string, err error) // called when a single record is skipped instead of aborting the ingest; may be nil
+	sourceType   string                                                                         // adapter_type: osv | csaf | oval
+	sourceID     string                                                                         // stable id of the bulk source row (== source_key)
+	onSkip       func(a advisory.Advisory, err error, displaced *advisory.DisplacedObservation) // called for rejected deliveries and displaced records; may be nil
 }
 
 var _ ports.AdvisoryWriter = (*MaterializingAdvisoryWriter)(nil)
@@ -49,8 +51,8 @@ var bulkAdvisoryAdapters = map[string]bool{"osv": true, "csaf": true, "oval": tr
 // disabled, full-sync source, since an offline dump is not scheduled) and returns a writer that
 // materializes each advisory as one of that source's observations. sourceKey is the stable, unique feed
 // identity (used as both the primary id and the source_key); adapterType is one of osv/csaf/oval. onSkip, if
-// non-nil, is called for each advisory dropped on a per-record data error instead of aborting the run.
-func NewMaterializingAdvisoryWriter(ctx context.Context, pool *pgxpool.Pool, sourceKey, displayName, adapterType string, onSkip func(id string, err error)) (*MaterializingAdvisoryWriter, error) {
+// non-nil, receives rejected deliveries and displaced records. A non-nil displacement identifies the latter.
+func NewMaterializingAdvisoryWriter(ctx context.Context, pool *pgxpool.Pool, sourceKey, displayName, adapterType string, onSkip func(a advisory.Advisory, err error, displaced *advisory.DisplacedObservation)) (*MaterializingAdvisoryWriter, error) {
 	if pool == nil {
 		return nil, fmt.Errorf("%w: advisory pool is nil", shared.ErrValidation)
 	}
@@ -107,16 +109,80 @@ func (w *MaterializingAdvisoryWriter) Upsert(ctx context.Context, a advisory.Adv
 			Status:     status,
 		},
 	}
-	if _, err := w.materializer.Materialize(ctx, []advisory.ObservationRecord{record}); err != nil {
+	result, err := w.materializer.Materialize(ctx, []advisory.ObservationRecord{record})
+	if err != nil {
 		// A per-record data conflict must not abort the whole bulk ingest (one bad advisory would leave every
 		// later advisory unwritten); skip it and continue. An infrastructure error still aborts.
 		if isSkippableRecord(err) {
+			if errors.Is(err, advisory.ErrAliasConflict) {
+				// The record is well formed but names identities the catalog cannot merge it under. Keep it,
+				// so a scan of a package it names can disclose it instead of reading as complete coverage.
+				if werr := w.materializer.RecordWithheldAdvisory(ctx, withheldAdvisory(w.sourceID, a, err)); werr != nil {
+					return fmt.Errorf("record withheld advisory %s: %w", a.ID, werr)
+				}
+			}
 			if w.onSkip != nil {
-				w.onSkip(a.ID, err)
+				w.onSkip(a, err, nil)
 			}
 			return nil
 		}
 		return fmt.Errorf("materialize advisory %s: %w", a.ID, err)
 	}
+	if result.Displaced != nil && w.onSkip != nil {
+		displaced := result.Displaced.Advisory
+		if strings.EqualFold(displaced.ID, result.Displaced.RecordID) {
+			displaced.ID = result.Displaced.RecordID
+		}
+		w.onSkip(displaced, advisory.NewConflictError(advisory.ConflictMultipleCVEs, "multiple CVE identities", result.Displaced.Identities...), result.Displaced)
+	}
 	return nil
+}
+
+// RetractDocument empties what a document contributed to an advisory, for a revision that no longer has a package the
+// catalog can match. A pre-upgrade record has no Documents field, so the first
+// revision replaces it even when inert. Otherwise skip unrelated documents.
+func (w *MaterializingAdvisoryWriter) RetractDocument(ctx context.Context, id, document string) error {
+	_, err := w.RetractDocumentAt(ctx, id, document, time.Time{})
+	return err
+}
+
+// RetractDocumentAt rechecks a dated omission in the materialization transaction.
+// Zero preserves the behavior for a listed but unmatchable advisory.
+func (w *MaterializingAdvisoryWriter) RetractDocumentAt(ctx context.Context, id, document string, omittedAt time.Time) (bool, error) {
+	if strings.ContainsRune(id+document, 0) {
+		return false, nil // PostgreSQL stores no NUL character, so nothing was contributed
+	}
+	var contributed bool
+	if err := w.materializer.pool.QueryRow(ctx, `SELECT
+		EXISTS(SELECT 1 FROM advisory_observations WHERE source_id=$1 AND record_id=$2 AND is_current
+			AND (normalized_payload->'Advisory'->'Documents' IS NULL
+				OR normalized_payload->'Advisory'->'Documents' @> jsonb_build_array(jsonb_build_object('Document',$3::text))))
+		OR EXISTS(SELECT 1 FROM advisory_withheld_records WHERE source_id=$1 AND record_id=$2
+			AND (data->'Documents' IS NULL
+				OR data->'Documents' @> jsonb_build_array(jsonb_build_object('Document',$3::text))))`,
+		w.sourceID, id, document).Scan(&contributed); err != nil {
+		return false, fmt.Errorf("find contribution to advisory %s: %w", id, err)
+	}
+	if !contributed {
+		return false, nil
+	}
+	err := w.Upsert(ctx, advisory.Advisory{ID: id, Document: document, DocumentOmission: !omittedAt.IsZero(), DocumentReleased: omittedAt})
+	if errors.Is(err, advisory.ErrStaleDocument) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// withheldAdvisory describes a record the materializer refused with an alias conflict: its reason class and
+// the identities the conflict named, or the record's own identities when the conflict carried none.
+func withheldAdvisory(sourceID string, a advisory.Advisory, cause error) ports.WithheldAdvisory {
+	reason := string(advisory.ConflictReasonOf(cause))
+	if reason == "" {
+		reason = "alias_conflict"
+	}
+	identities := advisory.ConflictIdentities(cause)
+	if len(identities) == 0 {
+		identities = append([]string{a.ID}, a.Aliases...)
+	}
+	return ports.WithheldAdvisory{SourceID: sourceID, RecordID: a.ID, Reason: reason, Identities: identities, Advisory: a}
 }

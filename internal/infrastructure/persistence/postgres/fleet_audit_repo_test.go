@@ -133,6 +133,44 @@ func TestNewFleetAuditRepositoryRequiresPool(t *testing.T) {
 	}
 }
 
+func TestDetectionReconciliationObservationsShareTheFleetOutbox(t *testing.T) {
+	f := newFleetAuditFixture(t)
+	provenance, err := NewDetectionProvenanceRepository(f.pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sweeper := f.repo(t)
+	id := "detection.reconciliation_deferred:first"
+	expected := ports.FleetAuditIntent{ID: id, Entry: ports.AuditEntry{
+		Action: "detection.reconciliation_deferred", Actor: "system:detection-reconcile", Target: "eng-1", At: f.at,
+		Metadata: map[string]string{"idempotency_key": id},
+	}}
+	if err := provenance.QueueReconciliationAudit(f.ctx, expected); err != nil {
+		t.Fatal(err)
+	}
+	retry := expected
+	retry.Entry.At = f.at.Add(time.Minute)
+	if err := provenance.QueueReconciliationAudit(f.ctx, retry); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := sweeper.ListPendingFleetAudits(f.ctx); err != nil || len(pending) != 1 || !ports.SameFleetAuditIntent(expected, pending[0]) {
+		t.Fatalf("sweep after retry = %+v, err = %v", pending, err)
+	}
+	if err := sweeper.AcknowledgeFleetAudit(f.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := provenance.QueueReconciliationAudit(f.ctx, retry); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := sweeper.ListPendingFleetAudits(f.ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("sweep after delivery = %+v, err = %v", pending, err)
+	}
+	retry.Entry.Actor = "other"
+	if err := provenance.QueueReconciliationAudit(f.ctx, retry); !errors.Is(err, shared.ErrConflict) {
+		t.Fatalf("conflicting observation = %v", err)
+	}
+}
+
 // The insert must return the EXACT payload that became durable, because the caller
 // audits the returned value. A nanosecond-carrying candidate must come back
 // microsecond-normalized, or an immediate delivery and a restart-time delivery
@@ -569,11 +607,17 @@ func TestMigration0125FleetAuditIntentRLSIsolation(t *testing.T) {
 // A pending audit obligation must survive a rollback attempt: dropping the table
 // would erase the only record that committed state still owes an audit entry.
 func TestMigration0125RefusesRollbackWithIntentHistory(t *testing.T) {
-	dsn := os.Getenv("SYNAPSE_TEST_DB_DSN")
-	if dsn == "" {
-		t.Skip("set SYNAPSE_TEST_DB_DSN to run the postgres integration test")
+	dsn := isolatedMigrationAt(t, 125)
+	pool, err := Connect(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
 	}
-	f := newFleetAuditFixture(t)
+	t.Cleanup(pool.Close)
+	tenant := shared.ID("fleet-audit-rollback-" + randHex(t))
+	if _, err := pool.Exec(context.Background(), `INSERT INTO tenants(id,name) VALUES($1,$1)`, tenant); err != nil {
+		t.Fatal(err)
+	}
+	f := fleetAuditFixture{pool: pool, tenant: tenant, ctx: shared.WithTenant(context.Background(), tenant), at: time.Now().UTC().Truncate(time.Microsecond)}
 	repo := f.repo(t)
 	if _, err := repo.insertFleetAudit(f.ctx, fleetAuditIntent("intent-rollback", f.at)); err != nil {
 		t.Fatalf("seed intention: %v", err)
@@ -584,14 +628,6 @@ func TestMigration0125RefusesRollbackWithIntentHistory(t *testing.T) {
 	if err := goose.SetDialect("postgres"); err != nil {
 		t.Fatalf("dialect: %v", err)
 	}
-	// DownTo unwinds every migration above the target. 0125 is currently newest so nothing
-	// above it exists, but re-apply on the way out so adding a 0126 cannot silently leave
-	// the rest of the suite running against a partial schema.
-	t.Cleanup(func() {
-		if err := goose.Up(db, "."); err != nil {
-			t.Errorf("restore migrations after rollback probe: %v", err)
-		}
-	})
 	if err := goose.DownTo(db, ".", 124); err == nil || !strings.Contains(err.Error(), "cannot roll back 0125") {
 		t.Fatalf("down migration error=%v, want audit intention history refusal", err)
 	}

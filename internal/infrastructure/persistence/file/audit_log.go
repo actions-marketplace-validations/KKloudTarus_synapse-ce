@@ -153,6 +153,10 @@ func (a *AuditLog) RecordOnce(ctx context.Context, e ports.AuditEntry) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	e, err := normalizeAuditEntry(e)
+	if err != nil {
+		return err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if key := e.Metadata["idempotency_key"]; key != "" {
@@ -191,6 +195,10 @@ func (a *AuditLog) RecordFirstObservation(ctx context.Context, e ports.AuditEntr
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	e, err := normalizeAuditEntry(e)
+	if err != nil {
+		return err
+	}
 	key := e.Metadata["idempotency_key"]
 	if strings.TrimSpace(key) == "" {
 		return fmt.Errorf("%w: first audit observation requires idempotency key", shared.ErrValidation)
@@ -221,6 +229,10 @@ func (a *AuditLog) Record(ctx context.Context, e ports.AuditEntry) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	e, err := normalizeAuditEntry(e)
+	if err != nil {
+		return err
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	tenantID := ""
@@ -245,6 +257,19 @@ func sameFirstFileAuditPayload(left, right ports.AuditEntry) bool {
 		left.Target == right.Target && maps.Equal(left.Metadata, right.Metadata)
 }
 
+// normalizeAuditEntry replaces invalid UTF-8 in every hashed field before the entry is compared, hashed or
+// written (#1723). JSON encoding turns an invalid byte into U+FFFD, so a hash over the raw bytes would never
+// recompute from the line read back.
+func normalizeAuditEntry(e ports.AuditEntry) (ports.AuditEntry, error) {
+	metadata, err := audit.NormalizeMetadata(e.Metadata)
+	if err != nil {
+		return ports.AuditEntry{}, fmt.Errorf("normalize audit metadata: %w", err)
+	}
+	e.Metadata = metadata
+	e.Actor, e.Action, e.Target = audit.NormalizeText(e.Actor), audit.NormalizeText(e.Action), audit.NormalizeText(e.Target)
+	return e, nil
+}
+
 func (a *AuditLog) recordLocked(entry auditFileEntry) error {
 	if dir := filepath.Dir(a.path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -257,7 +282,8 @@ func (a *AuditLog) recordLocked(entry auditFileEntry) error {
 	e := entry.AuditEntry
 	previous := a.heads[entry.TenantID]
 	e.PreviousHash = previous
-	e.Hash = audit.ComputeHash(previous, e.Actor, e.Action, e.Target, e.Metadata, e.At)
+	e.HashScheme = audit.CurrentHashScheme
+	e.Hash = audit.ComputeHash(e.HashScheme, previous, e.Actor, e.Action, e.Target, e.Metadata, e.At)
 	entry.AuditEntry = e
 
 	b, err := json.Marshal(entry)
@@ -284,6 +310,7 @@ func toRecords(entries []auditFileEntry) []audit.Record {
 		recs[i] = audit.Record{
 			Actor: e.Actor, Action: e.Action, Target: e.Target,
 			Metadata: e.Metadata, At: e.At, Hash: e.Hash, PreviousHash: e.PreviousHash,
+			Scheme: e.HashScheme,
 		}
 	}
 	return recs

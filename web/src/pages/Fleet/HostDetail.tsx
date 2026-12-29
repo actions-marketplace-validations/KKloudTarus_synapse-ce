@@ -160,26 +160,38 @@ function VulnerabilitiesBody({ host }: { host: HostVulnerabilities }) {
       />
     )
   }
+  let scanStatus = null
+  if (state === 'failed') {
+    scanStatus = (
+      <OperationalState
+        tone="error"
+        title="The last scan failed"
+        detail={host.lastScan?.error || 'The pipeline reported an error. The next inventory sync retries the scan.'}
+        meta={[host.lastScan?.startedAt ? `requested ${formatFleetTime(host.lastScan.startedAt)}` : '', host.lastScan?.jobId ? `job ${host.lastScan.jobId}` : ''].filter(Boolean)}
+      />
+    )
+  } else if (state !== 'succeeded') {
+    const [title, detail] = {
+      pending: ['Scan pending', 'The package inventory is recorded. No scan job has been reported yet.'],
+      queued: ['Scan queued', 'The scan is waiting for a worker.'],
+      retry: ['Scan retry queued', 'The next attempt is waiting for a worker.'],
+      starting: ['Worker assigned', 'A worker has claimed the scan and is preparing to start.'],
+      reclaimed: ['Worker assigned to retry', 'A worker holds the retry. The last reported stage may be from the previous attempt.'],
+      running: ['Scan in progress', host.lastScan?.stage === 'scanning vulnerabilities'
+        ? 'The recorded packages are being matched against advisories.'
+        : 'A worker is processing the recorded package inventory.'],
+      unavailable: ['Scan status unavailable', 'The latest job has no confirmed progress information.'],
+    }[state]
+    scanStatus = (
+      <OperationalState
+        title={title}
+        detail={detail}
+        meta={[host.recordedAt ? `recorded ${formatFleetTime(host.recordedAt)}` : '', state === 'running' ? `stage ${host.lastScan?.stage}` : '', state === 'reclaimed' && host.lastScan?.stage ? `last reported stage ${host.lastScan.stage}` : ''].filter(Boolean)}
+      />
+    )
+  }
   if (host.findings.length === 0) {
-    if (state === 'pending' || state === 'running') {
-      return (
-        <OperationalState
-          title={state === 'running' ? 'Scan in progress' : 'Scan pending'}
-          detail={`${host.packages.toLocaleString()} recorded packages are being matched against advisories.`}
-          meta={[host.recordedAt ? `recorded ${formatFleetTime(host.recordedAt)}` : '', host.lastScan ? `stage ${host.lastScan.stage}` : ''].filter(Boolean)}
-        />
-      )
-    }
-    if (state === 'failed') {
-      return (
-        <OperationalState
-          tone="error"
-          title="The last scan failed"
-          detail={host.lastScan?.error || 'The pipeline reported an error. The next inventory sync retries the scan.'}
-          meta={[host.lastScan ? `started ${formatFleetTime(host.lastScan.startedAt ?? '')}` : '', host.lastScan ? `job ${host.lastScan.jobId}` : ''].filter(Boolean)}
-        />
-      )
-    }
+    if (scanStatus) return scanStatus
     return (
       <OperationalState
         tone="success"
@@ -196,6 +208,7 @@ function VulnerabilitiesBody({ host }: { host: HostVulnerabilities }) {
   const unrated = host.findings.length - RATED.reduce((n, s) => n + (bySeverity[s] ?? 0), 0)
   return (
     <>
+      {scanStatus}
       <div className="flex flex-wrap items-center gap-3 border-b border-secondary px-4 py-3">
         <div className="relative min-w-[14rem] flex-1">
           <SearchSm className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-quaternary" />
@@ -319,7 +332,9 @@ function toLocalInput(d: Date): string {
   return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
 }
 
-export function RetroHuntBody({ assetId }: { assetId: string }) {
+// canOperate mirrors the server: starting a retro-hunt is PermOperate (router.go). It only disables the
+// control for accounts the server would refuse; the server still decides.
+export function RetroHuntBody({ assetId, canOperate }: { assetId: string; canOperate: boolean }) {
   const localZone = (() => {
     try {
       return Intl.DateTimeFormat().resolvedOptions().timeZone || 'local'
@@ -380,10 +395,13 @@ export function RetroHuntBody({ assetId }: { assetId: string }) {
           <span className="text-[11px] font-semibold uppercase tracking-wider text-tertiary">Entity (optional)</span>
           <Input value={entityId} onChange={(e) => setEntityId(e.target.value)} placeholder="entity id" className="w-48 font-mono" aria-label="Retro-hunt entity id" />
         </label>
-        <Button variant="primary" className="px-3 py-2" loading={busy} disabled={busy || (beforeMin === 0 && afterMin === 0)} onClick={run}>
+        <Button variant="primary" className="px-3 py-2" loading={busy} disabled={!canOperate || busy || (beforeMin === 0 && afterMin === 0)} onClick={run}>
           <SearchSm className="size-4" /> Hunt
         </Button>
       </div>
+      {!canOperate && (
+        <p className="text-xs text-tertiary">Starting a retro-hunt needs the operate permission, which your role does not have.</p>
+      )}
       {beforeMin === 0 && afterMin === 0 && (
         <p className="text-xs text-warning-primary">Set a non-zero look-back or look-forward; a zero-width window is rejected.</p>
       )}
@@ -659,7 +677,20 @@ export function HostDetail() {
   const { data: me } = useFetch(() => api.me(), { deps: [] })
   const canOperate = me?.role === 'admin' || me?.role === 'consultant' || me?.role === 'member'
 
-  if (loading && !host) return <div className="mx-auto max-w-[1400px] space-y-4 p-4"><BackLink /><TableSkeleton rows={8} columns={6} /></div>
+  // The loading and error branches replace the whole route, so without a heading of their own the
+  // document has none at all: a screen reader lands on a page it cannot name, and the sweep in
+  // web/scripts/ui-audit.mjs reported this route as headless in both themes at both widths. The
+  // heading cannot name the host, because the fetch that would have named it is the one that has not
+  // finished or has failed.
+  if (loading && !host) {
+    return (
+      <div className="mx-auto max-w-[1400px] space-y-4 p-4">
+        <BackLink />
+        <h1 className="text-2xl font-bold tracking-tight text-primary">Host</h1>
+        <TableSkeleton rows={8} columns={6} />
+      </div>
+    )
+  }
   if (error && !host) {
     if (isFeatureDisabledMessage(error)) {
       return <FeatureDisabledState feature="Fleet host inventory" envVar="SYNAPSE_FLEET_HOST_INGEST_ENABLED" hint="Host vulnerabilities need the fleet asset model and host inventory ingest." />
@@ -667,6 +698,7 @@ export function HostDetail() {
     return (
       <div className="mx-auto max-w-3xl space-y-4 p-4">
         <BackLink />
+        <h1 className="text-2xl font-bold tracking-tight text-primary">Host</h1>
         <Card bodyClass="p-0"><OperationalState tone="error" title="Could not load this host" detail={error} onRetry={refetch} /></Card>
       </div>
     )
@@ -700,7 +732,7 @@ export function HostDetail() {
           <Fact label="kernel" value={a.kernel ?? ''} mono />
           <Fact label="agent" value={a.reporting_agent_id ?? ''} mono />
           {a.cloud_instance && <Fact label="instance" value={a.cloud_instance} mono />}
-          {host.lastScan && <Fact label="last scan" value={formatFleetTime(host.lastScan.finishedAt ?? host.lastScan.startedAt ?? '')} />}
+          {host.lastScan && <Fact label={host.lastScan.finishedAt ? 'last scan' : 'scan requested'} value={formatFleetTime(host.lastScan.finishedAt ?? host.lastScan.startedAt ?? '')} />}
         </div>
       </header>
 
@@ -738,7 +770,7 @@ export function HostDetail() {
         ) : tab === 'processes' ? (
           <ProcessesBody assetId={host.asset.id} canOperate={canOperate} />
         ) : tab === 'retrohunt' ? (
-          <RetroHuntBody assetId={host.asset.id} />
+          <RetroHuntBody assetId={host.asset.id} canOperate={canOperate} />
         ) : (
           <CoverageBody host={host} />
         )}

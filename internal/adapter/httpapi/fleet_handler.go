@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -25,6 +26,7 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/domain/runtimereach"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/workorder"
+	"github.com/KKloudTarus/synapse-ce/internal/platform/agenttoken"
 	clusterinventoryuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/clusterinventory"
 	hostinventoryuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/hostinventory"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/processreport"
@@ -185,6 +187,14 @@ func (rt *Router) SetFleetResponseObserverBindings(reader fleetResponseObserverB
 // verifies the fingerprint against the stored one. Parsing failure is an unauthenticated result,
 // never a 500, so a malformed header cannot be distinguished from a wrong credential.
 func (f *fleetRouter) authByClientCert(ctx context.Context, headerVal string) (*fleetagent.Agent, error) {
+	cert, err := forwardedFleetCertificate(headerVal)
+	if err != nil {
+		return nil, err
+	}
+	return f.agents.AuthenticateCertificate(ctx, shared.ID(cert.Subject.OrganizationalUnit[0]), shared.ID(cert.Subject.CommonName), fleetagent.CertFingerprint(cert.Raw))
+}
+
+func forwardedFleetCertificate(headerVal string) (*x509.Certificate, error) {
 	raw := headerVal
 	// A raw PEM already contains the literal header; only URL-unescape when it does not (some proxies
 	// pass the certificate URL-escaped). Unescaping a raw PEM would corrupt its base64 '+' bytes.
@@ -211,9 +221,7 @@ func (f *fleetRouter) authByClientCert(ctx context.Context, headerVal string) (*
 	if agentID == "" || len(cert.Subject.OrganizationalUnit) == 0 || cert.Subject.OrganizationalUnit[0] == "" {
 		return nil, fleetagentuc.ErrUnauthenticated
 	}
-	tenant := cert.Subject.OrganizationalUnit[0]
-	fingerprint := fleetagent.CertFingerprint(cert.Raw)
-	return f.agents.AuthenticateCertificate(ctx, shared.ID(tenant), shared.ID(agentID), fingerprint)
+	return cert, nil
 }
 
 // fleetAdminService is the operator-facing (human, RBAC-gated) view of fleet agent management.
@@ -409,48 +417,74 @@ func agentFrom(ctx context.Context) (*fleetagent.Agent, bool) {
 type fleetAgentPlaneRoute struct {
 	pattern string // the mux pattern, including the method
 	mount   string // the top-level prefix Router.Handler() mounts this plane under
+	// guard is the authentication the route runs behind. It is declared data rather than a wrapper
+	// inside handler so the route inventory can read it from this table (#1702), and the
+	// registration loop applies it, so a handler cannot be reached around the guard its row declares.
+	guard fleetRouteGuard
 	// handler produces the route's handler from the router. Carrying it here rather than in a
 	// side table makes the pattern/mount/handler relation TOTAL by construction: a new route cannot
 	// be declared without a handler, so there is no missing-case branch to fail open or 404.
 	handler func(*fleetRouter) http.HandlerFunc
 }
 
+// fleetRouteGuard names the authentication an agent-plane route runs behind.
+type fleetRouteGuard int
+
+const (
+	// fleetGuardUndeclared is the zero value: a row that leaves its guard out. It is refused, never
+	// served open.
+	fleetGuardUndeclared fleetRouteGuard = iota
+	// fleetGuardAgent throttles per client IP and checks the protocol version on the mTLS host, then
+	// requires the agent transport identity and throttles per agent.
+	fleetGuardAgent
+	// fleetGuardEnrolment throttles per client IP and checks the protocol version on the enrolment
+	// host. The handler redeems the one-use enrolment token itself: no agent credential exists yet.
+	fleetGuardEnrolment
+	// fleetGuardCertificate requires a valid proxy-verified leaf. The renewal
+	// service authenticates its binding to the currently stored identity.
+	fleetGuardCertificate
+)
+
 // fleetAgentPlaneRoutes is the single source of truth consumed by BOTH fleetRouter.handler() (which
 // registers the patterns) and Router.Handler() (which mounts the distinct prefixes).
 func fleetAgentPlaneRoutes() []fleetAgentPlaneRoute {
 	return []fleetAgentPlaneRoute{
-		{"POST /api/v1/fleet/enrol", "/api/v1/fleet/enrol",
-			func(f *fleetRouter) http.HandlerFunc { return f.entryForHost(f.enrollmentHost, f.enrol) }},
-		{"POST /api/v1/fleet/heartbeat", "/api/v1/fleet/heartbeat",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.heartbeat)) }},
-		{"GET /api/v1/fleet/privacy-policy", "/api/v1/fleet/privacy-policy",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.activePrivacyPolicy)) }},
-		{"POST /api/v1/fleet/decommission", "/api/v1/fleet/decommission",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.decommission)) }},
-		{"POST /api/v1/fleet/work/claim", "/api/v1/fleet/work/",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.claim)) }},
-		{"POST /api/v1/fleet/work/{id}/progress", "/api/v1/fleet/work/",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.progress)) }},
-		{"POST /api/v1/fleet/work/{id}/result", "/api/v1/fleet/work/",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.result)) }},
-		{"POST /api/v1/fleet/inventory/cluster", "/api/v1/fleet/inventory/",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.clusterInventory)) }},
-		{"POST /api/v1/fleet/inventory/host", "/api/v1/fleet/inventory/",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.hostInventory)) }},
-		{"POST /api/v1/fleet/inventory/runtime", "/api/v1/fleet/inventory/",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.ingestRuntimeEvidence)) }},
-		{"POST /api/v1/fleet/processes", "/api/v1/fleet/processes",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.reportProcesses)) }},
-		{"POST /api/v1/fleet/telemetry", "/api/v1/fleet/telemetry",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.ingestTelemetry)) }},
-		{"POST /api/v1/fleet/sensor-states", "/api/v1/fleet/sensor-states",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.ingestSensorState)) }},
-		{"POST /api/v1/fleet/response-verifications", "/api/v1/fleet/response-verifications",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.ingestResponseVerification)) }},
-		{"POST /api/v1/fleet/detections", "/api/v1/fleet/detections",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.ingestDetections)) }},
-		{"POST /api/v1/fleet/keys", "/api/v1/fleet/keys",
-			func(f *fleetRouter) http.HandlerFunc { return f.entry(f.authed(f.registerKey)) }},
+		{"POST /api/v1/fleet/enrol", "/api/v1/fleet/enrol", fleetGuardEnrolment,
+			func(f *fleetRouter) http.HandlerFunc { return f.enrol }},
+		{"POST /api/v1/fleet/heartbeat", "/api/v1/fleet/heartbeat", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.heartbeat }},
+		{"POST /api/v1/fleet/certificate/prepare", "/api/v1/fleet/certificate/prepare", fleetGuardCertificate,
+			func(f *fleetRouter) http.HandlerFunc { return f.prepareCertificate }},
+		{"POST /api/v1/fleet/certificate/activate", "/api/v1/fleet/certificate/activate", fleetGuardCertificate,
+			func(f *fleetRouter) http.HandlerFunc { return f.activateCertificate }},
+		{"GET /api/v1/fleet/privacy-policy", "/api/v1/fleet/privacy-policy", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.activePrivacyPolicy }},
+		{"POST /api/v1/fleet/decommission", "/api/v1/fleet/decommission", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.decommission }},
+		{"POST /api/v1/fleet/work/claim", "/api/v1/fleet/work/", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.claim }},
+		{"POST /api/v1/fleet/work/{id}/progress", "/api/v1/fleet/work/", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.progress }},
+		{"POST /api/v1/fleet/work/{id}/result", "/api/v1/fleet/work/", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.result }},
+		{"POST /api/v1/fleet/inventory/cluster", "/api/v1/fleet/inventory/", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.clusterInventory }},
+		{"POST /api/v1/fleet/inventory/host", "/api/v1/fleet/inventory/", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.hostInventory }},
+		{"POST /api/v1/fleet/inventory/runtime", "/api/v1/fleet/inventory/", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.ingestRuntimeEvidence }},
+		{"POST /api/v1/fleet/processes", "/api/v1/fleet/processes", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.reportProcesses }},
+		{"POST /api/v1/fleet/telemetry", "/api/v1/fleet/telemetry", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.ingestTelemetry }},
+		{"POST /api/v1/fleet/sensor-states", "/api/v1/fleet/sensor-states", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.ingestSensorState }},
+		{"POST /api/v1/fleet/response-verifications", "/api/v1/fleet/response-verifications", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.ingestResponseVerification }},
+		{"POST /api/v1/fleet/detections", "/api/v1/fleet/detections", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.ingestDetections }},
+		{"POST /api/v1/fleet/keys", "/api/v1/fleet/keys", fleetGuardAgent,
+			func(f *fleetRouter) http.HandlerFunc { return f.registerKey }},
 	}
 }
 
@@ -473,14 +507,32 @@ func fleetAgentPlaneMounts() []string {
 func (f *fleetRouter) handler() http.Handler {
 	mux := http.NewServeMux()
 	for _, route := range fleetAgentPlaneRoutes() {
-		mux.HandleFunc(route.pattern, route.handler(f))
+		mux.HandleFunc(route.pattern, f.guard(route.guard, route.handler(f)))
 	}
 	return mux
 }
 
+// guard wraps an agent-plane handler in the authentication its route declares.
+func (f *fleetRouter) guard(declared fleetRouteGuard, next http.HandlerFunc) http.HandlerFunc {
+	switch declared {
+	case fleetGuardAgent:
+		return f.entry(f.authed(next))
+	case fleetGuardCertificate:
+		return f.entry(f.requireFleetCertificate(next))
+	case fleetGuardEnrolment:
+		return f.entryForHost(f.enrollmentHost, next)
+	}
+	// An undeclared guard must never mean an open route. It is a server misconfiguration rather
+	// than a caller's failure, so it answers 500, not the 401 a missing credential gets.
+	return func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "internal error"})
+	}
+}
+
 // entry is the outermost wrapper on every fleet route. It throttles per client IP BEFORE any
 // database work (so unauthenticated enrol and failed-auth attempts cannot amplify into unbounded
-// DB lookups on this untrusted plane), then enforces the supported protocol version.
+// DB lookups on this untrusted plane), then enforces the supported protocol version. A request that
+// authenticates gets its place back in authed: every agent behind one proxy has the same client IP.
 func (f *fleetRouter) entry(next http.HandlerFunc) http.HandlerFunc {
 	return f.entryForHost(f.clientCertHost, next)
 }
@@ -491,11 +543,12 @@ func (f *fleetRouter) entryForHost(host string, next http.HandlerFunc) http.Hand
 			writeJSON(w, http.StatusUnauthorized, errorBody{Error: "unauthenticated"})
 			return
 		}
-		if !f.ipLim.allow(clientIP(r)) {
-			w.Header().Set("Retry-After", "1")
-			writeJSON(w, http.StatusTooManyRequests, errorBody{Error: "rate_limited"})
+		window := f.ipLim.take(clientIP(r))
+		if window == nil {
+			writeRateLimited(w)
 			return
 		}
+		r = r.WithContext(context.WithValue(r.Context(), ipWindowKey{}, window))
 		if r.Header.Get("X-Synapse-Fleet-Proto") != FleetProtoVersion {
 			writeJSON(w, http.StatusBadRequest, errorBody{Error: "unsupported_version"})
 			return
@@ -523,29 +576,42 @@ func clientIP(r *http.Request) string {
 
 // authed resolves the configured agent transport identity, rate-limits per agent, and stamps the
 // agent into the context. The tenant comes from the authenticated agent, never from the request.
+//
+// Only an authenticated credential is eligible for the early rejection and IP refund.
 func (f *fleetRouter) authed(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var (
-			agent *fleetagent.Agent
-			err   error
+			agent      *fleetagent.Agent
+			err        error
+			credential string
 		)
 		// SECURITY: this header is trusted only because configuration asserts that a trusted proxy
 		// verifies mTLS and strips any client-supplied value. Once configured, absence or invalidity
 		// is terminal; a bearer credential must never become a fallback around mTLS.
 		if f.clientCertHeader != "" {
-			headerVal := r.Header.Get(f.clientCertHeader)
-			if headerVal == "" {
+			credential = r.Header.Get(f.clientCertHeader)
+			if credential == "" {
 				writeJSON(w, http.StatusUnauthorized, errorBody{Error: "unauthenticated"})
 				return
 			}
-			agent, err = f.authByClientCert(r.Context(), headerVal)
 		} else {
 			token, ok := bearerToken(r)
 			if !ok {
 				writeJSON(w, http.StatusUnauthorized, errorBody{Error: "unauthenticated"})
 				return
 			}
-			agent, err = f.agents.Authenticate(r.Context(), token)
+			credential = token
+		}
+		id, fingerprint, fingerprintOK := f.credentialFingerprint(credential)
+		if fingerprintOK && f.agentLim.exhaustedWithCredential(id, fingerprint) {
+			f.refundAddress(r)
+			writeRateLimited(w)
+			return
+		}
+		if f.clientCertHeader != "" {
+			agent, err = f.authByClientCert(r.Context(), credential)
+		} else {
+			agent, err = f.agents.Authenticate(r.Context(), credential)
 		}
 		if err != nil {
 			switch {
@@ -560,9 +626,9 @@ func (f *fleetRouter) authed(next http.HandlerFunc) http.HandlerFunc {
 			}
 			return
 		}
-		if !f.agentLim.allow(agent.ID.String()) {
-			w.Header().Set("Retry-After", "1")
-			writeJSON(w, http.StatusTooManyRequests, errorBody{Error: "rate_limited"})
+		f.refundAddress(r)
+		if !f.agentLim.allowAuthenticated(agent.ID.String(), fingerprint, fingerprintOK) {
+			writeRateLimited(w)
 			return
 		}
 		ctx := context.WithValue(r.Context(), agentKeyCtx, agent)
@@ -577,6 +643,32 @@ func (f *fleetRouter) authed(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r.WithContext(ctx))
 	}
+}
+
+// ipWindowKey is the context key of the window in which entry counted the request.
+type ipWindowKey struct{}
+
+// refundAddress takes back what entry counted for the address, for a request that authenticated.
+func (f *fleetRouter) refundAddress(r *http.Request) {
+	window, _ := r.Context().Value(ipWindowKey{}).(*rateWindow)
+	f.ipLim.refund(window)
+}
+
+// credentialFingerprint recognizes a previously authenticated credential only for early rejection.
+func (f *fleetRouter) credentialFingerprint(credential string) (string, [sha256.Size]byte, bool) {
+	if f.clientCertHeader != "" {
+		cert, err := forwardedFleetCertificate(credential)
+		if err != nil {
+			return "", [sha256.Size]byte{}, false
+		}
+		return cert.Subject.CommonName, sha256.Sum256(append([]byte("certificate\x00"), cert.Raw...)), true
+	}
+	kind, tenant, id, secret, ok := agenttoken.Parse(credential)
+	if !ok || kind != agenttoken.KindAgent || tenant == "" || id == "" {
+		return "", [sha256.Size]byte{}, false
+	}
+	encoded, _ := json.Marshal([]string{kind, tenant, id, secret})
+	return id, sha256.Sum256(encoded), true
 }
 
 func (f *fleetRouter) enrol(w http.ResponseWriter, r *http.Request) {
@@ -790,24 +882,25 @@ func (f *fleetRouter) result(w http.ResponseWriter, r *http.Request) {
 	agent, _ := agentFrom(r.Context())
 	id := shared.ID(r.PathValue("id"))
 	var req struct {
-		Status         string                            `json:"status"` // "succeeded" | "failed"
-		Reason         string                            `json:"reason"`
-		AttemptKey     string                            `json:"attempt_key"`
-		CommandDigest  string                            `json:"command_digest"`
-		ExecutionState fleetagent.ResponseExecutionState `json:"execution_state"`
-		ObservedRadius offensivepolicy.Radius            `json:"observed_radius"`
-		AffectedCount  int                               `json:"affected_count"`
-		AlreadyApplied bool                              `json:"already_applied"`
-		CompletedAt    time.Time                         `json:"completed_at"`
-		LeaseID        string                            `json:"lease_id"`
+		Status                     string                            `json:"status"` // "succeeded" | "failed" | observer-only "refused"
+		Reason                     string                            `json:"reason"`
+		AttemptKey                 string                            `json:"attempt_key"`
+		CommandDigest              string                            `json:"command_digest"`
+		ExecutionState             fleetagent.ResponseExecutionState `json:"execution_state"`
+		ObservedRadius             offensivepolicy.Radius            `json:"observed_radius"`
+		AffectedCount              int                               `json:"affected_count"`
+		AlreadyApplied             bool                              `json:"already_applied"`
+		ReplacementProcessEntityID shared.ID                         `json:"replacement_process_entity_id"`
+		CompletedAt                time.Time                         `json:"completed_at"`
+		LeaseID                    string                            `json:"lease_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, fleetBodyCap)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid result body"})
 		return
 	}
 	to := workorder.State(req.Status)
-	if to != workorder.StateSucceeded && to != workorder.StateFailed {
-		writeJSON(w, http.StatusBadRequest, errorBody{Error: "result status must be succeeded or failed"})
+	if to != workorder.StateSucceeded && to != workorder.StateFailed && to != workorder.StateRefused {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "result status must be succeeded, failed or observer refused"})
 		return
 	}
 	wo, err := f.work.GetByID(r.Context(), agent.TenantID, id)
@@ -817,6 +910,10 @@ func (f *fleetRouter) result(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, f.log, err)
+		return
+	}
+	if to == workorder.StateRefused && wo.ResponseObserve == nil {
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "refused result is only valid for observer work"})
 		return
 	}
 	if wo.ResponseCommand != nil {
@@ -836,7 +933,7 @@ func (f *fleetRouter) result(w http.ResponseWriter, r *http.Request) {
 		result := fleetagent.ResponseExecutionResult{
 			AttemptKey: req.AttemptKey, CommandDigest: req.CommandDigest, LeaseID: req.LeaseID,
 			State: req.ExecutionState, ObservedRadius: req.ObservedRadius, AffectedCount: req.AffectedCount,
-			AlreadyApplied: req.AlreadyApplied, CompletedAt: req.CompletedAt,
+			AlreadyApplied: req.AlreadyApplied, CompletedAt: req.CompletedAt, ReplacementProcessEntityID: req.ReplacementProcessEntityID,
 		}
 		if err := result.Validate(); err != nil {
 			writeJSON(w, http.StatusBadRequest, errorBody{Error: "invalid_response_execution_result"})
@@ -849,7 +946,7 @@ func (f *fleetRouter) result(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"state": string(to)})
 		return
 	} else if req.AttemptKey != "" || req.CommandDigest != "" || req.ExecutionState != "" || req.ObservedRadius != "" ||
-		req.AffectedCount != 0 || req.AlreadyApplied || !req.CompletedAt.IsZero() {
+		req.AffectedCount != 0 || req.AlreadyApplied || !req.ReplacementProcessEntityID.IsZero() || !req.CompletedAt.IsZero() {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "response result binding is only valid for response work"})
 		return
 	}
@@ -885,6 +982,11 @@ func (f *fleetRouter) clusterInventory(w http.ResponseWriter, r *http.Request) {
 		Provenance: agent.ID,
 	})
 	if err != nil {
+		writeError(w, f.log, err)
+		return
+	}
+	// An unchanged snapshot is still contact. Only credit it once the sync succeeds.
+	if err := f.agents.Heartbeat(r.Context(), agent, fleetagentuc.HeartbeatInput{}); err != nil {
 		writeError(w, f.log, err)
 		return
 	}
@@ -1067,21 +1169,30 @@ func (f *fleetRouter) applyTransition(w http.ResponseWriter, r *http.Request, ag
 	writeJSON(w, http.StatusOK, map[string]string{"state": string(to)})
 }
 
+func writeRateLimited(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeJSON(w, http.StatusTooManyRequests, errorBody{Error: "rate_limited"})
+}
+
 // keyedLimiter is a minimal fixed-window rate limiter keyed by an arbitrary string (agent id or
 // client IP) with an injectable clock. Its key map is bounded: when it grows past maxKeys, expired
 // windows are pruned so an untrusted key space (client IPs) cannot grow it without bound.
 type keyedLimiter struct {
-	mu      sync.Mutex
-	perMin  int
-	now     func() time.Time
-	windows map[string]*rateWindow
+	mu        sync.Mutex
+	perMin    int
+	now       func() time.Time
+	windows   map[string]*rateWindow
+	lastPrune time.Time
 }
 
 const limiterMaxKeys = 8192
 
 type rateWindow struct {
-	start time.Time
-	count int
+	start           time.Time
+	count           int
+	credentials     [2][sha256.Size]byte
+	credentialCount int
+	credentialNext  int
 }
 
 func newKeyedLimiter(perMin int, now func() time.Time) *keyedLimiter {
@@ -1091,23 +1202,94 @@ func newKeyedLimiter(perMin int, now func() time.Time) *keyedLimiter {
 	return &keyedLimiter{perMin: perMin, now: now, windows: map[string]*rateWindow{}}
 }
 
-func (l *keyedLimiter) allow(key string) bool {
+func (l *keyedLimiter) allow(key string) bool { return l.take(key) != nil }
+
+// take counts a request and returns the window that counted it, or nil when the limit is reached.
+func (l *keyedLimiter) take(key string) *rateWindow {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.takeLocked(key)
+}
+
+func (l *keyedLimiter) takeLocked(key string) *rateWindow {
 	t := l.now()
 	win, ok := l.windows[key]
 	if !ok || t.Sub(win.start) >= time.Minute {
-		if !ok && len(l.windows) >= limiterMaxKeys {
+		if !ok && len(l.windows) >= limiterMaxKeys && (l.lastPrune.IsZero() || t.Before(l.lastPrune) || t.Sub(l.lastPrune) >= time.Minute) {
 			l.pruneLocked(t)
+			l.lastPrune = t
 		}
-		l.windows[key] = &rateWindow{start: t, count: 1}
-		return true
+		win = &rateWindow{start: t, count: 1}
+		l.windows[key] = win
+		return win
 	}
 	if win.count >= l.perMin {
-		return false
+		return nil
 	}
 	win.count++
-	return true
+	return win
+}
+
+// allowAuthenticated binds a fingerprint only after successful authentication.
+func (l *keyedLimiter) allowAuthenticated(key string, fingerprint [sha256.Size]byte, valid bool) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	win := l.takeLocked(key)
+	allowed := win != nil
+	if !allowed {
+		win = l.windows[key]
+	}
+	if valid && win != nil {
+		found := false
+		for i := 0; i < win.credentialCount; i++ {
+			if win.credentials[i] == fingerprint {
+				found = true
+				break
+			}
+		}
+		if !found {
+			win.credentials[win.credentialNext] = fingerprint
+			win.credentialNext = (win.credentialNext + 1) % len(win.credentials)
+			if win.credentialCount < len(win.credentials) {
+				win.credentialCount++
+			}
+		}
+	}
+	return allowed
+}
+
+func (l *keyedLimiter) exhaustedWithCredential(key string, fingerprint [sha256.Size]byte) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	win, ok := l.windows[key]
+	// shortcut: a recently revoked credential may receive 429 until this window ends; upgrade with cross-instance revocation invalidation.
+	if !ok || win.count < l.perMin || l.now().Sub(win.start) >= time.Minute {
+		return false
+	}
+	for i := 0; i < win.credentialCount; i++ {
+		if win.credentials[i] == fingerprint {
+			return true
+		}
+	}
+	return false
+}
+
+// exhausted reports whether allow would refuse key now. It does not count a request.
+func (l *keyedLimiter) exhausted(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	win, ok := l.windows[key]
+	return ok && win.count >= l.perMin && l.now().Sub(win.start) < time.Minute
+}
+
+// refund takes back one request that take counted in win. A later window of the same key is not touched.
+func (l *keyedLimiter) refund(win *rateWindow) {
+	if win == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	win.count--
 }
 
 // pruneLocked drops windows whose fixed window has fully elapsed. Callers hold l.mu.

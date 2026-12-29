@@ -81,14 +81,8 @@ func NormalizeCapabilities(in []string) ([]string, error) {
 		if capability == "" {
 			continue
 		}
-		if !utf8.ValidString(capability) {
-			return nil, fmt.Errorf("%w: capability %q is not valid UTF-8", shared.ErrValidation, capability)
-		}
-		if len(capability) > MaxCapabilityLen {
-			return nil, fmt.Errorf("%w: capability %q is longer than %d bytes", shared.ErrValidation, capability, MaxCapabilityLen)
-		}
-		if strings.IndexFunc(capability, unicode.IsControl) >= 0 {
-			return nil, fmt.Errorf("%w: capability %q contains a control character", shared.ErrValidation, capability)
+		if err := validateCapability(capability); err != nil {
+			return nil, err
 		}
 		if _, exists := seen[capability]; exists {
 			continue
@@ -101,6 +95,43 @@ func NormalizeCapabilities(in []string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+func validateCapability(capability string) error {
+	if !utf8.ValidString(capability) {
+		return fmt.Errorf("%w: capability %q is not valid UTF-8", shared.ErrValidation, capability)
+	}
+	if len(capability) > MaxCapabilityLen {
+		return fmt.Errorf("%w: capability %q is longer than %d bytes", shared.ErrValidation, capability, MaxCapabilityLen)
+	}
+	if strings.IndexFunc(capability, unicode.IsControl) >= 0 {
+		return fmt.Errorf("%w: capability %q contains a control character", shared.ErrValidation, capability)
+	}
+	return nil
+}
+
+// canonicalCapabilities reports whether NormalizeCapabilities would return caps unchanged and without
+// error: between 1 and MaxCapabilities entries, each already trimmed, non-empty, valid UTF-8, at most
+// MaxCapabilityLen bytes and free of control characters, in strictly increasing byte order. It is
+// O(total bytes) and allocates nothing for canonical sets.
+func canonicalCapabilities(caps []string) bool {
+	if len(caps) == 0 || len(caps) > MaxCapabilities {
+		return false
+	}
+	prev := "" // the empty string sorts before every capability, which is never empty
+	for _, capability := range caps {
+		if capability == "" || len(capability) > MaxCapabilityLen || strings.TrimSpace(capability) != capability {
+			return false
+		}
+		if prev >= capability {
+			return false
+		}
+		prev = capability
+		if validateCapability(capability) != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func (s State) Validate() error {
@@ -124,6 +155,11 @@ func (s State) Validate() error {
 	}
 	if s.Audit.UpdatedAt.Before(s.Audit.CreatedAt) {
 		return fmt.Errorf("%w: desired state updated_at precedes created_at", shared.ErrValidation)
+	}
+	// A stored set is almost always already canonical. Checking that in place costs no allocation;
+	// any other input takes the normalizing path below, which produces the same errors as before.
+	if canonicalCapabilities(s.Capabilities) {
+		return nil
 	}
 	canonical, err := NormalizeCapabilities(s.Capabilities)
 	if err != nil {

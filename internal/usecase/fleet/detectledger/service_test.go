@@ -161,6 +161,10 @@ func (a *fakeAudit) RecordOnce(ctx context.Context, e ports.AuditEntry) error {
 	return a.Record(ctx, e)
 }
 
+func (a *fakeAudit) RecordFirstObservation(ctx context.Context, e ports.AuditEntry) error {
+	return a.RecordOnce(ctx, e)
+}
+
 // recordedOnce reports how many distinct audit lines carried the given deterministic key.
 func (a *fakeAudit) recordedOnce(key string) int {
 	a.mu.Lock()
@@ -339,6 +343,7 @@ func newHarness(t *testing.T, retention time.Duration) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	svc.SetEngagementOwnership(engagementOwners{})
 	return &harness{svc: svc, chain: chain, audit: audit, store: store, priv: priv, key: key}
 }
 
@@ -772,6 +777,7 @@ func TestIngestSealsOnceThroughRealEvidenceServiceAcrossProjectionCrash(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	svc.SetEngagementOwnership(engagementOwners{})
 
 	items := []IngestItem{{ID: "d1", Detection: mkDetection(t, "ps"), AssetID: "asset-1"}}
 	b := fleetagent.AgentBatch{AgentID: "agent:1", EngagementID: "eng-1", Sequence: 1, KeyID: key.KeyID, Detections: refsFor(t, items)}
@@ -817,6 +823,7 @@ func TestIngestNeverDoubleSealsAfterProjectionFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	svc.SetEngagementOwnership(engagementOwners{})
 
 	items := []IngestItem{{ID: "d1", Detection: mkDetection(t, "ps"), AssetID: "asset-1"}}
 	b := fleetagent.AgentBatch{AgentID: "agent:1", EngagementID: "eng-1", Sequence: 1, KeyID: key.KeyID, Detections: refsFor(t, items)}
@@ -867,6 +874,7 @@ func TestIngestSealsSameDetectionIDInDistinctEngagements(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	svc.SetEngagementOwnership(engagementOwners{})
 
 	items := []IngestItem{{ID: "d1", Detection: mkDetection(t, "ps"), AssetID: "asset-1"}}
 	for _, eng := range []shared.ID{"eng-1", "eng-2"} {
@@ -932,6 +940,7 @@ func TestIngestRefusesRevokedKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	svc.SetEngagementOwnership(engagementOwners{})
 	items := []IngestItem{{ID: "d1", Detection: mkDetection(t, "ps"), AssetID: "asset-1"}}
 	b := fleetagent.AgentBatch{AgentID: "agent:1", EngagementID: "eng-1", Sequence: 1, KeyID: key.KeyID, Detections: refsFor(t, items)}
 	b.Signature = fleetagent.SignBatch(priv, b)
@@ -965,6 +974,7 @@ func newV2HarnessWithAudit(t *testing.T, records ports.DetectionRecordStore, pro
 	if err != nil {
 		t.Fatal(err)
 	}
+	svc.SetEngagementOwnership(engagementOwners{})
 	return svc, key, priv, audit
 }
 
@@ -1061,10 +1071,15 @@ func TestIngestV2SuccessAuditFailureExactRetryRepairsOneLine(t *testing.T) {
 	svc, key, priv, audit := newV2HarnessWithAudit(t, records, provenance, telemetryResolver, chain, fixedClock{t: time.Unix(1000, 0)}, &seqIDs{}, 0)
 	batch, items := signedV2Batch(t, priv, key)
 	telemetryResolver.set(ports.TelemetryReferencesDurable)
-	audit.failAction = "detection.v2_batch_reconciled"
+	audit.failAction = "detection.v2_batch_acknowledged"
+	correlations, _ := recordCorrelations(svc)
 
-	if _, err := svc.IngestV2(tctx(), batch.AgentID, batch, items); err == nil {
-		t.Fatal("successful attributed persistence with failed audit must return an error")
+	var internal interface{ InternalOnly() }
+	if _, err := svc.IngestV2(tctx(), batch.AgentID, batch, items); !errors.As(err, &internal) {
+		t.Fatalf("acknowledgement audit failure = %v, want a retryable internal error", err)
+	}
+	if correlations()[batch.EngagementID] != batch.AgentID.String() {
+		t.Fatal("audit failure lost correlation of the completed detection")
 	}
 	state, found, err := provenance.Current(tctx(), batch.EngagementID, items[0].ID)
 	if err != nil || !found || state.Status != detectionprovenance.StatusComplete {
@@ -1079,7 +1094,7 @@ func TestIngestV2SuccessAuditFailureExactRetryRepairsOneLine(t *testing.T) {
 	if len(result.SealedRecords) != 0 || len(result.Skipped) != 1 {
 		t.Fatalf("attributed audit repair retry result=%+v, want one skipped record", result)
 	}
-	keyID := detectionBatchAuditKey("detection.v2_batch_reconciled", batch.AgentID, batch.EngagementID, batch.Sequence)
+	keyID := fmt.Sprintf("detection.v2_batch_acknowledged:%x", fleetagent.DetectionBatchManifestDigest(batch))
 	if got := audit.recordedOnce(keyID); got != 1 {
 		t.Fatalf("repaired attributed success audit lines=%d, want one", got)
 	}
@@ -1141,7 +1156,8 @@ func TestIngestV2MissingThenDelayedTelemetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.SealedRecords) != 0 || len(chain.kinds()) != 0 {
+	if !reflect.DeepEqual(result.PendingIDs, []shared.ID{items[0].ID}) || len(result.UnresolvedIDs) != 0 ||
+		len(result.SealedRecords)+len(result.Skipped) != 0 || len(chain.kinds()) != 0 {
 		t.Fatalf("missing telemetry must remain unsealed: %+v", result)
 	}
 	if exists, _ := records.HasDetection(tctx(), "eng-1", "d-v2"); exists {
@@ -1175,8 +1191,15 @@ func TestIngestV2ContradictoryTelemetryBreaksProvenance(t *testing.T) {
 	svc, key, priv := newV2Harness(t, records, provenance, telemetry, chain, fixedClock{t: time.Unix(1000, 0)}, &seqIDs{}, 0)
 	batch, items := signedV2Batch(t, priv, key)
 
-	if _, err := svc.IngestV2(tctx(), batch.AgentID, batch, items); err != nil {
-		t.Fatal(err)
+	for attempt := range 2 {
+		result, err := svc.IngestV2(tctx(), batch.AgentID, batch, items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(result.UnresolvedIDs, []shared.ID{items[0].ID}) || len(result.PendingIDs) != 0 ||
+			len(result.SealedRecords)+len(result.Skipped) != 0 {
+			t.Fatalf("attempt %d must report only unresolved attribution: %+v", attempt, result)
+		}
 	}
 	state, found, err := provenance.Current(tctx(), "eng-1", "d-v2")
 	if err != nil || !found || state.Status != detectionprovenance.StatusBroken {
@@ -1614,7 +1637,7 @@ func TestIngestCorrelationProgressExhaustionIsAudited(t *testing.T) {
 		t.Fatalf("correlator calls = %d, want budget %d", calls, correlationIterationBudget)
 	}
 	e, ok := h.audit.last[correlationExhaustedAuditName]
-	if !ok || e.Metadata["reason"] != "iteration_budget_exhausted" || e.Metadata["budget"] != fmt.Sprint(correlationIterationBudget) || e.Metadata["engagement"] != "eng-1" {
+	if !ok || e.Metadata["reason"] != "iteration_budget_exhausted" || e.Metadata["budget"] != fmt.Sprint(correlationIterationBudget) || e.Metadata["engagement"] != "eng-1" || e.Metadata["sealed"] != "1" {
 		t.Fatalf("progress exhaustion not auditable: %+v (actions %v)", e, h.audit.actions)
 	}
 }
@@ -1693,5 +1716,47 @@ func TestIngestWithoutCorrelatorIsUnchanged(t *testing.T) {
 	}
 	if res.CorrelationScheduled {
 		t.Fatalf("result = %+v", res)
+	}
+}
+
+// A repair pass can schedule correlation for many engagements at once. At most maxConcurrentCorrelations
+// of them run together, and every one still runs.
+func TestCorrelationRunsAreBoundedAcrossEngagements(t *testing.T) {
+	runs := newCorrelationRuns()
+	var mu sync.Mutex
+	running, peak, done := 0, 0, 0
+	release := make(chan struct{})
+	const engagements = 20
+	for i := range engagements {
+		runs.schedule(context.Background(), "system", 1, "t1", shared.ID(fmt.Sprintf("eng-%d", i)), func(context.Context, string, int) {
+			mu.Lock()
+			running++
+			peak = max(peak, running)
+			mu.Unlock()
+			<-release
+			mu.Lock()
+			running--
+			done++
+			mu.Unlock()
+		})
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		r := running
+		mu.Unlock()
+		if r == maxConcurrentCorrelations || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	runs.wait()
+	if peak != maxConcurrentCorrelations {
+		t.Fatalf("peak concurrent correlations = %d, want %d", peak, maxConcurrentCorrelations)
+	}
+	if done != engagements {
+		t.Fatalf("completed correlations = %d, want %d", done, engagements)
 	}
 }

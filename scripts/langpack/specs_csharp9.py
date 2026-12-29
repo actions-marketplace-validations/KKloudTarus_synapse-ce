@@ -1,16 +1,9 @@
 # C# language-pack rule specs, batch 9 (#189). Clean-room, line-detectable — ADO.NET provider SQLi sinks,
 # WCF security, weak KDF, hardcoded conn-string password, XAML/JS deserialization, getter-throws.
-CC = "commentOnlyLine"
+from pathlib import Path
+from runpy import run_path
 
-
-def r(**k):
-    k.setdefault("lang", "cs")
-    k.setdefault("owasp", "")
-    k.setdefault("effort", 15)
-    k.setdefault("tags", ["sast", "csharp"])
-    k.setdefault("cat_desc", k["desc"])
-    k.setdefault("skip", CC)
-    return k
+r = run_path(str(Path(__file__).with_name("csharp_rule_defaults.py")))["rule"]
 
 
 def sqli(provider, cls):
@@ -50,7 +43,7 @@ RULES = [
       re=r'SecurityMode\.None\b',
       nc='var b = new WSHttpBinding(SecurityMode.None);',
       c='var b = new WSHttpBinding(SecurityMode.Transport);'),
-    r(id="cs-wcf-exception-detail", type="vuln", qual="sec", sev="medium", cwe="CWE-209", owasp="A05:2021",
+    r(id="cs-wcf-exception-detail", type="vuln", qual="sec", sev="medium", cwe="CWE-209", owasp="A04:2021",
       title="WCF IncludeExceptionDetailInFaults enabled",
       desc="A service behavior sets IncludeExceptionDetailInFaults to true.",
       rationale="Returning exception details in faults leaks stack traces and internals to clients (CWE-209).",

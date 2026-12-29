@@ -862,6 +862,7 @@ definednetworking-token
 digitalocean-token
 discord-bot-token
 discord-webhook-url
+docker-registry-auth
 dockerfile-add-instead-of-copy
 dockerfile-add-remote-url
 dockerfile-apk-no-cache
@@ -1513,6 +1514,8 @@ java-xxe-transformer-factory
 java-xxe-xmlinput-factory
 java-xxe-xmlreaderfactory
 java-zip-slip
+jdbc-connection-string
+jdbc-oracle-connection-string
 jenkins-api-token
 jfrog-token
 js-a11y-anchor-href-hash
@@ -2596,6 +2599,7 @@ python-print-statement
 python-pty-spawn
 python-pytest-raises-broad
 python-queue-module-py2
+python-quoted-option-injection
 python-raise-literal
 python-raise-notimplemented
 python-range-start-zero
@@ -2968,6 +2972,7 @@ spring-actuator-exposure-wildcard
 spring-actuator-health-details-always
 spring-actuator-sensitive-endpoint-exposed
 spring-actuator-shutdown-enabled
+spring-datasource-password
 spring-h2-console-enabled
 sqlalchemy-raw-sql-dynamic
 square-token
@@ -2975,6 +2980,21 @@ ssrf-fetch-user-url
 stripe-restricted-key
 stripe-secret-key
 supabase-service-role-key
+swift-cleartext-url
+swift-commoncrypto-ecb
+swift-commoncrypto-weak-cipher
+swift-commoncrypto-weak-hash
+swift-cryptokit-insecure-hash
+swift-keychain-accessible-always
+swift-nspredicate-interpolation
+swift-process-shell-interpolation
+swift-sensitive-log
+swift-server-trust-credential
+swift-sql-interpolation
+swift-userdefaults-credential
+swift-webview-file-access
+swift-webview-js-interpolation
+swift-webview-script-bridge
 swift:actor-blocking-call
 swift:any-without-protocol
 swift:anyobject-cast
@@ -3122,6 +3142,8 @@ terraform-ecr-no-cmk
 terraform-ecr-no-scan
 terraform-efs-unencrypted
 terraform-eks-no-logging
+terraform-eks-partial-logging
+terraform-eks-public-cidr-open
 terraform-eks-public-endpoint
 terraform-elasticache-unencrypted
 terraform-encryption-disabled
@@ -3132,6 +3154,7 @@ terraform-iam-wildcard
 terraform-iam-wildcard-resource
 terraform-imdsv2-not-required
 terraform-instance-public-ip
+terraform-instance-volume-unencrypted
 terraform-kinesis-unencrypted
 terraform-kms-no-rotation
 terraform-lambda-no-dlq
@@ -3156,6 +3179,7 @@ terraform-remote-exec-provisioner
 terraform-s3-no-logging
 terraform-s3-no-versioning
 terraform-sg-no-description
+terraform-sg-rule-no-description
 terraform-sns-unencrypted
 terraform-sqs-no-dlq
 terraform-sqs-unencrypted

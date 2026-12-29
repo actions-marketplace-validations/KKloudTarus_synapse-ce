@@ -15,6 +15,7 @@ import (
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/consolelink"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/selfhosted"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 )
 
 const (
@@ -165,6 +166,16 @@ type Config struct {
 	// MaxWorkspaceBytes caps the total size of a prepared SCA workspace: the
 	// acquirer rejects a target whose files exceed it. <=0 keeps the 2 GiB default.
 	MaxWorkspaceBytes int64
+	// LocalScanRoots are the directories a local scan target or a local project source may sit
+	// under. Empty, the default, refuses every local target: the engagement scope is written by the
+	// tenant it contains, so it cannot keep a tenant off the server's own disk, and this list is the
+	// operator's floor under it. SYNAPSE_LOCAL_SCAN_ROOTS, comma-separated absolute paths.
+	LocalScanRoots []string
+	// AllowPrivateAcquisitionOrigins admits a git or container registry origin that resolves to
+	// RFC 1918, CGNAT or IPv6 unique local space. Default false, so a tenant cannot use the server to
+	// probe the operator's internal network. Loopback, link-local and cloud metadata addresses stay
+	// refused either way. SYNAPSE_ALLOW_PRIVATE_ACQUISITION_ORIGINS.
+	AllowPrivateAcquisitionOrigins bool
 	// ProjectUploadDir retains uploaded Project source archives for repeat analysis.
 	ProjectUploadDir string
 	// EngagementSourceDir is the durable operator-owned upload object root used
@@ -172,7 +183,10 @@ type Config struct {
 	EngagementSourceDir string
 	// ProjectSourceArtifactDir retains immutable, analysis-owned Code source snapshots.
 	// It must be operator-owned; source contents are never fetched again at read time.
-	ProjectSourceArtifactDir      string
+	ProjectSourceArtifactDir string
+	// ProjectSourceStore is where new captures are written: "local" (ProjectSourceArtifactDir) or
+	// "object" (the object store, under the project-source/ prefix). Captures in either are read back.
+	ProjectSourceStore            string
 	ProjectSourceRetention        time.Duration
 	ProjectAnalysisShortLivedKeep int
 	ProjectSourceMaxFileBytes     int64
@@ -183,6 +197,10 @@ type Config struct {
 	// monorepo, where the unretained part of the tree is scanned by no rule at all. 0 keeps the built-in
 	// default.
 	SASTSourceBudgetBytes int64
+	// SASTMaxFindings and SASTMaxFindingsPerFile are the pattern SAST analyzer's whole-report and per-file
+	// finding caps, each per finding class. 0 keeps the default; ValidateSASTFindingBudget bounds them.
+	SASTMaxFindings        int
+	SASTMaxFindingsPerFile int
 	// ProjectGitComparisonDepth bounds history fetched to resolve an immutable
 	// Code comparison base; comparison degrades gracefully when insufficient.
 	ProjectGitComparisonDepth int
@@ -200,8 +218,9 @@ type Config struct {
 	ReconMaxOutput   int
 	ReconConcurrency int
 	ReconQueueSize   int
-	// ReconAllowCapabilitySensitive permits capability-sensitive tools (naabu – raw
-	// sockets) to run. Default false: they stay behind the sandbox.
+	// ReconAllowCapabilitySensitive is the development override that lets a process run
+	// capability-sensitive tools (naabu, raw sockets) without a sandbox that enforces scoped
+	// egress. Default false. A dispatch-only API does not need it: the worker decides.
 	ReconAllowCapabilitySensitive bool
 	// EvidenceSigningSeed is the ed25519 seed (64 hex chars or base64 of 32 bytes)
 	// used to attest evidence chain heads (non-repudiation). Empty = an ephemeral
@@ -235,6 +254,9 @@ type Config struct {
 	DASTMaxPages     int
 	DASTMaxRequests  int
 	DASTMaxWallClock time.Duration
+	// DASTActiveEnabled opts a non-production process into the active DAST check suite
+	// (SYNAPSE_DAST_ACTIVE_ENABLED). Production ignores it.
+	DASTActiveEnabled bool
 	// VaultMasterKey is the AES-256 master key for the credential vault: 64 hex
 	// chars or base64 of 32 bytes. Empty = an ephemeral key (dev only; stored secrets do
 	// not survive restart). Required in production. Never logged.
@@ -447,6 +469,10 @@ type Config struct {
 	// bearer enrollment exchange. Both are mandatory and distinct for production fleet transport.
 	FleetClientCertHost string
 	FleetEnrollmentHost string
+	// SingletonOwner selects who runs the global periodic work the API used to run (#1559 section 4):
+	// "legacy" (default) keeps it in the API; "control" moves every singleton the control worker can
+	// run there. Promotion, detection and response reconciliation still run in the API under both.
+	SingletonOwner SingletonOwner
 	// LeaderElectionEnabled runs the fenced-lease leader elector (#406). Off by default. Postgres
 	// only (a single in-memory process is trivially the leader). Renewing < Term/2 is enforced.
 	LeaderElectionEnabled bool
@@ -455,12 +481,39 @@ type Config struct {
 	// LeaderTerm is the lease term; LeaderRenew is the renewal interval (must be < Term/2).
 	LeaderTerm  time.Duration
 	LeaderRenew time.Duration
+	// LeaderStopBound is how long a worker's singleton group has to stop once its lease is lost or one
+	// of its tasks fails (#1559 section 4). Renew, the one-second leadership poll, and this bound must
+	// fit inside the term, so the group has stopped before another instance can take the lease.
+	LeaderStopBound time.Duration
 	// WorkerConcurrency is the number of durable-queue claim loops in one synapse-worker process.
 	WorkerConcurrency int
+	// WorkerDrainTimeout (D) is how long a run in flight may continue after the worker stops claiming
+	// on SIGTERM. WorkerCleanupTimeout (C) bounds the wait for a cancelled run to stop. D + C must stay
+	// below WorkerStopTimeout minus WorkerStopMargin; WorkerStopTimeout is the stop timeout the shipped
+	// systemd unit and Helm chart give the process (#1559 section 5).
+	WorkerDrainTimeout   time.Duration
+	WorkerCleanupTimeout time.Duration
 	// WorkerProfile narrows synapse-worker composition and queue claims. "all" keeps the
 	// hardened scanner worker; "integrations" runs only provider polling jobs and needs no
 	// executable-tool sandbox.
 	WorkerProfile WorkerProfile
+	// WorkerLaunchGate is the execution launch gate mode (#1559 section 5): "enforce" refuses to claim
+	// when a launch check fails, "report" logs the failure and claims anyway. Empty selects enforce in
+	// production and report elsewhere; production refuses report.
+	WorkerLaunchGate string
+	// WorkerLaunchUnits are the systemd units the launch gate requires active before claiming.
+	WorkerLaunchUnits []string
+	// WorkerLaunchRequiredTools are absolute tool paths the launch gate requires present and, when
+	// pinned in SYNAPSE_TOOL_HASHES, matching their pin.
+	WorkerLaunchRequiredTools []string
+	// SandboxCheckBin is the synapse-sandbox-check helper the launch gate runs for exact conformance.
+	SandboxCheckBin string
+	// WorkerLaunchReadyFile, when set, is the file the worker writes once its launch gate passed and
+	// removes at start. The Helm startupProbe tests it. Empty writes nothing.
+	WorkerLaunchReadyFile string
+	// WorkerDBWaitTimeout bounds how long the worker retries its database setup at startup before it
+	// exits with the shared-dependency status (#1559 section 5).
+	WorkerDBWaitTimeout time.Duration
 	// VulnerabilitySchedulerEnabled dispatches due vulnerability-source syncs and recovers stale
 	// runs. Postgres deployments must also enable fenced leader election to prevent duplicate work.
 	VulnerabilitySchedulerEnabled      bool
@@ -501,8 +554,8 @@ type Config struct {
 	// not require the external-tool sandbox.
 	VulnerabilityInlineWorkerEnabled bool
 	// VulnerabilitySyncSchedulerInterval turns on the leader-gated cadence-driven sync scheduler when set
-	// above zero: every interval a single worker enqueues each enabled source whose last successful sync is
-	// older than its Cadence, and reclaims runs stranded past VulnerabilitySyncStaleAfter. Zero (the default)
+	// above zero. A single worker schedules from the last succeeded or partial sync, retries failures,
+	// and reclaims runs stranded past VulnerabilitySyncStaleAfter. Zero (the default)
 	// leaves syncing manual, so the corpus is only as fresh as the last explicit trigger. It has no effect
 	// unless SYNAPSE_VULNERABILITY_PROVIDER_SYNC_ENABLED is on.
 	VulnerabilitySyncSchedulerInterval time.Duration
@@ -528,6 +581,10 @@ type Config struct {
 	VulnerabilityResolvedOccurrenceRetention   time.Duration
 	VulnerabilityUnreferencedAdvisoryRetention time.Duration
 	VulnerabilityMaintenanceBatchSize          int
+	// TelemetryBatchRetention is how long an accepted raw batch event stays in telemetry_batch_events
+	// after the server received it. Zero turns retention off. An event that a detection provenance
+	// transition references is never expired.
+	TelemetryBatchRetention time.Duration
 	// SLAEnabled turns on durable risk-based remediation deadlines, versioned tenant policy, and
 	// human lifecycle APIs. Default false until an operator explicitly opts into the new schema/path.
 	SLAEnabled bool
@@ -684,27 +741,18 @@ type Config struct {
 	FleetCorrelationWindow time.Duration
 	// FleetCorrelationAllowedLateness controls how far the event-time watermark trails the newest detection.
 	FleetCorrelationAllowedLateness time.Duration
-	// FleetCorrelationMaxPerIncident caps how many detections one incident reflects individually before a
-	// storm is suppressed to a single note.
+	// FleetCorrelationMaxPerIncident caps how many candidate signals one incident reflects individually:
+	// the initial signal, detection signals and distinct detection-timeline event pairs share one count.
+	// Beyond it, assignments are recorded as suppressed and summarized per affected incident and page.
 	FleetCorrelationMaxPerIncident              int
 	FleetCorrelationPageSize                    int
 	FleetCorrelationMaxActiveSessions           int
 	FleetCorrelationMaxTimelineRefsPerDetection int
 	FleetCorrelationMaxTimelineRefsPerPage      int
-	// AlertWebhookURL, when set, enables operator alerting: every incident correlation opens (and any
-	// other alert-producing event) is posted as signed JSON to this URL. Empty disables alerting.
-	AlertWebhookURL string
-	// AlertWebhookSecret signs each webhook body (HMAC-SHA256 over "<timestamp>.<body>", header
-	// X-Synapse-Signature). Optional; at least 16 bytes when set.
-	AlertWebhookSecret string
-	// AlertMinSeverity is the inclusive severity floor an alert must reach to be delivered.
-	AlertMinSeverity string
-	// AlertWebhookAllowPrivate lets the webhook client dial private and link-local addresses (an
-	// in-network receiver). Off by default; the SSRF guard otherwise refuses them.
-	AlertWebhookAllowPrivate bool
-	// AlertWebhookAllowUnsigned opts into UNSIGNED alert delivery when no secret is set. Default false:
-	// a configured webhook requires a signing secret so a receiver can trust the alert is genuine.
-	AlertWebhookAllowUnsigned bool
+	// RemovedAlertWebhookSet reports whether SYNAPSE_ALERT_WEBHOOK_URL is still set. The legacy
+	// deployment-wide incident webhook was removed in 0.6.0 (#1792); ValidateRemovedSettings refuses
+	// startup while it is set. Only the presence is kept: the URL can embed a credential.
+	RemovedAlertWebhookSet bool
 
 	// JSReachabilityEnabled turns on deterministic Tier-1 JavaScript/TypeScript import-reachability: a
 	// declared npm dependency that first-party source never imports becomes not_reachable, which the
@@ -861,10 +909,18 @@ type Config struct {
 	MCPToken        string
 	MCPAddr         string
 	MCPEngagementID string
+
+	// malformedSettings lists typed variables Load found set to a value it could not parse, in read
+	// order; ValidateSettingSyntax reports them.
+	malformedSettings []malformedSetting
 }
 
 // Load reads configuration from environment variables with sane defaults.
 func Load() Config {
+	// Every typed read below goes through env, which records a set value that does not parse so
+	// ValidateSettingSyntax can refuse to start on it. These names shadow the package helpers on purpose.
+	env := &envReader{}
+	getbool, getduration, getint, getint64 := env.boolean, env.duration, env.integer, env.integer64
 	maxReauth := getint("SYNAPSE_DAST_MAX_REAUTH", 2)
 	ratePerSec := getint("SYNAPSE_DAST_RATE_PER_SEC", 5)
 	concurrency := getint("SYNAPSE_DAST_CONCURRENCY", 4)
@@ -884,7 +940,15 @@ func Load() Config {
 	if completionTimeout <= 0 {
 		completionTimeout = time.Minute
 	}
-	return Config{
+	// A stock agent cites up to 64 references for one detection. A lower limit per page also lowers this default,
+	// so a deployment that sets only that limit still starts.
+	timelineRefsPerPage := getint("SYNAPSE_FLEET_CORRELATION_MAX_TIMELINE_REFS_PER_PAGE", 500)
+	timelineRefsPerDetection := 64
+	if timelineRefsPerPage > 0 {
+		timelineRefsPerDetection = min(timelineRefsPerDetection, timelineRefsPerPage)
+	}
+	timelineRefsPerDetection = getint("SYNAPSE_FLEET_CORRELATION_MAX_TIMELINE_REFS_PER_DETECTION", timelineRefsPerDetection)
+	cfg := Config{
 		HTTPAddr:                         getenv("SYNAPSE_HTTP_ADDR", ":8080"),
 		MetricsEnabled:                   getbool("SYNAPSE_METRICS_ENABLED", false),
 		MetricsAddr:                      getenv("SYNAPSE_METRICS_ADDR", "127.0.0.1:9090"),
@@ -934,29 +998,34 @@ func Load() Config {
 		// Grype/Trivy/OSV-Scanner – a higher floor silently hides detected vulns and reads as
 		// "missing vulns". Prioritization is done by risk priority (KEV→EPSS×CVSS), not by
 		// dropping findings; raise this floor explicitly to trim a report's actionable set.
-		FindingMinSeverity:            getenv("SYNAPSE_FINDING_MIN_SEVERITY", "info"),
-		IgnoreUnfixed:                 getbool("SYNAPSE_IGNORE_UNFIXED", false),
-		Offline:                       getbool("SYNAPSE_OFFLINE", false),
-		MaxWorkspaceBytes:             getint64("SYNAPSE_MAX_WORKSPACE_BYTES", 2<<30),
-		ProjectUploadDir:              getenv("SYNAPSE_PROJECT_UPLOAD_DIR", "data/project-uploads"),
-		EngagementSourceDir:           engagementSourceDir(),
-		ProjectSourceArtifactDir:      projectSourceArtifactDir(),
-		ProjectSourceRetention:        getduration("SYNAPSE_PROJECT_SOURCE_RETENTION", 90*24*time.Hour),
-		ProjectAnalysisShortLivedKeep: getint("SYNAPSE_PROJECT_ANALYSIS_SHORTLIVED_KEEP", 20),
-		ProjectSourceMaxFileBytes:     getint64("SYNAPSE_PROJECT_SOURCE_MAX_FILE_BYTES", 2<<20),
-		ProjectSourceMaxFiles:         getint("SYNAPSE_PROJECT_SOURCE_MAX_FILES", 10_000),
-		ProjectSourceMaxBytes:         getint64("SYNAPSE_PROJECT_SOURCE_MAX_BYTES", 500<<20),
-		SASTSourceBudgetBytes:         getint64("SYNAPSE_SAST_SOURCE_BUDGET_BYTES", 0),
-		ProjectGitComparisonDepth:     getint("SYNAPSE_PROJECT_GIT_COMPARISON_DEPTH", 256),
-		BlobEndpoint:                  getenv("SYNAPSE_BLOB_ENDPOINT", ""),
-		BlobAccessKey:                 getenv("SYNAPSE_BLOB_ACCESS_KEY", ""),
-		BlobSecretKey:                 getenv("SYNAPSE_BLOB_SECRET_KEY", ""),
-		BlobBucket:                    getenv("SYNAPSE_BLOB_BUCKET", "synapse-evidence"),
-		BlobUseSSL:                    getbool("SYNAPSE_BLOB_USE_SSL", false),
-		ReconTimeout:                  getduration("SYNAPSE_RECON_TIMEOUT", 3*time.Minute),
-		ReconMaxOutput:                getint("SYNAPSE_RECON_MAX_OUTPUT", 8<<20),
-		ReconConcurrency:              getint("SYNAPSE_RECON_CONCURRENCY", 3),
-		ReconQueueSize:                getint("SYNAPSE_RECON_QUEUE", 64),
+		FindingMinSeverity:             getenv("SYNAPSE_FINDING_MIN_SEVERITY", "info"),
+		IgnoreUnfixed:                  getbool("SYNAPSE_IGNORE_UNFIXED", false),
+		Offline:                        getbool("SYNAPSE_OFFLINE", false),
+		MaxWorkspaceBytes:              getint64("SYNAPSE_MAX_WORKSPACE_BYTES", 2<<30),
+		LocalScanRoots:                 splitList(getenv("SYNAPSE_LOCAL_SCAN_ROOTS", "")),
+		AllowPrivateAcquisitionOrigins: getbool("SYNAPSE_ALLOW_PRIVATE_ACQUISITION_ORIGINS", false),
+		ProjectUploadDir:               getenv("SYNAPSE_PROJECT_UPLOAD_DIR", "data/project-uploads"),
+		EngagementSourceDir:            engagementSourceDir(),
+		ProjectSourceArtifactDir:       projectSourceArtifactDir(),
+		ProjectSourceStore:             normalizeEnv(getenv("SYNAPSE_PROJECT_SOURCE_STORE", ProjectSourceStoreLocal)),
+		ProjectSourceRetention:         getduration("SYNAPSE_PROJECT_SOURCE_RETENTION", 90*24*time.Hour),
+		ProjectAnalysisShortLivedKeep:  getint("SYNAPSE_PROJECT_ANALYSIS_SHORTLIVED_KEEP", 20),
+		ProjectSourceMaxFileBytes:      getint64("SYNAPSE_PROJECT_SOURCE_MAX_FILE_BYTES", 2<<20),
+		ProjectSourceMaxFiles:          getint("SYNAPSE_PROJECT_SOURCE_MAX_FILES", 10_000),
+		ProjectSourceMaxBytes:          getint64("SYNAPSE_PROJECT_SOURCE_MAX_BYTES", 500<<20),
+		SASTSourceBudgetBytes:          getint64("SYNAPSE_SAST_SOURCE_BUDGET_BYTES", 0),
+		SASTMaxFindings:                getint("SYNAPSE_SAST_MAX_FINDINGS", ports.DefaultSASTMaxFindings),
+		SASTMaxFindingsPerFile:         getint("SYNAPSE_SAST_MAX_FINDINGS_PER_FILE", ports.DefaultSASTMaxFindingsPerFile),
+		ProjectGitComparisonDepth:      getint("SYNAPSE_PROJECT_GIT_COMPARISON_DEPTH", 256),
+		BlobEndpoint:                   getenv("SYNAPSE_BLOB_ENDPOINT", ""),
+		BlobAccessKey:                  getenv("SYNAPSE_BLOB_ACCESS_KEY", ""),
+		BlobSecretKey:                  getenv("SYNAPSE_BLOB_SECRET_KEY", ""),
+		BlobBucket:                     getenv("SYNAPSE_BLOB_BUCKET", "synapse-evidence"),
+		BlobUseSSL:                     getbool("SYNAPSE_BLOB_USE_SSL", false),
+		ReconTimeout:                   getduration("SYNAPSE_RECON_TIMEOUT", 3*time.Minute),
+		ReconMaxOutput:                 getint("SYNAPSE_RECON_MAX_OUTPUT", 8<<20),
+		ReconConcurrency:               getint("SYNAPSE_RECON_CONCURRENCY", 3),
+		ReconQueueSize:                 getint("SYNAPSE_RECON_QUEUE", 64),
 
 		ReconAllowCapabilitySensitive: getbool("SYNAPSE_RECON_ALLOW_CAPABILITY_SENSITIVE", false),
 
@@ -968,6 +1037,7 @@ func Load() Config {
 		SandboxMemMax:                int64(getint("SYNAPSE_SANDBOX_MEM_MAX", 512<<20)),
 		SandboxPidsMax:               getint("SYNAPSE_SANDBOX_PIDS_MAX", 256),
 		DASTHelperBin:                getenv("SYNAPSE_DAST_HELPER_BIN", "synapse-dast-helper"),
+		DASTActiveEnabled:            getbool("SYNAPSE_DAST_ACTIVE_ENABLED", false),
 		DASTMaxReauth:                maxReauth,
 		DASTRatePerSec:               ratePerSec,
 		DASTConcurrency:              concurrency,
@@ -1039,8 +1109,8 @@ func Load() Config {
 		FleetCorrelationMaxPerIncident:    getint("SYNAPSE_FLEET_CORRELATION_MAX_PER_INCIDENT", 100),
 		FleetCorrelationPageSize:          getint("SYNAPSE_FLEET_CORRELATION_PAGE_SIZE", 100),
 		FleetCorrelationMaxActiveSessions: getint("SYNAPSE_FLEET_CORRELATION_MAX_ACTIVE_SESSIONS", 500),
-		FleetCorrelationMaxTimelineRefsPerDetection: getint("SYNAPSE_FLEET_CORRELATION_MAX_TIMELINE_REFS_PER_DETECTION", 32),
-		FleetCorrelationMaxTimelineRefsPerPage:      getint("SYNAPSE_FLEET_CORRELATION_MAX_TIMELINE_REFS_PER_PAGE", 500),
+		FleetCorrelationMaxTimelineRefsPerDetection: timelineRefsPerDetection,
+		FleetCorrelationMaxTimelineRefsPerPage:      timelineRefsPerPage,
 		JSReachabilityEnabled:                       getbool("SYNAPSE_JSREACH_ENABLED", true),
 		JSSymbolReachabilityEnabled:                 getbool("SYNAPSE_JSREACH_TIER2_ENABLED", false),
 		JSInterprocSuppressionEnabled:               getbool("SYNAPSE_JSREACH_INTERPROC_TIER2_ENABLED", false),
@@ -1079,9 +1149,19 @@ func Load() Config {
 		LeaderElectionEnabled:                       getbool("SYNAPSE_LEADER_ENABLED", false),
 		LeaderResource:                              getenv("SYNAPSE_LEADER_RESOURCE", "scheduler"),
 		LeaderTerm:                                  getduration("SYNAPSE_LEADER_TERM", 15*time.Second),
-		LeaderRenew:                                 getduration("SYNAPSE_LEADER_RENEW", 5*time.Second),
+		LeaderRenew:                                 getduration("SYNAPSE_LEADER_RENEW", 3*time.Second),
+		LeaderStopBound:                             getduration("SYNAPSE_LEADER_STOP_BOUND", 5*time.Second),
 		WorkerConcurrency:                           getint("SYNAPSE_WORKER_CONCURRENCY", defaultWorkerConcurrency),
+		WorkerDrainTimeout:                          getduration("SYNAPSE_WORKER_DRAIN_TIMEOUT", DefaultWorkerDrainTimeout),
+		WorkerCleanupTimeout:                        getduration("SYNAPSE_WORKER_CLEANUP_TIMEOUT", DefaultWorkerCleanupTimeout),
 		WorkerProfile:                               WorkerProfile(normalizeEnv(getenv("SYNAPSE_WORKER_PROFILE", string(WorkerProfileAll)))),
+		WorkerLaunchGate:                            normalizeEnv(getenv("SYNAPSE_WORKER_LAUNCH_GATE", "")),
+		WorkerLaunchUnits:                           splitList(getenv("SYNAPSE_WORKER_LAUNCH_UNITS", "")),
+		WorkerLaunchRequiredTools:                   splitList(getenv("SYNAPSE_WORKER_LAUNCH_REQUIRED_TOOLS", "")),
+		SandboxCheckBin:                             getenv("SYNAPSE_SANDBOX_CHECK_BIN", DefaultSandboxCheckBin),
+		WorkerLaunchReadyFile:                       getenv("SYNAPSE_WORKER_LAUNCH_READY_FILE", ""),
+		WorkerDBWaitTimeout:                         getduration("SYNAPSE_WORKER_DB_WAIT_TIMEOUT", DefaultWorkerDBWaitTimeout),
+		SingletonOwner:                              SingletonOwner(normalizeEnv(getenv("SYNAPSE_SINGLETON_OWNER", string(SingletonOwnerLegacy)))),
 		VulnerabilitySchedulerEnabled:               getbool("SYNAPSE_VULNERABILITY_SCHEDULER_ENABLED", false),
 		VulnerabilitySchedulerPollInterval:          getduration("SYNAPSE_VULNERABILITY_SCHEDULER_POLL", time.Minute),
 		VulnerabilitySchedulerStaleAfter:            getduration("SYNAPSE_VULNERABILITY_SCHEDULER_STALE_AFTER", 30*time.Minute),
@@ -1116,6 +1196,7 @@ func Load() Config {
 		VulnerabilityResolvedOccurrenceRetention:    getduration("SYNAPSE_VULNERABILITY_RESOLVED_OCCURRENCE_RETENTION", 90*24*time.Hour),
 		VulnerabilityUnreferencedAdvisoryRetention:  getduration("SYNAPSE_VULNERABILITY_UNREFERENCED_ADVISORY_RETENTION", 30*24*time.Hour),
 		VulnerabilityMaintenanceBatchSize:           getint("SYNAPSE_VULNERABILITY_MAINTENANCE_BATCH_SIZE", 1000),
+		TelemetryBatchRetention:                     getduration("SYNAPSE_TELEMETRY_BATCH_RETENTION", DefaultTelemetryBatchRetention),
 		SLAEnabled:                                  getbool("SYNAPSE_SLA_ENABLED", false),
 		GovulncheckBin:                              getenv("SYNAPSE_GOVULNCHECK_BIN", "govulncheck"),
 		ReachabilityBuilder:                         normalizeEnv(getenv("SYNAPSE_REACHABILITY_BUILDER", "owned")),
@@ -1168,11 +1249,7 @@ func Load() Config {
 		FPTriageParseFailBaseBPS:                    boundedNonNegative(getint("SYNAPSE_FP_TRIAGE_PARSE_FAILURE_BASELINE_BPS", 200), 10000),
 		FPTriageAlertDeltaBPS:                       boundedNonNegative(getint("SYNAPSE_FP_TRIAGE_ALERT_DEVIATION_BPS", 1000), 10000),
 		FPTriageIndependence:                        normalizeFPTriageIndependence(getenv("SYNAPSE_FP_TRIAGE_INDEPENDENCE", "model_family")),
-		AlertWebhookURL:                             getenv("SYNAPSE_ALERT_WEBHOOK_URL", ""),
-		AlertWebhookSecret:                          getenv("SYNAPSE_ALERT_WEBHOOK_SECRET", ""),
-		AlertMinSeverity:                            getenv("SYNAPSE_ALERT_MIN_SEVERITY", "medium"),
-		AlertWebhookAllowPrivate:                    getbool("SYNAPSE_ALERT_WEBHOOK_ALLOW_PRIVATE", false),
-		AlertWebhookAllowUnsigned:                   getbool("SYNAPSE_ALERT_WEBHOOK_ALLOW_UNSIGNED", false),
+		RemovedAlertWebhookSet:                      strings.TrimSpace(os.Getenv("SYNAPSE_ALERT_WEBHOOK_URL")) != "",
 		VulnerabilitySourceAllowPrivateNetwork:      getbool("SYNAPSE_VULNERABILITY_SOURCE_ALLOW_PRIVATE_NETWORK", false),
 		AssessmentCycleAPIEnabled:                   getbool("SYNAPSE_ASSESSMENT_CYCLE_API_ENABLED", false),
 		AssessmentCycleDualWriteEnabled:             getbool("SYNAPSE_ASSESSMENT_CYCLE_DUAL_WRITE_ENABLED", false),
@@ -1236,6 +1313,10 @@ func Load() Config {
 		NotificationChannelPauseThreshold: getint("SYNAPSE_NOTIFICATION_CHANNEL_PAUSE_THRESHOLD", 5),
 		NotificationSLABreachMaxReminders: getint("SYNAPSE_NOTIFICATION_SLA_BREACH_MAX_REMINDERS", 4),
 	}
+	// JVMTier2PointsToEnabled reads this variable lazily; reading it here reports a malformed value at startup.
+	getbool(jvmTier2PointsToEnv, false)
+	cfg.malformedSettings = env.malformed
+	return cfg
 }
 
 // splitList parses a comma-separated env value into a trimmed, non-empty list ("" → nil).
@@ -1343,6 +1424,12 @@ func boundedNonNegative(value, max int) int {
 	return value
 }
 
+// DASTActiveChecksAllowed reports whether a process may compose the active DAST check suite.
+// It needs the explicit SYNAPSE_DAST_ACTIVE_ENABLED opt-in. ADR 0008 refuses DAST execution in
+// production until it has an authoritative aggregate and an independent egress-policy branch, so a
+// production environment refuses the suite even when the opt-in is set.
+func (c Config) DASTActiveChecksAllowed() bool { return c.DASTActiveEnabled && !c.IsProduction() }
+
 // IsProduction reports whether this is a production-grade deployment, in which the
 // security gates (credential-vault master key, evidence/audit chain-head signing,
 // sandbox requirement) MUST fail closed. It is the single authority for that decision –
@@ -1361,6 +1448,78 @@ func (c Config) IsProduction() bool {
 	default: // production, prod, staging, or any unrecognized/misspelled value → fail closed
 		return true
 	}
+}
+
+// LeaderPoll is how often a singleton supervisor reads its leadership view.
+const LeaderPoll = time.Second
+
+// LeaderClockSkew is the clock difference between hosts that the lease tolerates. A leader judges its
+// lease by its own clock and a challenger judges expiry by its clock, so the leader stops this much
+// earlier than its own clock alone would require.
+const LeaderClockSkew = 2 * time.Second
+
+// OwnerWaitInterval is how often a singleton owner checks the other owner's leases (#1559 section 4). A
+// standby takes a resigned or expired lease within the clock skew, one renew interval and two acquires,
+// each bounded by the renew interval: at most LeaderClockSkew plus three renew intervals. The wait opens
+// only after two consecutive free checks, so the interval is one lease term, raised to exceed that gap
+// when the renew interval is long. A term left unset counts as the 15s default; a renew interval left unset
+// (no elector to take a lease over) leaves the term.
+func (c Config) OwnerWaitInterval() time.Duration {
+	term := c.LeaderTerm
+	if term <= 0 {
+		term = 15 * time.Second
+	}
+	if c.LeaderRenew <= 0 {
+		return term
+	}
+	if gap := LeaderClockSkew + 3*c.LeaderRenew; gap >= term {
+		return gap + LeaderPoll
+	}
+	return term
+}
+
+// LeaderSafetyMargin is how long before its lease, as last renewed, expires that a leader stops
+// reporting leadership: one poll, the stop bound, and the tolerated clock skew.
+func (c Config) LeaderSafetyMargin() time.Duration {
+	return LeaderPoll + c.LeaderStopBound + LeaderClockSkew
+}
+
+// ValidateLeaderStopBound requires a positive stop bound whose safety margin leaves room for a renewal
+// and one retry: a leader stops reporting leadership the margin before its last renewal expires, and a
+// failed renewal is retried after a fifth of the renew interval. A single transient failure therefore
+// keeps the group running only while renew, that retry, and the margin are shorter than the term.
+// SASTFindingBudget is the configured finding cap of the pattern SAST analyzer. A zero field keeps its
+// default, as SYNAPSE_SAST_SOURCE_BUDGET_BYTES=0 does, so a Config built without Load still scans.
+func (c Config) SASTFindingBudget() ports.SASTFindingBudget {
+	b := ports.DefaultSASTFindingBudget()
+	if c.SASTMaxFindings != 0 {
+		b.Total = c.SASTMaxFindings
+	}
+	if c.SASTMaxFindingsPerFile != 0 {
+		b.PerFile = c.SASTMaxFindingsPerFile
+	}
+	return b
+}
+
+// ValidateSASTFindingBudget refuses a finding cap outside 1 <= per-file <= whole-report <= the hard bound.
+// The cap also stops the rules once the report is full, so an unbounded value would make every remaining
+// file match every rule; a zero value would report nothing and read as clean.
+func (c Config) ValidateSASTFindingBudget() error {
+	if err := c.SASTFindingBudget().Validate(); err != nil {
+		return fmt.Errorf("SYNAPSE_SAST_MAX_FINDINGS / SYNAPSE_SAST_MAX_FINDINGS_PER_FILE: %w", err)
+	}
+	return nil
+}
+
+func (c Config) ValidateLeaderStopBound() error {
+	if c.LeaderStopBound <= 0 {
+		return fmt.Errorf("SYNAPSE_LEADER_STOP_BOUND must be positive")
+	}
+	if c.LeaderRenew+c.LeaderRenew/5+c.LeaderSafetyMargin() >= c.LeaderTerm {
+		return fmt.Errorf("SYNAPSE_LEADER_RENEW (%s) + one retry (%s) + 1s poll + SYNAPSE_LEADER_STOP_BOUND (%s) + %s clock skew must be less than SYNAPSE_LEADER_TERM (%s)",
+			c.LeaderRenew, c.LeaderRenew/5, c.LeaderStopBound, LeaderClockSkew, c.LeaderTerm)
+	}
+	return nil
 }
 
 // ValidateFleetTransportPosture rejects a production fleet transport that shares its client-certificate
@@ -1435,6 +1594,28 @@ func (c Config) ValidateVulnerabilityMaintenance() error {
 	return nil
 }
 
+// DefaultTelemetryBatchRetention keeps accepted raw batch events for 30 days after receipt.
+const DefaultTelemetryBatchRetention = 30 * 24 * time.Hour
+
+// MinTelemetryBatchRetention is the shortest accepted retention. An agent ships a detection and the
+// telemetry it cites on separate paths, and a detection can arrive after its events; a shorter window
+// could expire those events before the detection's provenance transition protects them.
+const MinTelemetryBatchRetention = 24 * time.Hour
+
+// ValidateTelemetryBatchRetention rejects a negative retention and one shorter than a day. Zero turns
+// retention off. A value that is not a Go duration is reported by ValidateSettingSyntax, because Load
+// reads this variable through the shared typed reader like every other duration. The error never
+// repeats the configured value.
+func (c Config) ValidateTelemetryBatchRetention() error {
+	if c.TelemetryBatchRetention < 0 {
+		return errors.New("SYNAPSE_TELEMETRY_BATCH_RETENTION must not be negative")
+	}
+	if c.TelemetryBatchRetention > 0 && c.TelemetryBatchRetention < MinTelemetryBatchRetention {
+		return fmt.Errorf("SYNAPSE_TELEMETRY_BATCH_RETENTION must be 0 (off) or at least %s", MinTelemetryBatchRetention)
+	}
+	return nil
+}
+
 // ValidateSandboxPosture rejects a production configuration that would execute tools without containment.
 func (c Config) ValidateSandboxPosture() error {
 	if c.IsProduction() && !c.SandboxEnabled {
@@ -1469,6 +1650,84 @@ const (
 	ProcessRoleCLI    ProcessRole = "cli"
 )
 
+// ControlMaintenanceResource is the lease the control worker's singletons run under (#1559 section 4).
+// Under SYNAPSE_SINGLETON_OWNER=control it is a different lease, so holding it proves the worker runs the
+// singletons it took over from the API: the API watches that one, and a control worker still configured
+// for legacy cannot satisfy the watch.
+func (c Config) ControlMaintenanceResource() string {
+	if c.SingletonOwner == SingletonOwnerControl {
+		return c.ControlOwnerResource()
+	}
+	return c.LeaderResource + "-worker-control-maintenance"
+}
+
+// ControlOwnerResource is the lease a control worker holds under SYNAPSE_SINGLETON_OWNER=control, whatever
+// this process's own owner is. A legacy owner waits until it is free before it starts its singletons, so a
+// rollback from control to legacy never runs them under two owners at once.
+func (c Config) ControlOwnerResource() string {
+	return c.LeaderResource + "-worker-control-owner"
+}
+
+// SingletonOwner names the owner of the global periodic work that predates the control tier.
+type SingletonOwner string
+
+const (
+	// SingletonOwnerLegacy keeps that work where it ran before #1559: in every API replica.
+	SingletonOwnerLegacy SingletonOwner = "legacy"
+	// SingletonOwnerControl moves it to the control worker's leader.
+	SingletonOwnerControl SingletonOwner = "control"
+)
+
+// ValidateSingletonOwner refuses an unknown owner and, with the control owner, the legacy owners that
+// would run the same work a second time: the API's own vulnerability scheduler, and the all,
+// integrations, lifecycle and notifications worker profiles, which a cutover stops before it enables
+// control (the control profile composes their singletons too).
+func (c Config) ValidateSingletonOwner(role ProcessRole) error {
+	switch c.SingletonOwner {
+	case SingletonOwnerLegacy:
+		return nil
+	case SingletonOwnerControl:
+	default:
+		return fmt.Errorf("SYNAPSE_SINGLETON_OWNER must be %q or %q (got %q)", SingletonOwnerLegacy, SingletonOwnerControl, c.SingletonOwner)
+	}
+	// The control owner is a leader elected over PostgreSQL; the API watches its lease, and the approval
+	// sweeper it takes over must enforce a real window.
+	if strings.TrimSpace(c.DBDSN) == "" {
+		return errors.New("SYNAPSE_SINGLETON_OWNER=control requires PostgreSQL (SYNAPSE_DB_DSN): the control worker runs only against it")
+	}
+	if !c.LeaderElectionEnabled {
+		return errors.New("SYNAPSE_SINGLETON_OWNER=control requires SYNAPSE_LEADER_ENABLED=true on the API and the workers")
+	}
+	if c.AgentApprovalTimeout <= 0 {
+		return errors.New("SYNAPSE_SINGLETON_OWNER=control requires a positive SYNAPSE_AGENT_APPROVAL_TIMEOUT, the same on the API and the workers")
+	}
+	// The API no longer builds an elector under control, which used to reject a bad term; its lease watch
+	// and the control worker's elector both run on these values.
+	if c.LeaderTerm <= 0 || c.LeaderRenew <= 0 || c.LeaderRenew >= c.LeaderTerm/2 {
+		return fmt.Errorf("SYNAPSE_SINGLETON_OWNER=control requires 0 < SYNAPSE_LEADER_RENEW < SYNAPSE_LEADER_TERM/2 (term=%s renew=%s)", c.LeaderTerm, c.LeaderRenew)
+	}
+	if role == ProcessRoleAPI && c.VulnerabilitySchedulerEnabled {
+		return errors.New("SYNAPSE_SINGLETON_OWNER=control moves the vulnerability scheduler to the control worker; unset SYNAPSE_VULNERABILITY_SCHEDULER_ENABLED on the API and set SYNAPSE_VULNERABILITY_SYNC_SCHEDULER_INTERVAL on the worker")
+	}
+	if role == ProcessRoleWorker {
+		switch c.WorkerProfile {
+		case WorkerProfileAll, WorkerProfileIntegrations, WorkerProfileLifecycle, WorkerProfileNotifications:
+			return fmt.Errorf("SYNAPSE_SINGLETON_OWNER=control requires the control and execution worker profiles; SYNAPSE_WORKER_PROFILE=%s is a legacy owner of the same singletons", c.WorkerProfile)
+		}
+		// The control worker replays live halts and re-dispatches live attempts as signed fleet commands,
+		// so it needs the API's dispatch settings and both keys. It needs no halt-writer identity.
+		if c.WorkerProfile == WorkerProfileControl && c.ResponseExecutionEnabled {
+			if err := c.ValidateResponseExecutionDispatch(); err != nil {
+				return fmt.Errorf("SYNAPSE_SINGLETON_OWNER=control runs response reconciliation in the control worker: %w", err)
+			}
+			if strings.TrimSpace(c.FleetSignerKey) == "" {
+				return errors.New("SYNAPSE_SINGLETON_OWNER=control with SYNAPSE_RESPONSE_EXECUTION_ENABLED runs response reconciliation in the control worker; set SYNAPSE_FLEET_SIGNER_KEY on it")
+			}
+		}
+	}
+	return nil
+}
+
 // WorkerProfile selects the smallest safe composition for a durable worker.
 type WorkerProfile string
 
@@ -1479,11 +1738,51 @@ const (
 	// WorkerProfileNotifications claims only notification delivery, contact verification,
 	// and personal inbox jobs. It never constructs an executable-tool handler.
 	WorkerProfileNotifications WorkerProfile = "notifications"
+	// WorkerProfileControl claims every data-only kind (integrations, lifecycle, notifications and
+	// vulnerability intelligence) and runs the control singletons under one lease. It never
+	// constructs an executable-tool handler, so it starts without a sandbox or grant credentials
+	// (#1559).
+	WorkerProfileControl WorkerProfile = "control"
+	// WorkerProfileExecution claims only the kinds that run tools (sca, recon, dast_run, cspm,
+	// agent) and campaigns for no lease. It is the native execution tier of #1559.
+	WorkerProfileExecution WorkerProfile = "execution"
 )
+
+// DataOnly reports whether the profile never constructs or claims an executable-tool handler, so
+// the production sandbox and egress-grant gates do not apply to it.
+func (p WorkerProfile) DataOnly() bool {
+	switch p {
+	case WorkerProfileIntegrations, WorkerProfileLifecycle, WorkerProfileNotifications, WorkerProfileControl:
+		return true
+	default:
+		return false
+	}
+}
+
+// Project source stores.
+const (
+	ProjectSourceStoreLocal  = "local"
+	ProjectSourceStoreObject = "object"
+)
+
+// ValidateProjectSourceStore refuses an unknown SYNAPSE_PROJECT_SOURCE_STORE.
+func (c Config) ValidateProjectSourceStore() error {
+	switch c.ProjectSourceStore {
+	case ProjectSourceStoreLocal, ProjectSourceStoreObject:
+		return nil
+	default:
+		return fmt.Errorf("SYNAPSE_PROJECT_SOURCE_STORE must be %q or %q (got %q)", ProjectSourceStoreLocal, ProjectSourceStoreObject, c.ProjectSourceStore)
+	}
+}
 
 func (c Config) ValidateWorkerProfile() error {
 	switch c.WorkerProfile {
-	case WorkerProfileAll, WorkerProfileIntegrations, WorkerProfileLifecycle:
+	case WorkerProfileAll, WorkerProfileIntegrations, WorkerProfileLifecycle, WorkerProfileExecution:
+		return nil
+	case WorkerProfileControl:
+		if c.NotificationEnabled && strings.TrimSpace(c.VaultMasterKey) == "" {
+			return errors.New("SYNAPSE_WORKER_PROFILE=control with SYNAPSE_NOTIFICATIONS_ENABLED=true requires SYNAPSE_VAULT_MASTER_KEY shared by API and worker")
+		}
 		return nil
 	case WorkerProfileNotifications:
 		if !c.NotificationEnabled {
@@ -1494,7 +1793,7 @@ func (c Config) ValidateWorkerProfile() error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("SYNAPSE_WORKER_PROFILE must be %q, %q, %q, or %q (got %q)", WorkerProfileAll, WorkerProfileIntegrations, WorkerProfileLifecycle, WorkerProfileNotifications, c.WorkerProfile)
+		return fmt.Errorf("SYNAPSE_WORKER_PROFILE must be %q, %q, %q, %q, %q or %q (got %q)", WorkerProfileAll, WorkerProfileControl, WorkerProfileExecution, WorkerProfileIntegrations, WorkerProfileLifecycle, WorkerProfileNotifications, c.WorkerProfile)
 	}
 }
 
@@ -1502,7 +1801,7 @@ func (c Config) ValidateWorkerProfile() error {
 // sandbox gate while allowing data-only workers, which never construct or claim an
 // executable-tool handler.
 func (c Config) ValidateWorkerSandboxPosture() error {
-	if c.WorkerProfile == WorkerProfileIntegrations || c.WorkerProfile == WorkerProfileLifecycle || c.WorkerProfile == WorkerProfileNotifications {
+	if c.WorkerProfile.DataOnly() {
 		return nil
 	}
 	return c.ValidateSandboxPosture()
@@ -1525,7 +1824,7 @@ func (c Config) ResolveToolExecution(role ProcessRole) (ToolExecution, error) {
 		if c.DBDSN == "" {
 			return "", errors.New("synapse-worker requires SYNAPSE_DB_DSN: queued execution cannot use process-local persistence")
 		}
-		if c.IsProduction() && !c.SandboxEnabled && c.WorkerProfile != WorkerProfileIntegrations && c.WorkerProfile != WorkerProfileLifecycle && c.WorkerProfile != WorkerProfileNotifications {
+		if c.IsProduction() && !c.SandboxEnabled && !c.WorkerProfile.DataOnly() {
 			return "", errors.New("production synapse-worker requires SYNAPSE_SANDBOX_ENABLED=true")
 		}
 		return ToolExecutionWorker, nil
@@ -1568,8 +1867,30 @@ func (c Config) ResolveToolExecution(role ProcessRole) (ToolExecution, error) {
 	}
 }
 
-// ValidateResponseExecutionPosture rejects a partially wired live response boundary.
+// ValidateResponseExecutionPosture rejects a partially wired live response boundary in the API, which
+// also needs the separate halt-writer database identity.
 func (c Config) ValidateResponseExecutionPosture() error {
+	if err := c.ValidateResponseExecutionDispatch(); err != nil || !c.ResponseExecutionEnabled {
+		return err
+	}
+	if c.DBDSN == "" || c.DBHaltWriterDSN == "" {
+		return errors.New("SYNAPSE_DB_DSN and SYNAPSE_DB_HALT_WRITER_DSN are required when live response execution is enabled")
+	}
+	// A production API holds no DDL credential: only the one-shot migration Job receives
+	// SYNAPSE_DB_MIGRATION_DSN (#1559 section 6). MigrationDSN would then fall back to the runtime DSN
+	// and the check would compare the runtime role with itself, so without an owner DSN the API checks
+	// the two identities it does hold. synapse-migrate checks all three.
+	if strings.TrimSpace(c.DBMigrationDSN) == "" {
+		return validateRuntimeHaltWriterSeparation(c.DBDSN, c.DBHaltWriterDSN)
+	}
+	return validateResponseDatabaseRoleSeparation(c.MigrationDSN(), c.DBDSN, c.DBHaltWriterDSN)
+}
+
+// ValidateResponseExecutionDispatch rejects live response execution without the fleet transport, the
+// command signing key or bounded command timing. The control worker, which dispatches replayed halts and
+// re-dispatched attempts under SYNAPSE_SINGLETON_OWNER=control, checks it too; it never advances the halt
+// generation, so it needs no halt-writer identity.
+func (c Config) ValidateResponseExecutionDispatch() error {
 	if !c.ResponseExecutionEnabled {
 		return nil
 	}
@@ -1584,12 +1905,6 @@ func (c Config) ValidateResponseExecutionPosture() error {
 	}
 	if c.ResponseExecutionPollInterval <= 0 || c.ResponseExecutionPollInterval > time.Second {
 		return errors.New("SYNAPSE_RESPONSE_EXECUTION_POLL_INTERVAL must be greater than zero and at most 1s")
-	}
-	if c.DBDSN == "" || c.DBHaltWriterDSN == "" {
-		return errors.New("SYNAPSE_DB_DSN and SYNAPSE_DB_HALT_WRITER_DSN are required when live response execution is enabled")
-	}
-	if err := validateResponseDatabaseRoleSeparation(c.MigrationDSN(), c.DBDSN, c.DBHaltWriterDSN); err != nil {
-		return err
 	}
 	return nil
 }
@@ -1612,6 +1927,10 @@ func (c Config) ValidateEgressGrantPosture(role ProcessRole) error {
 			return errors.New("SYNAPSE_EGRESS_GRANT_SIGNING_SEED must not reuse SYNAPSE_EVIDENCE_SIGNING_SEED")
 		}
 	case ProcessRoleWorker:
+		if c.WorkerProfile.DataOnly() {
+			// A data-only worker never executes a tool, so it never asks the authority for a grant.
+			return nil
+		}
 		if strings.TrimSpace(c.EgressGrantAuthorityURL) == "" || strings.TrimSpace(c.EgressGrantAuthorityToken) == "" {
 			return errors.New("production synapse-worker requires SYNAPSE_EGRESS_GRANT_AUTHORITY_URL and SYNAPSE_EGRESS_GRANT_AUTHORITY_TOKEN")
 		}
@@ -1624,16 +1943,21 @@ func (c Config) ValidateEgressGrantPosture(role ProcessRole) error {
 	return nil
 }
 
-// ValidateNetworkExecutionPosture rejects production network execution kinds that do not yet
-// have a trusted control-plane issuer branch. Development may use the local test egress applier.
+// ValidateNetworkExecutionPosture requires the trusted issuer and sandbox for cloud execution.
 func (c Config) ValidateNetworkExecutionPosture(role ProcessRole) error {
 	if !c.IsProduction() {
 		return nil
 	}
 	switch role {
 	case ProcessRoleAPI, ProcessRoleWorker:
+		if role == ProcessRoleWorker && c.WorkerProfile.DataOnly() {
+			return nil // never claims the cspm kind
+		}
 		if c.CSPMEnabled {
-			return errors.New("production CSPM execution requires authoritative signed CSPM grants and is not yet supported")
+			if !c.SandboxEnabled {
+				return errors.New("production CSPM execution requires sandboxing")
+			}
+			return c.ValidateEgressGrantPosture(role)
 		}
 		return nil
 	default:
@@ -1658,6 +1982,39 @@ func (c Config) ValidateMigrationPosture() error {
 func (c Config) ValidateWorkerConcurrency() error {
 	if c.WorkerConcurrency < 1 || c.WorkerConcurrency > maxWorkerConcurrency {
 		return fmt.Errorf("SYNAPSE_WORKER_CONCURRENCY must be between 1 and %d (got %d)", maxWorkerConcurrency, c.WorkerConcurrency)
+	}
+	return nil
+}
+
+// WorkerStopTimeout is T_stop: how long the supervisor waits after SIGTERM before it kills the worker.
+// packaging/systemd/synapse-worker.service sets TimeoutStopSec and the Helm chart sets
+// worker.terminationGracePeriodSeconds to this value; a test in cmd/synapse-worker checks both.
+const WorkerStopTimeout = 90 * time.Second
+
+// WorkerStopMargin is the part of WorkerStopTimeout the worker keeps for itself: its shutdown deadline
+// is WorkerStopTimeout minus this margin after the stop begins, so it exits on its own before the
+// supervisor kills it.
+const WorkerStopMargin = 5 * time.Second
+
+// Default drain (D) and cleanup (C) bounds. D + C leaves 5s before the shutdown deadline for the
+// steps after the claim loops.
+const (
+	DefaultWorkerDrainTimeout   = 60 * time.Second
+	DefaultWorkerCleanupTimeout = 20 * time.Second
+)
+
+// ValidateWorkerDrain requires positive drain and cleanup bounds whose sum stays below the shutdown
+// deadline, WorkerStopTimeout minus WorkerStopMargin, so the claim loops stop before it.
+func (c Config) ValidateWorkerDrain() error {
+	if c.WorkerDrainTimeout <= 0 {
+		return fmt.Errorf("SYNAPSE_WORKER_DRAIN_TIMEOUT must be positive (got %s)", c.WorkerDrainTimeout)
+	}
+	if c.WorkerCleanupTimeout <= 0 {
+		return fmt.Errorf("SYNAPSE_WORKER_CLEANUP_TIMEOUT must be positive (got %s)", c.WorkerCleanupTimeout)
+	}
+	if limit := WorkerStopTimeout - WorkerStopMargin; c.WorkerDrainTimeout+c.WorkerCleanupTimeout >= limit {
+		return fmt.Errorf("SYNAPSE_WORKER_DRAIN_TIMEOUT (%s) plus SYNAPSE_WORKER_CLEANUP_TIMEOUT (%s) must be less than %s: the %s worker stop timeout minus a %s exit margin",
+			c.WorkerDrainTimeout, c.WorkerCleanupTimeout, limit, WorkerStopTimeout, WorkerStopMargin)
 	}
 	return nil
 }
@@ -1869,6 +2226,22 @@ func validProviderTypeName(name string) bool {
 
 // ValidatePublicBaseURL rejects unsafe origins without echoing credential-bearing input.
 // An unset base is permitted until an outbound deep-link consumer is configured.
+// ErrRemovedSetting marks a startup refusal caused by a setting a release removed.
+var ErrRemovedSetting = errors.New("removed setting is still set")
+
+// ValidateRemovedSettings refuses startup while a removed setting is still configured, so an operator who
+// skipped the deprecation warning learns about the removal instead of silently losing its behaviour.
+// SYNAPSE_ALERT_WEBHOOK_URL (removed in 0.6.0, #1792) delivered every incident to a deployment-wide
+// webhook; an incident.created notification rule replaces it. The message never carries the value.
+func (c Config) ValidateRemovedSettings() error {
+	if c.RemovedAlertWebhookSet {
+		return fmt.Errorf("%w: SYNAPSE_ALERT_WEBHOOK_URL was removed in 0.6.0 and no longer delivers incident alerts; "+
+			"create an incident.created notification rule under Settings > Alerting, then unset "+
+			"SYNAPSE_ALERT_WEBHOOK_URL and the other SYNAPSE_ALERT_WEBHOOK_* variables", ErrRemovedSetting)
+	}
+	return nil
+}
+
 func (c Config) ValidatePublicBaseURL() error {
 	base := c.EffectivePublicBaseURL()
 	if base == "" {
@@ -1935,6 +2308,23 @@ func validateResponseDatabaseRoleSeparation(migrationDSN, runtimeDSN, haltWriter
 	return nil
 }
 
+// validateRuntimeHaltWriterSeparation is the check for a process given no migration DSN: the runtime and
+// halt-writer identities must still be distinct users.
+func validateRuntimeHaltWriterSeparation(runtimeDSN, haltWriterDSN string) error {
+	runtimeUser, err := postgresDSNUser(runtimeDSN)
+	if err != nil {
+		return fmt.Errorf("parse runtime database DSN: %w", err)
+	}
+	haltUser, err := postgresDSNUser(haltWriterDSN)
+	if err != nil {
+		return fmt.Errorf("parse halt-writer database DSN: %w", err)
+	}
+	if runtimeUser == haltUser {
+		return errors.New("runtime and halt-writer DSNs must use distinct database users")
+	}
+	return nil
+}
+
 // postgresDSNUser extracts the role a DSN connects as, for the role-separation check.
 //
 // It accepts both forms pgx accepts. Only the URL form was handled before, so a libpq
@@ -1948,7 +2338,8 @@ func postgresDSNUser(dsn string) (string, error) {
 	if strings.Contains(trimmed, "://") {
 		u, err := url.Parse(trimmed)
 		if err != nil {
-			return "", err
+			// A *url.Error quotes the whole URL, password included, and this error reaches the startup log.
+			return "", errors.New("DSN is not a valid URL; percent-encode reserved characters in the user and password")
 		}
 		if u.User == nil || strings.TrimSpace(u.User.Username()) == "" {
 			return "", errors.New("DSN has no user; add user= to the connection URL")
@@ -2026,13 +2417,10 @@ func getenv(key, def string) string {
 	return def
 }
 
+// getbool reads a boolean outside Load, where nothing can report a malformed value; Load reads the same
+// variable through envReader so a typo still fails startup.
 func getbool(key string, def bool) bool {
-	if v, ok := os.LookupEnv(key); ok {
-		if b, err := strconv.ParseBool(v); err == nil {
-			return b
-		}
-	}
-	return def
+	return (&envReader{}).boolean(key, def)
 }
 
 // ResolveScanCacheDir returns the shared scan-cache root, defaulting to the backward-compatible
@@ -2048,31 +2436,113 @@ func (c Config) ResolveScanCacheDir() string {
 	return filepath.Join(base, "synapse-sbom")
 }
 
-func getduration(key string, def time.Duration) time.Duration {
-	if v, ok := os.LookupEnv(key); ok {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
-		}
-	}
-	return def
+// Setting kinds that envReader parses. Each names the syntax a malformed value is reported against.
+const (
+	settingKindBool     = "true or false (1, t, T, TRUE, True, 0, f, F, FALSE and False are also accepted)"
+	settingKindDuration = "a Go duration such as 90s, 15m or 720h"
+	settingKindInteger  = "a base-10 integer"
+)
+
+// malformedSetting is a variable that was set to a value its kind cannot parse.
+type malformedSetting struct {
+	key  string
+	kind string
 }
 
-func getint(key string, def int) int {
-	if v, ok := os.LookupEnv(key); ok {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
-		}
-	}
-	return def
+// envReader reads Load's typed settings. An unset, empty or blank value keeps the default. A set
+// value that does not parse also keeps the default, and envReader records it, so startup can refuse
+// the typo instead of silently running on a value the operator never chose.
+type envReader struct {
+	malformed []malformedSetting
 }
 
-func getint64(key string, def int64) int64 {
-	if v, ok := os.LookupEnv(key); ok {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			return n
+func (e *envReader) value(key string) (string, bool) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return "", false
+	}
+	v = strings.TrimSpace(v)
+	return v, v != ""
+}
+
+func (e *envReader) reject(key, kind string) {
+	for _, m := range e.malformed {
+		if m.key == key {
+			return
 		}
 	}
-	return def
+	e.malformed = append(e.malformed, malformedSetting{key: key, kind: kind})
+}
+
+func (e *envReader) boolean(key string, def bool) bool {
+	v, ok := e.value(key)
+	if !ok {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		e.reject(key, settingKindBool)
+		return def
+	}
+	return b
+}
+
+func (e *envReader) duration(key string, def time.Duration) time.Duration {
+	v, ok := e.value(key)
+	if !ok {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		e.reject(key, settingKindDuration)
+		return def
+	}
+	return d
+}
+
+func (e *envReader) integer(key string, def int) int {
+	v, ok := e.value(key)
+	if !ok {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		e.reject(key, settingKindInteger)
+		return def
+	}
+	return n
+}
+
+func (e *envReader) integer64(key string, def int64) int64 {
+	v, ok := e.value(key)
+	if !ok {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		e.reject(key, settingKindInteger)
+		return def
+	}
+	return n
+}
+
+// ErrMalformedSetting marks a startup failure caused by a typed setting whose value does not parse.
+var ErrMalformedSetting = errors.New("malformed setting")
+
+// ValidateSettingSyntax reports every boolean, duration and integer setting that Load found set to a
+// value it could not parse. Load keeps the default for such a setting, so a process that started anyway
+// would run on a value the operator never chose; each binary's startup calls this and refuses to start.
+// The error names every variable and its accepted syntax, never the value, so a secret pasted into the
+// wrong variable does not reach the log.
+func (c Config) ValidateSettingSyntax() error {
+	if len(c.malformedSettings) == 0 {
+		return nil
+	}
+	parts := make([]string, 0, len(c.malformedSettings))
+	for _, m := range c.malformedSettings {
+		parts = append(parts, m.key+" must be "+m.kind)
+	}
+	return fmt.Errorf("%w: %s", ErrMalformedSetting, strings.Join(parts, "; "))
 }
 
 var teamsBotGUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -165,6 +166,50 @@ func TestExtractOCIRootFSOpaqueDir(t *testing.T) {
 	mustContain(t, filepath.Join(dest, "d/new.txt"), "new")
 }
 
+func TestLayerPathLimitIncludesImplicitParents(t *testing.T) {
+	current := map[string]bool{".": false}
+	for _, path := range []string{"bin/app", "bin", "bin/app"} {
+		if err := recordLayerPath(current, filepath.FromSlash(path), 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := recordLayerPath(current, "other", 2); !errors.Is(err, shared.ErrValidation) {
+		t.Fatalf("expected layer path limit, got %v", err)
+	}
+}
+
+func TestExtractOCIRootFSWhiteoutsOnlyRemoveLowerEntries(t *testing.T) {
+	markers := []layerEntry{reg("app/.wh..wh..opq", ""), reg(".wh.lib", ""), reg(".wh.tool", "")}
+	nested, parent := reg("bundle/bin/.wh..wh..opq", ""), reg(".wh.bundle", "")
+	files := []layerEntry{reg("app/bin/new", "new"), reg("lib/new", "new"), reg("tool", "replacement"), reg("bundle/bin/new", "new")}
+	for _, tc := range []struct {
+		name    string
+		entries []layerEntry
+	}{
+		{"markers first", slices.Concat(markers, []layerEntry{nested, parent}, files)},
+		{"parent first", slices.Concat(markers, []layerEntry{parent, nested}, files)},
+		{"markers last", slices.Concat(files, markers, []layerEntry{nested, parent})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layout := t.TempDir()
+			base := addLayer(t, layout, true, []layerEntry{
+				reg("app/bin/old", "old"), reg("lib/old", "old"), reg("tool", "old"), reg("bundle", "old"),
+			})
+			top := addLayer(t, layout, true, tc.entries)
+			finishLayout(t, layout, []string{base, top})
+			dest, err := extractToTemp(t, layout)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustNotExist(t, filepath.Join(dest, "app/bin/old"))
+			mustNotExist(t, filepath.Join(dest, "lib/old"))
+			for _, file := range files {
+				mustContain(t, filepath.Join(dest, file.name), file.body)
+			}
+		})
+	}
+}
+
 func TestExtractOCIRootFSRejectsTraversal(t *testing.T) {
 	layout := t.TempDir()
 	l1 := addLayer(t, layout, true, []layerEntry{reg("../escape.txt", "x")})
@@ -172,6 +217,23 @@ func TestExtractOCIRootFSRejectsTraversal(t *testing.T) {
 	if _, err := extractToTemp(t, layout); !errors.Is(err, shared.ErrValidation) {
 		t.Errorf("a traversing layer entry must fail with ErrValidation, got %v", err)
 	}
+}
+
+func TestExtractOCIRootFSSkippedEntriesReplaceLowerFiles(t *testing.T) {
+	layout := t.TempDir()
+	base := addLayer(t, layout, true, []layerEntry{reg("bin/app", "obsolete"), reg("old/sub", "obsolete"), reg("keep", "retained")})
+	top := addLayer(t, layout, true, []layerEntry{
+		{name: "bin/app", typ: tar.TypeSymlink, linkname: "/keep"},
+		{name: "old", typ: tar.TypeFifo},
+	})
+	finishLayout(t, layout, []string{base, top})
+	dest, err := extractToTemp(t, layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustNotExist(t, filepath.Join(dest, "bin/app"))
+	mustNotExist(t, filepath.Join(dest, "old"))
+	mustContain(t, filepath.Join(dest, "keep"), "retained")
 }
 
 func TestExtractOCIRootFSSkipsSymlink(t *testing.T) {
@@ -436,9 +498,10 @@ func TestExtractOCIRootFSAttributionMatchesImageInfo(t *testing.T) {
 // attribution (its files stay unmapped) while the layer still extracts and other layers attribute normally.
 func TestExtractOCIRootFSAttributionEmptyDiffIDSkipsLayer(t *testing.T) {
 	layout := t.TempDir()
+	old := addLayer(t, layout, true, []layerEntry{reg("base.txt", "old")})
 	l0 := addLayer(t, layout, true, []layerEntry{reg("base.txt", "b")})
 	l1 := addLayer(t, layout, true, []layerEntry{reg("top.txt", "t")})
-	finishLayoutWithDiffIDs(t, layout, []string{l0, l1}, []string{"", "sha256:layer1"}) // layer0 has no diff_id
+	finishLayoutWithDiffIDs(t, layout, []string{old, l0, l1}, []string{"sha256:old", "", "sha256:layer1"}) // layer0 has no diff_id
 
 	dest := filepath.Join(t.TempDir(), "rootfs")
 	layers, err := extractOCIRootFS(context.Background(), layout, dest, MaxWorkspaceBytes)

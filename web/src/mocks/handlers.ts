@@ -158,29 +158,45 @@ const RISK_STORIES = [
 // --- Capabilities ---
 // Wire shape: `capabilityView` in internal/adapter/httpapi/capability_handler.go, resolved from
 // internal/usecase/capabilities/service.go.
+const WIRED = {
+  state: 'available', source: 'this_process', reason: 'Wired in this API process at startup.',
+  observed_at: NOW, observed_age_seconds: 0,
+}
+const UNOBSERVED_WORKER = {
+  state: 'unknown', source: 'none', reason: 'Work runs on synapse-worker; this server records no worker readiness.',
+}
+const UNOBSERVED_MODEL = {
+  state: 'unknown', source: 'none', reason: 'Calls the configured model provider; this server records no provider readiness.',
+}
 const CAPABILITIES = [
-  { key: 'fleet', name: 'Agent fleet transport', enabled: true, switch: 'SYNAPSE_FLEET_ENABLED' },
-  { key: 'fleet_assets', name: 'Fleet asset model', enabled: true, switch: 'SYNAPSE_FLEET_ASSETS_ENABLED' },
-  { key: 'fleet_host_ingest', name: 'Fleet host ingest', enabled: true, switch: 'SYNAPSE_FLEET_HOST_INGEST_ENABLED' },
-  { key: 'fleet_detection_ingest', name: 'Fleet detection ingest', enabled: true, switch: 'SYNAPSE_FLEET_DETECTION_INGEST_ENABLED' },
-  { key: 'fleet_telemetry_ingest', name: 'Fleet telemetry ingest', enabled: true, switch: 'SYNAPSE_FLEET_TELEMETRY_INGEST_ENABLED' },
-  { key: 'fleet_cluster_ingest', name: 'Fleet cluster ingest', enabled: true, switch: 'SYNAPSE_FLEET_CLUSTER_INGEST_ENABLED' },
-  { key: 'agent', name: 'AI agent orchestration', enabled: true, switch: 'SYNAPSE_AGENT_ENABLED' },
-  { key: 'ai_triage', name: 'AI false-positive triage', enabled: true, switch: 'SYNAPSE_FP_TRIAGE_ENABLED' },
-  { key: 'judgments', name: 'Judgment lifecycle', enabled: true, switch: 'SYNAPSE_JUDGMENTS_ENABLED' },
-  { key: 'sla', name: 'SLA governance', enabled: true, switch: 'SYNAPSE_SLA_ENABLED' },
-  { key: 'cspm', name: 'Cloud posture', enabled: true, switch: 'SYNAPSE_CSPM_ENABLED' },
-  { key: 'dast', name: 'Dynamic testing', enabled: true, switch: 'SYNAPSE_DAST_ENABLED' },
-  { key: 'taint', name: 'Taint analysis', enabled: true, switch: 'SYNAPSE_TAINT_ENABLED' },
-  { key: 'js_reachability', name: 'JavaScript reachability', enabled: true, switch: 'SYNAPSE_JS_REACHABILITY_ENABLED' },
-  { key: 'sandbox', name: 'Sandboxed execution', enabled: true, switch: 'SYNAPSE_SANDBOX_ENABLED' },
-  { key: 'ownership', name: 'Ownership routing', enabled: true, switch: 'SYNAPSE_OWNERSHIP_MODE' },
-  { key: 'notifications', name: 'Notifications', enabled: true, switch: 'SYNAPSE_NOTIFICATIONS_ENABLED' },
-  { key: 'ticketing', name: 'Ticketing', enabled: true, switch: 'SYNAPSE_TICKETING_ENABLED' },
-  { key: 'inbound_webhooks', name: 'Inbound SCM webhooks', enabled: true, switch: 'SYNAPSE_INBOUND_WEBHOOKS_ENABLED' },
-  { key: 'writeup_drafts', name: 'Write-up drafts', enabled: true, switch: 'SYNAPSE_WRITEUP_DRAFTS_ENABLED' },
-  { key: 'docpublish', name: 'Document publishing', enabled: true, switch: 'SYNAPSE_DOCPUBLISH_ENABLED' },
-  { key: 'oidc', name: 'OIDC sign-in', enabled: true, switch: 'SYNAPSE_OIDC_ENABLED' },
+  { key: 'fleet', name: 'Agent fleet transport', enabled: true, switch: 'SYNAPSE_FLEET_ENABLED', readiness: WIRED },
+  { key: 'fleet_assets', name: 'Fleet asset model', enabled: true, switch: 'SYNAPSE_FLEET_ASSETS_ENABLED', readiness: WIRED },
+  { key: 'fleet_host_ingest', name: 'Fleet host ingest', enabled: true, switch: 'SYNAPSE_FLEET_HOST_INGEST_ENABLED', readiness: WIRED },
+  { key: 'fleet_detection_ingest', name: 'Fleet detection ingest', enabled: true, switch: 'SYNAPSE_FLEET_DETECTION_INGEST_ENABLED', readiness: WIRED },
+  { key: 'fleet_telemetry_ingest', name: 'Fleet telemetry ingest', enabled: true, switch: 'SYNAPSE_FLEET_TELEMETRY_INGEST_ENABLED', readiness: WIRED },
+  { key: 'fleet_cluster_ingest', name: 'Fleet cluster ingest', enabled: true, switch: 'SYNAPSE_FLEET_CLUSTER_INGEST_ENABLED', readiness: WIRED },
+  { key: 'agent', name: 'AI agent orchestration', enabled: true, switch: 'SYNAPSE_AGENT_ENABLED', readiness: UNOBSERVED_MODEL },
+  { key: 'ai_triage', name: 'AI false-positive triage', enabled: true, switch: 'SYNAPSE_FP_TRIAGE_ENABLED', readiness: UNOBSERVED_MODEL },
+  { key: 'judgments', name: 'Judgment lifecycle', enabled: true, switch: 'SYNAPSE_JUDGMENTS_ENABLED', readiness: WIRED },
+  { key: 'sla', name: 'SLA governance', enabled: true, switch: 'SYNAPSE_SLA_ENABLED', readiness: WIRED },
+  { key: 'cspm', name: 'Cloud posture', enabled: true, switch: 'SYNAPSE_CSPM_ENABLED', readiness: UNOBSERVED_WORKER },
+  { key: 'dast', name: 'Dynamic testing', enabled: true, switch: 'SYNAPSE_DAST_ENABLED', readiness: UNOBSERVED_WORKER },
+  {
+    key: 'taint', name: 'Taint analysis', enabled: true, switch: 'SYNAPSE_TAINT_ENABLED',
+    readiness: { state: 'unknown', source: 'none', reason: 'Runs a sandboxed helper during scans; this server records no helper readiness.' },
+  },
+  { key: 'js_reachability', name: 'JavaScript reachability', enabled: true, switch: 'SYNAPSE_JS_REACHABILITY_ENABLED', readiness: WIRED },
+  { key: 'sandbox', name: 'Sandboxed execution', enabled: true, switch: 'SYNAPSE_SANDBOX_ENABLED', readiness: UNOBSERVED_WORKER },
+  { key: 'ownership', name: 'Ownership routing', enabled: true, switch: 'SYNAPSE_OWNERSHIP_MODE', readiness: WIRED },
+  { key: 'notifications', name: 'Tenant notifications', enabled: true, switch: 'SYNAPSE_NOTIFICATIONS_ENABLED', readiness: UNOBSERVED_WORKER },
+  { key: 'ticketing', name: 'Ticketing', enabled: true, switch: 'SYNAPSE_TICKETING_ENABLED', readiness: UNOBSERVED_WORKER },
+  { key: 'inbound_webhooks', name: 'Inbound SCM webhooks', enabled: true, switch: 'SYNAPSE_INBOUND_WEBHOOKS_ENABLED', readiness: WIRED },
+  { key: 'writeup_drafts', name: 'Write-up drafts', enabled: true, switch: 'SYNAPSE_WRITEUP_DRAFTS_ENABLED', readiness: WIRED },
+  { key: 'docpublish', name: 'Documentation publishing', enabled: true, switch: '', readiness: UNOBSERVED_WORKER },
+  {
+    key: 'oidc', name: 'OIDC sign-in', enabled: false, switch: 'SYNAPSE_OIDC_ENABLED',
+    readiness: { state: 'unavailable', source: 'configuration', reason: 'Switched off by configuration.' },
+  },
 ]
 
 // --- Engagements ---
@@ -191,7 +207,7 @@ export const ENGAGEMENTS = [
   { id: 'eng-001', tenant_id: 'tenant-dev', project_id: '', business_asset_id: 'ba-001', name: 'synapse-ce-audit', client: 'Internal', status: 'active', findings_count: { total: 45, critical: 4, high: 12, medium: 19, low: 10, info: 0 }, last_scan_date: HOUR_AGO, last_scan_status: 'succeeded', scope: { in_scope: [{ kind: 'repo', value: 'https://github.com/KKloudTarus/synapse-ce.git' }], out_of_scope: [] }, roe: { allowed_tool_classes: [], blackouts: [] }, authorized_from: MONTH_AGO, authorized_to: null, timezone: 'UTC', live_recon_enabled: false, created_at: MONTH_AGO, updated_at: MONTH_AGO },
   { id: 'eng-002', tenant_id: 'tenant-dev', project_id: '', business_asset_id: '', name: 'gin-framework-scan', client: 'OSS Review', status: 'completed', findings_count: { total: 3, critical: 0, high: 1, medium: 2, low: 0, info: 0 }, last_scan_date: WEEK_AGO, last_scan_status: 'succeeded', scope: { in_scope: [{ kind: 'repo', value: 'https://github.com/gin-gonic/gin.git' }], out_of_scope: [] }, roe: { allowed_tool_classes: [], blackouts: [] }, authorized_from: WEEK_AGO, authorized_to: null, timezone: 'UTC', live_recon_enabled: false, created_at: WEEK_AGO, updated_at: WEEK_AGO },
   { id: 'eng-003', tenant_id: 'tenant-dev', project_id: '', business_asset_id: 'ba-002', name: 'api-pentest-q3', client: 'Acme Corp', status: 'active', findings_count: { total: 8, critical: 0, high: 2, medium: 4, low: 2, info: 0 }, last_scan_date: DAY_AGO, last_scan_status: 'failed', scope: { in_scope: [{ kind: 'domain', value: 'api.acme.io' }, { kind: 'url', value: 'https://api.acme.io/v2' }], out_of_scope: [{ kind: 'host', value: '10.0.0.0/8' }] }, roe: { allowed_tool_classes: ['scanner', 'fuzzer'], blackouts: [] }, authorized_from: WEEK_AGO, authorized_to: new Date(Date.now() + 30 * 86400_000).toISOString(), timezone: 'UTC', live_recon_enabled: true, offensive_roe: { customer_contact: 'Alex Rivera <alex@acme.io>', emergency_contact: '+1-555-0142 (SOC)', risk_ceiling: 'high', exclusions_checked: true }, created_at: WEEK_AGO, updated_at: WEEK_AGO },
-  { id: 'eng-004', tenant_id: 'tenant-dev', project_id: '', business_asset_id: 'ba-004', name: 'payment-gateway-review', client: 'Payments', status: 'active', findings_count: { total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0 }, last_scan_date: HOUR_AGO, last_scan_status: 'running', scope: { in_scope: [{ kind: 'repo', value: 'https://github.com/internal/payment-service.git' }], out_of_scope: [] }, roe: { allowed_tool_classes: [], blackouts: [] }, authorized_from: DAY_AGO, authorized_to: null, timezone: 'UTC', live_recon_enabled: false, created_at: DAY_AGO, updated_at: DAY_AGO },
+  { id: 'eng-004', tenant_id: 'tenant-dev', project_id: '', business_asset_id: 'ba-004', name: 'payment-gateway-review', client: 'Payments', status: 'active', findings_count: { total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0 }, last_scan_date: HOUR_AGO, last_scan_status: 'running', last_scan_stage: 'scanning vulnerabilities', scope: { in_scope: [{ kind: 'repo', value: 'https://github.com/internal/payment-service.git' }], out_of_scope: [] }, roe: { allowed_tool_classes: [], blackouts: [] }, authorized_from: DAY_AGO, authorized_to: null, timezone: 'UTC', live_recon_enabled: false, created_at: DAY_AGO, updated_at: DAY_AGO },
   { id: 'eng-005', tenant_id: 'tenant-dev', project_id: '', business_asset_id: 'ba-005', name: 'auth-hardening', client: '', status: 'draft', scope: { in_scope: [{ kind: 'repo', value: 'https://github.com/internal/auth-service.git' }], out_of_scope: [] }, roe: { allowed_tool_classes: [], blackouts: [] }, authorized_from: null, authorized_to: null, timezone: 'UTC', live_recon_enabled: false, created_at: DAY_AGO, updated_at: DAY_AGO },
   { id: 'eng-006', tenant_id: 'tenant-dev', project_id: '', business_asset_id: '', name: 'mobile-app-scan', client: '', status: 'draft', scope: { in_scope: [{ kind: 'repo', value: 'https://github.com/internal/mobile-app.git' }], out_of_scope: [] }, roe: { allowed_tool_classes: [], blackouts: [] }, authorized_from: null, authorized_to: null, timezone: 'UTC', live_recon_enabled: false, created_at: NOW, updated_at: NOW },
 ]
@@ -554,8 +570,8 @@ const DASHBOARD = {
 // `latest_analysis`/`latest_job` enrichment `projectSummaryResponse` adds on the list route.
 // Exported for the contract assertions in src/lib/api.contract.test.ts.
 export const PROJECTS = [
-  { id: 'proj-001', tenant_id: 'tenant-dev', name: 'Synapse CE', key: 'synapse-ce', source_binding: { kind: 'git', value: 'https://github.com/KKloudTarus/synapse-ce.git', ref: 'main' }, default_profile_by_lang: { go: 'default', typescript: 'default' }, gate_id: 'default', created_at: MONTH_AGO, updated_at: MONTH_AGO, latest_analysis: { id: 'an-001', gate: { passed: false, results: [{ metric: 'new_critical_issues', condition: '= 0', actual: 2, passed: false }] }, gate_info: { key: 'default', name: 'Synapse Way', source: 'managed' }, created_at: HOUR_AGO, source_commit: 'a1b2c3d', rating: { security: 'B', reliability: 'A', maintainability: 'C' }, issues: { total: 47, by_severity: { critical: 2, high: 8, medium: 19, low: 18 } }, new_code: { counts: { total: 5, critical: 1, high: 2, medium: 2, low: 0 }, period: 'previous_version' } }, latest_job: { id: 'job-001', status: 'succeeded' } },
-  { id: 'proj-002', tenant_id: 'tenant-dev', name: 'Gin Framework', key: 'gin-gonic', source_binding: { kind: 'git', value: 'https://github.com/gin-gonic/gin.git', ref: 'master' }, default_profile_by_lang: { go: 'default' }, gate_id: 'default', created_at: WEEK_AGO, updated_at: WEEK_AGO, latest_analysis: { id: 'an-002', gate: { passed: true, results: [{ metric: 'new_critical_issues', condition: '= 0', actual: 0, passed: true }] }, gate_info: { key: 'default', name: 'Synapse Way', source: 'managed' }, created_at: DAY_AGO, source_commit: 'f4e5d6c', rating: { security: 'A', reliability: 'A', maintainability: 'B' }, issues: { total: 12, by_severity: { critical: 0, high: 2, medium: 5, low: 5 } }, new_code: { counts: { total: 1, critical: 0, high: 0, medium: 1, low: 0 }, period: 'previous_version' } }, latest_job: { id: 'job-002', status: 'succeeded' } },
+  { id: 'proj-001', tenant_id: 'tenant-dev', name: 'Synapse CE', key: 'synapse-ce', source_binding: { kind: 'git', value: 'https://github.com/KKloudTarus/synapse-ce.git', ref: 'main' }, default_profile_by_lang: { go: 'default', typescript: 'default' }, gate_id: 'default', created_at: MONTH_AGO, updated_at: MONTH_AGO, latest_analysis: { id: 'an-001', gate: { passed: false, results: [{ metric: 'new_critical_issues', condition: '= 0', actual: 2, passed: false }] }, gate_info: { key: 'default', name: 'Synapse Way', source: 'managed' }, created_at: HOUR_AGO, source_commit: 'a1b2c3d', rating: { security: 'B', reliability: 'A', maintainability: 'C' }, issues: { total: 47, by_severity: { critical: 2, high: 8, medium: 19, low: 18 } }, quality_counts: { security: 9, reliability: 0, maintainability: 38 }, new_code: { counts: { total: 5, critical: 1, high: 2, medium: 2, low: 0 }, period: 'previous_version' } }, latest_job: { id: 'job-001', status: 'succeeded' } },
+  { id: 'proj-002', tenant_id: 'tenant-dev', name: 'Gin Framework', key: 'gin-gonic', source_binding: { kind: 'git', value: 'https://github.com/gin-gonic/gin.git', ref: 'master' }, default_profile_by_lang: { go: 'default' }, gate_id: 'default', created_at: WEEK_AGO, updated_at: WEEK_AGO, latest_analysis: { id: 'an-002', gate: { passed: true, results: [{ metric: 'new_critical_issues', condition: '= 0', actual: 0, passed: true }] }, gate_info: { key: 'default', name: 'Synapse Way', source: 'managed' }, created_at: DAY_AGO, source_commit: 'f4e5d6c', rating: { security: 'A', reliability: 'A', maintainability: 'B' }, issues: { total: 12, by_severity: { critical: 0, high: 2, medium: 5, low: 5 } }, quality_counts: { security: 0, reliability: 0, maintainability: 12 }, new_code: { counts: { total: 1, critical: 0, high: 0, medium: 1, low: 0 }, period: 'previous_version' } }, latest_job: { id: 'job-002', status: 'succeeded' } },
 ]
 
 // --- Rules ---
@@ -791,6 +807,8 @@ function mockTemplateRejection(fields: Record<string, string>, eventType: string
   return null
 }
 
+const RESPONSE_HALT_STATUS = { dispatch_halt: 'confirmed', generation: 1, pending_verification: [], verification_known: true }
+
 export const handlers = [
   ...ticketingHandlers,
   // --- Auth (BFF) ---
@@ -804,8 +822,6 @@ export const handlers = [
   http.post('/api/v1/aup/accept', () => HttpResponse.json({ ok: true })),
 
   // --- Optional-subsystem catalog ---
-  // Wire shape: `capabilityView` in internal/adapter/httpapi/capability_handler.go. The demo
-  // deployment runs everything the browser mock can serve, so every entry is enabled here.
   http.get('/api/v1/capabilities', () => HttpResponse.json({ capabilities: CAPABILITIES })),
 
   // Engine detection-accuracy trend (#860 D8.6). Newest first; a small precision improvement across runs.
@@ -871,7 +887,8 @@ export const handlers = [
     return HttpResponse.json({ id: 'resp-new', kind: b?.kind ?? 'isolate_host', target: b?.target ?? '', state: 'pending', approver: 'you' }, { status: 202 })
   }),
   http.post('/api/v1/blueteam/response/:id/revert', () => HttpResponse.json({ id: 'resp-1', kind: 'isolate_host', target: 'host-web-01', state: 'reverted', approver: 'alice' })),
-  http.post('/api/v1/redteam/halt', () => HttpResponse.json({ halted: true, within_bound: true, duration_ms: 42, orders_halted: ['ord-1'], chains_halted: [] })),
+  http.post('/api/v1/redteam/halt', () => HttpResponse.json({ halted: true, within_bound: true, duration_ms: 42, orders_halted: ['ord-1'], chains_halted: [], response_halt: { ...RESPONSE_HALT_STATUS, halted: 0, failures: 0 } })),
+  http.get('/api/v1/blueteam/response/halt', () => HttpResponse.json(RESPONSE_HALT_STATUS)),
 
   // --- Attack paths (tenant-wide). Nested asset.Asset / finding.Finding carry no JSON tags, so they are
   //     PascalCase on the wire; the mapper reads both cases. ---
@@ -933,9 +950,6 @@ export const handlers = [
       production_safe: 1,
     }),
   ),
-
-  // --- Alerting self-test. ---
-  http.post('/api/v1/alerts/test', () => HttpResponse.json({ outcome: { matched: true, delivered: 2, failed: 0, audit_failed: 0 } })),
 
   // --- Dashboard ---
   http.get('/api/v1/dashboard/security-operations', () => HttpResponse.json(DASHBOARD)),

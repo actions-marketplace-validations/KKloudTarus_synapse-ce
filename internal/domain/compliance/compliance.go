@@ -4,13 +4,16 @@
 // separately-gated layer, per the phase plan's "curated table first"). So a compliance tag is auditable: it
 // is a lookup, not a model output, and the report path stays LLM-free.
 //
-// Coverage: the CWEs Synapse actually emits today (the pattern-SAST rules – CWE-327/295/798) plus the common
+// Coverage: OWASP Top 10 2021 covers every CWE its published lists name. PCI and ISO cover the CWEs Synapse
+// actually emits today (the pattern-SAST rules – CWE-327/295/798) plus the common
 // injection/SSRF/deserialization classes (the taint packs + advisory findings). An UNMAPPED CWE returns no
 // controls – fail-open-to-nothing (never a fabricated mapping). Frameworks:
-// OWASP Top 10 2021: the authoritative per-CWE category (each CWE is listed under exactly one category).
+// OWASP Top 10 2021: every category whose published "List of Mapped CWEs" names the CWE (OWASPReference
+// pins the source revision). A CWE can appear in more than one list (CWE-259 is in A02 and A07), so a CWE
+// may carry more than one category.
 // PCI DSS 4.0 req 6.2.4: secure-coding for the attack classes 6.2.4 explicitly enumerates (injection,
 // XSS, crypto, access control, auth) – NOT claimed for classes it doesn't name.
-// ISO/IEC 27001:2022 A.8.28: "Secure coding" – applies to every code-weakness CWE here.
+// ISO/IEC 27001:2022 A.8.28: "Secure coding" – claimed for every code-weakness CWE reviewed for it.
 package compliance
 
 import (
@@ -56,39 +59,77 @@ func SupportedFrameworks() []string {
 // FrameworkSupported reports whether a framework is in the curated, mapped set.
 func FrameworkSupported(framework string) bool { return supportedFrameworks[framework] }
 
-// OWASP Top 10 2021 categories (each CWE below is listed under exactly one, per the OWASP 2021 CWE lists).
+// Reference identifies the published source a framework's memberships were transcribed from, so a reviewer
+// can trace every mapped category to the exact document revision and reproduce the decisions.
+type Reference struct {
+	MappingVersion string // identifies the curated subset independently of the publisher revision
+	Framework      string // the Control.Framework value the reference governs, e.g. "OWASP-2021"
+	Edition        string // the edition of the published taxonomy, e.g. "2021"
+	Source         string // where the per-category CWE lists are published
+	Revision       string // the immutable source revision the memberships were checked against
+	Retrieved      string // the date the revision was retrieved (YYYY-MM-DD)
+}
+
+// owaspReference pins the OWASP Top 10 2021 source. Each category page in the OWASP/Top10 repository
+// (2021/docs/en/A0N_2021-*.md) carries a "List of Mapped CWEs" section, and owaspMappedCWEs holds every
+// list in full. owasp-2021-v1 was a subset of those lists (the CWEs Synapse emitted then); owasp-2021-v2 is
+// the complete relation. A stored rollup keeps the version it was created with.
+var owaspReference = Reference{
+	MappingVersion: "owasp-2021-v2",
+	Framework:      "OWASP-2021",
+	Edition:        "2021",
+	Source:         "https://github.com/OWASP/Top10/tree/3a31f35346c3f4e90f350395124382fa53af2afe/2021/docs/en",
+	Revision:       "3a31f35346c3f4e90f350395124382fa53af2afe",
+	Retrieved:      "2026-12-15",
+}
+
+// OWASPReference returns the pinned OWASP Top 10 source the OWASP-2021 memberships follow. Coverage
+// consumers cite it next to an OWASP category so the version travels with the claim.
+func OWASPReference() Reference { return owaspReference }
+
+// OWASP Top 10 2021 categories, as titled in the published taxonomy.
 var (
 	owaspA01 = Control{"OWASP-2021", "A01:2021", "Broken Access Control"}
 	owaspA02 = Control{"OWASP-2021", "A02:2021", "Cryptographic Failures"}
 	owaspA03 = Control{"OWASP-2021", "A03:2021", "Injection"}
+	owaspA04 = Control{"OWASP-2021", "A04:2021", "Insecure Design"}
+	owaspA05 = Control{"OWASP-2021", "A05:2021", "Security Misconfiguration"}
+	owaspA06 = Control{"OWASP-2021", "A06:2021", "Vulnerable and Outdated Components"}
 	owaspA07 = Control{"OWASP-2021", "A07:2021", "Identification and Authentication Failures"}
 	owaspA08 = Control{"OWASP-2021", "A08:2021", "Software and Data Integrity Failures"}
+	owaspA09 = Control{"OWASP-2021", "A09:2021", "Security Logging and Monitoring Failures"}
 	owaspA10 = Control{"OWASP-2021", "A10:2021", "Server-Side Request Forgery (SSRF)"}
+
+	// Published taxonomy, including categories with no supported CWE.
+	owaspCategories = [...]Control{
+		owaspA01, owaspA02, owaspA03, owaspA04, owaspA05,
+		owaspA06, owaspA07, owaspA08, owaspA09, owaspA10,
+	}
 
 	pci624  = Control{"PCI-DSS-4.0", "6.2.4", "Secure-coding techniques to prevent common software attacks"}
 	isoA828 = Control{"ISO-27001-2022", "A.8.28", "Secure coding"}
 )
 
-// cweControls is the curated CWE → controls table. ISO A.8.28 (secure coding) applies to every entry; PCI
-// 6.2.4 is added only to the attack classes that requirement explicitly enumerates.
+// cweControls is the curated CWE → non-OWASP controls table. OWASP Top 10 2021 memberships come from
+// owaspMappedCWEs instead, so every published list is complete and lives in one place. ISO A.8.28 (secure
+// coding) is claimed for every row reviewed for it; PCI 6.2.4 is added only to the attack classes that
+// requirement explicitly enumerates. A CWE absent from this table carries no PCI or ISO control.
 //
 // Sources (each mapping traces to PUBLISHED guidance – this is reference data, not inference):
-// OWASP Top 10 2021 per-category CWE lists (https://owasp.org/Top10/): each category page enumerates its
-// "Mapped CWEs" – e.g. A03:2021-Injection lists CWE-79/89/78/94; A10:2021 lists CWE-918; A08:2021 CWE-502.
 // PCI DSS v4.0 requirement 6.2.4 (PCI SSC, 2022): secure-coding to prevent the attacks it explicitly names
 // – injection, XSS, broken access control, crypto failures, auth flaws. NOT claimed for classes it omits.
-// ISO/IEC 27001:2022 Annex A control 8.28 "Secure coding" – applies to every code-weakness CWE here.
+// ISO/IEC 27001:2022 Annex A control 8.28 "Secure coding" – a code-weakness control, claimed per reviewed row.
 var cweControls = map[string][]Control{
-	"CWE-89":  {owaspA03, pci624, isoA828}, // SQL injection
-	"CWE-79":  {owaspA03, pci624, isoA828}, // cross-site scripting
-	"CWE-78":  {owaspA03, pci624, isoA828}, // OS command injection
-	"CWE-94":  {owaspA03, pci624, isoA828}, // code injection
-	"CWE-22":  {owaspA01, pci624, isoA828}, // path traversal (broken access control)
-	"CWE-918": {owaspA10, isoA828},         // SSRF (not enumerated by PCI 6.2.4 – not claimed)
-	"CWE-327": {owaspA02, pci624, isoA828}, // use of broken/risky cryptographic algorithm
-	"CWE-295": {owaspA02, isoA828},         // improper certificate validation (crypto failure)
-	"CWE-798": {owaspA07, pci624, isoA828}, // use of hard-coded credentials
-	"CWE-502": {owaspA08, isoA828},         // deserialization of untrusted data
+	"CWE-89":  {pci624, isoA828}, // SQL injection
+	"CWE-79":  {pci624, isoA828}, // cross-site scripting
+	"CWE-78":  {pci624, isoA828}, // OS command injection
+	"CWE-94":  {pci624, isoA828}, // code injection
+	"CWE-22":  {pci624, isoA828}, // path traversal (broken access control)
+	"CWE-918": {isoA828},         // SSRF (not enumerated by PCI 6.2.4 – not claimed)
+	"CWE-327": {pci624, isoA828}, // use of broken/risky cryptographic algorithm
+	"CWE-295": {isoA828},         // improper certificate validation (not enumerated by PCI 6.2.4)
+	"CWE-798": {pci624, isoA828}, // use of hard-coded credentials
+	"CWE-502": {isoA828},         // deserialization of untrusted data
 }
 
 // ControlsFor returns the curated compliance controls a CWE maps to, in deterministic order (framework, then
@@ -99,12 +140,13 @@ func ControlsFor(cwe string) []Control {
 	if key == "" {
 		return nil
 	}
-	src := cweControls[key]
-	if len(src) == 0 {
+	other, owasp := cweControls[key], owaspByCWE[key]
+	if len(other) == 0 && len(owasp) == 0 {
 		return nil
 	}
-	out := make([]Control, len(src))
-	copy(out, src)
+	out := make([]Control, 0, len(other)+len(owasp))
+	out = append(out, other...)
+	out = append(out, owasp...)
 	sortControls(out)
 	return out
 }

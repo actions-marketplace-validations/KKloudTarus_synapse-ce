@@ -1,7 +1,6 @@
 package misconfig
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"io/fs"
@@ -39,8 +38,8 @@ const (
 	maxKustomizeRenders    = 200              // bound the total renders on a hostile tree with many roots
 )
 
-// isKustomizationName recognizes a kustomization root file by its conventional names.
-func isKustomizationName(name string) bool {
+// IsKustomizationName recognizes a kustomization root file by its conventional names.
+func IsKustomizationName(name string) bool {
 	switch name {
 	case "kustomization.yaml", "kustomization.yml", "Kustomization":
 		return true
@@ -73,8 +72,10 @@ type kustomization struct {
 
 // collectKustomizations finds every kustomization directory under root, parses its local references, and
 // returns an index (abs dir -> kustomization) plus the RENDER ROOTS (a directory no other kustomization
-// references as a base/component). Best-effort: an unreadable or unparsable kustomization is skipped.
-func collectKustomizations(ctx context.Context, root string) (index map[string]*kustomization, roots []string) {
+// references as a base/component). Best-effort: an unreadable or unparsable kustomization is skipped. It
+// skips the directories the raw scan skips (vendored and generated trees such as node_modules, .venv and
+// dist), below the root only, so it renders exactly the kustomizations the raw scan would otherwise read.
+func collectKustomizations(ctx context.Context, root string, skip map[string]bool) (index map[string]*kustomization, roots []string) {
 	index = map[string]*kustomization{}
 	referenced := map[string]bool{}
 	walked := 0
@@ -89,7 +90,10 @@ func collectKustomizations(ctx context.Context, root string) (index map[string]*
 		if walked > maxEntries {
 			return filepath.SkipAll
 		}
-		if d.IsDir() || !d.Type().IsRegular() || !isKustomizationName(d.Name()) {
+		if d.IsDir() && path != root && skip[d.Name()] {
+			return filepath.SkipDir
+		}
+		if d.IsDir() || !d.Type().IsRegular() || !IsKustomizationName(d.Name()) {
 			return nil
 		}
 		dir := filepath.Dir(path)
@@ -154,6 +158,11 @@ func within(root, abs string) bool {
 // must not be scanned raw. A reference cycle is bounded by the visited set.
 func coveredFiles(rootDir string, index map[string]*kustomization) map[string]bool {
 	covered := map[string]bool{}
+	walkKustomizations(index, []string{rootDir}, covered)
+	return covered
+}
+
+func walkKustomizations(index map[string]*kustomization, dirs []string, covered map[string]bool) map[string]bool {
 	visited := map[string]bool{}
 	var visit func(dir string)
 	visit = func(dir string) {
@@ -165,26 +174,32 @@ func coveredFiles(rootDir string, index map[string]*kustomization) map[string]bo
 		if !ok {
 			return
 		}
-		covered[k.file] = true
+		if covered != nil {
+			covered[k.file] = true
+		}
 		for _, ref := range k.refs {
 			if _, isKustomizeDir := index[ref]; isKustomizeDir {
 				visit(ref) // a referenced sub-kustomization directory
 				continue
 			}
-			covered[ref] = true // a referenced manifest / patch file
+			if covered != nil {
+				covered[ref] = true // a referenced manifest / patch file
+			}
 		}
 	}
-	visit(rootDir)
-	return covered
+	for _, dir := range dirs {
+		visit(dir)
+	}
+	return visited
 }
 
 // renderKustomization runs `kustomize build dir` (sandboxed or direct, per the Scanner's configuration) and
 // scans the rendered manifests with the Kubernetes rules. root is bound read-only in the sandbox so a base
 // referenced from a sibling directory (../base) is readable. It returns ok=false when rendering is not
 // enabled or the render FAILED, so the caller can leave the raw scan in place rather than suppress findings.
-func (s *Scanner) renderKustomization(ctx context.Context, root, dir, relDir string) (k8sScanResult, bool) {
+func (s *Scanner) renderKustomization(ctx context.Context, root, dir, relDir string) (k8sScanResult, bool, string) {
 	if s.kustomizeBin == "" {
-		return k8sScanResult{}, false
+		return k8sScanResult{}, false, "kustomization rendering is not configured, so overlay patches were not applied"
 	}
 	args := []string{"build", dir}
 	var rendered []byte
@@ -198,112 +213,53 @@ func (s *Scanner) renderKustomization(ctx context.Context, root, dir, relDir str
 			MaxOutputBytes: maxRenderedBytes,
 			// No EgressPolicy: a build needs no network, so full isolation neutralizes a remote-base fetch.
 		})
+		if rendererNotStarted(ctx, res, err) {
+			return k8sScanResult{}, false, notStartedReason(s.kustomizeBin, kustomizeNotFound, kustomizeNotStarted)
+		}
 		// Truncated output drops trailing manifests, so a covered resource might never be scanned: treat it as
 		// a failed render (ok=false) so those files fall back to the raw scan instead of being hidden.
 		if err != nil || res.ExitCode != 0 || res.Truncated {
-			return k8sScanResult{}, false
+			return k8sScanResult{}, false, "kustomize build failed, so this overlay's patches were not applied"
 		}
 		rendered = res.Stdout
 	case s.kustomizeDir:
-		if _, err := exec.LookPath(s.kustomizeBin); err != nil {
-			return k8sScanResult{}, false
-		}
 		cctx, cancel := context.WithTimeout(ctx, kustomizeRenderTimeout)
 		defer cancel()
 		cmd := exec.CommandContext(cctx, s.kustomizeBin, args...)
 		cw := &cappedBuffer{max: maxRenderedBytes}
 		cmd.Stdout, cmd.Stderr = cw, io.Discard
 		if err := cmd.Run(); err != nil || cw.truncated {
-			return k8sScanResult{}, false // truncation would hide trailing manifests: fall back to raw scan
+			if rendererNotStarted(cctx, ports.ToolResult{}, err) {
+				return k8sScanResult{}, false, notStartedReason(s.kustomizeBin, kustomizeNotFound, kustomizeNotStarted)
+			}
+			// Truncation would hide trailing manifests: fall back to the raw scan.
+			return k8sScanResult{}, false, "kustomize build failed, so this overlay's patches were not applied"
 		}
 		rendered = cw.buf.Bytes()
 	default:
-		return k8sScanResult{}, false // kustomize rendering not enabled
+		return k8sScanResult{}, false, "kustomization rendering is not enabled for this scan, so overlay patches were not applied"
 	}
 	agg := filepath.ToSlash(filepath.Join(relDir, "kustomization.yaml"))
-	return scanKubernetesFrom(agg, rendered, kustomizeOriginIndex(root, dir)), true
+	var origin k8sOrigin
+	var fields k8sFieldOrigin
+	if attr := buildKustomizeAttribution(ctx, root, dir); attr != nil {
+		origin, fields = attr.origin(), attr.resolveField(ctx, agg)
+	}
+	return scanKubernetesAttributed(ctx, agg, rendered, origin, fields), true, ""
 }
 
 // kustomizeOriginIndex maps a rendered document back to the manifest that declared it, keyed by
 // kind/namespace/name. `kustomize build` merges every resource into one stream, so without this every
 // finding from the render points at kustomization.yaml, the one file a reader cannot open to fix
 // anything. Found on a real service: six manifests contributed findings and all of them were reported
-// against the aggregator, while a seventh that the kustomization does not reference was scanned
-// standalone and carried the correct path.
+// against the aggregator.
 //
-// The index is built from the referenced files as they are ON DISK, before overlays. A patch can change
-// a field this scanner checks, so the FINDING still comes from the rendered document, which is the
-// accurate one; only its location is taken from here. A resource a patch renames, or one generated by a
-// configMapGenerator with no file behind it, simply does not resolve and keeps the aggregator path,
-// which is the honest answer for a document no single file declares.
-func kustomizeOriginIndex(root, dir string) k8sOrigin {
-	data, err := os.ReadFile(filepath.Join(dir, "kustomization.yaml"))
-	if err != nil {
-		for _, alt := range []string{"kustomization.yml", "Kustomization"} {
-			if data, err = os.ReadFile(filepath.Join(dir, alt)); err == nil {
-				break
-			}
-		}
-	}
-	if err != nil {
-		return nil
-	}
-	var kd kustomizeDoc
-	if yaml.Unmarshal(data, &kd) != nil {
-		return nil
-	}
-	type origin struct {
-		path string
-		line int
-	}
-	index := map[string]origin{}
-	for _, ref := range kustomizeRefs(kd) {
-		abs := ref
-		if !filepath.IsAbs(abs) {
-			abs = filepath.Join(dir, ref)
-		}
-		if !within(root, abs) {
-			continue
-		}
-		body, readErr := os.ReadFile(abs)
-		if readErr != nil || len(body) == 0 || int64(len(body)) > maxFileBytes || isBinary(body) {
-			continue // a directory reference or an unreadable file contributes no origin, never a wrong one
-		}
-		rel, relErr := filepath.Rel(root, abs)
-		if relErr != nil {
-			continue
-		}
-		relSlash := filepath.ToSlash(rel)
-		dec := yaml.NewDecoder(bytes.NewReader(body))
-		for {
-			// Decoded as a NODE, so the document's position in its own file is known. The position the rules
-			// computed belongs to the render stream, which this file does not share.
-			var node yaml.Node
-			if decErr := dec.Decode(&node); decErr != nil {
-				break
-			}
-			var doc k8sDoc
-			if node.Decode(&doc) != nil {
-				continue
-			}
-			if key := k8sDocKey(doc); key != "" {
-				if _, taken := index[key]; !taken {
-					line := firstKeyLine(&node, "kind")
-					if line == 0 {
-						line = 1
-					}
-					index[key] = origin{path: relSlash, line: line} // first declaration wins; a duplicate key is ambiguous, not better
-				}
-			}
-		}
-	}
-	if len(index) == 0 {
-		return nil
-	}
-	return func(doc k8sDoc) (string, int) {
-		o := index[k8sDocKey(doc)]
-		return o.path, o.line
-	}
+// Bases referenced as directories are followed into their own kustomization, and each level's namespace
+// and name affixes are applied, so the key matches the rendered document. A resource generated with no
+// file behind it simply does not resolve. The per-finding field attribution lives in
+// kustomize_attribution.go; this is the resource-level view of the same index.
+func kustomizeOriginIndex(ctx context.Context, root, dir string) k8sOrigin {
+	return buildKustomizeAttribution(ctx, root, dir).origin()
 }
 
 // k8sDocKey identifies a manifest document the way Kubernetes does, by kind plus namespaced name. An
@@ -313,4 +269,10 @@ func k8sDocKey(doc k8sDoc) string {
 		return ""
 	}
 	return doc.Kind + "\x00" + k8sNamespace(doc.Metadata.Namespace) + "\x00" + doc.Metadata.Name
+}
+
+func splitDocKey(key string) (kind, namespace, name string) {
+	kind, rest, _ := strings.Cut(key, "\x00")
+	namespace, name, _ = strings.Cut(rest, "\x00")
+	return kind, namespace, name
 }

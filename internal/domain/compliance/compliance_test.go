@@ -28,6 +28,7 @@ func TestConstrainedFrameworkControlIDsPinned(t *testing.T) {
 		}
 	}
 	collect(cweControls)
+	collect(owaspByCWE)
 	collect(ruleControls)
 	want := map[string][]string{
 		"PCI-DSS-4.0":    {"6.2.4"},
@@ -68,7 +69,7 @@ func TestWiredComplianceSpecIsSynapseOwned(t *testing.T) {
 func TestControlsForSASTCWEs(t *testing.T) {
 	cases := map[string]string{
 		"CWE-327": "A02:2021", // weak crypto → Cryptographic Failures
-		"CWE-295": "A02:2021", // improper cert validation → Cryptographic Failures
+		"CWE-295": "A07:2021", // improper cert validation → Identification and Authentication Failures
 		"CWE-798": "A07:2021", // hardcoded creds → Identification and Authentication Failures
 	}
 	for cwe, wantOWASP := range cases {
@@ -230,6 +231,11 @@ func TestComplianceRollup(t *testing.T) {
 func TestInterpretiveFrameworksExcluded(t *testing.T) {
 	used := map[string]bool{}
 	for _, cs := range cweControls {
+		for _, c := range cs {
+			used[c.Framework] = true
+		}
+	}
+	for _, cs := range owaspByCWE {
 		for _, c := range cs {
 			used[c.Framework] = true
 		}

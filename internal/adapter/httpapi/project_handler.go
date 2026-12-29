@@ -16,6 +16,7 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/domain/measure"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/project"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/projectanalysis"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/rating"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/rule"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/coverage"
@@ -29,6 +30,9 @@ type projectService interface {
 	List(context.Context, shared.ID) ([]*project.Project, error)
 	ListSummaries(context.Context, shared.ID) ([]projectuc.ProjectSummary, error)
 	Get(context.Context, shared.ID, string) (*project.Project, error)
+	// DeletionBlockedReason answers why Delete would refuse, "" when it would not, so the single
+	// project read can tell the console before the operator clicks.
+	DeletionBlockedReason(context.Context, shared.ID, shared.ID) string
 	Delete(context.Context, string, shared.ID, string) error
 	AssignGate(context.Context, string, shared.ID, string, string) (*project.Project, error)
 	SetPullRequestDecoration(context.Context, string, shared.ID, string, bool) (*project.Project, error)
@@ -42,7 +46,7 @@ type projectService interface {
 	ProjectDependencyGraph(context.Context, shared.ID, string) (projectuc.DependencyGraph, error)
 	ExportProjectDependencySubtree(context.Context, shared.ID, string, string) ([]byte, string, error)
 	Overview(context.Context, shared.ID, string, string) (projectuc.Overview, error)
-	GetMeasures(context.Context, string, string, string, []string, int, string) (projectuc.ProjectMeasureResponse, error)
+	GetMeasures(context.Context, string, string, string, string, []string, int, string) (projectuc.ProjectMeasureResponse, error)
 	GetBehavioralHotspots(context.Context, shared.ID, string, string, string, int) (projectuc.BehavioralHotspotsResponse, error)
 	ListAnalyses(context.Context, shared.ID, string, string, int, time.Time, shared.ID) ([]projectanalysis.Analysis, bool, error)
 	Branches(context.Context, shared.ID, string) ([]projectanalysis.BranchInfo, error)
@@ -55,7 +59,7 @@ type projectService interface {
 	GetHotspot(context.Context, shared.ID, string, shared.ID) (hotspot.Hotspot, error)
 	TransitionHotspot(context.Context, string, shared.ID, string, shared.ID, hotspot.Status, string, int) (hotspot.Hotspot, hotspot.ReviewEvent, error)
 	HotspotHistory(context.Context, shared.ID, string, shared.ID) ([]hotspot.ReviewEvent, error)
-	ListIssues(context.Context, shared.ID, string, issue.ListFilter) (issue.Page, error)
+	ListIssues(context.Context, shared.ID, string, string, issue.ListFilter) (issue.Page, error)
 	GetIssue(context.Context, shared.ID, string, shared.ID) (issue.Issue, error)
 	TransitionIssue(context.Context, string, shared.ID, string, shared.ID, issue.Status, string, int) (issue.Issue, issue.ReviewEvent, error)
 	IssueHistory(context.Context, shared.ID, string, shared.ID) ([]issue.ReviewEvent, error)
@@ -109,19 +113,23 @@ func (rt *Router) createProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, rt.log, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, toProjectView(p))
+	writeJSON(w, http.StatusCreated, toProjectView(p, ""))
 }
 
 type projectSummaryAnalysisResponse struct {
-	ID           string                   `json:"id"`
-	CreatedAt    time.Time                `json:"created_at"`
-	Origin       projectanalysis.Origin   `json:"origin"`
-	SourceCommit string                   `json:"source_commit,omitempty"`
-	GatePassed   bool                     `json:"gate_passed"`
-	GateInfo     projectanalysis.GateInfo `json:"gate_info"`
-	Issues       projectanalysis.Counts   `json:"issues"`
-	NewIssues    int                      `json:"new_issues"`
-	Rating       struct {
+	ID           string                       `json:"id"`
+	CreatedAt    time.Time                    `json:"created_at"`
+	Origin       projectanalysis.Origin       `json:"origin"`
+	SourceCommit string                       `json:"source_commit,omitempty"`
+	GatePassed   bool                         `json:"gate_passed"`
+	GateStatus   projectuc.OverviewGateStatus `json:"gate_status"`
+	GateInfo     projectanalysis.GateInfo     `json:"gate_info"`
+	Issues       projectanalysis.Counts       `json:"issues"`
+	// QualityCounts holds the stored vulnerabilities, bugs and code smells. It is null when they are not
+	// all stored.
+	QualityCounts map[rating.Dimension]int `json:"quality_counts"`
+	NewIssues     int                      `json:"new_issues"`
+	Rating        struct {
 		Security        string `json:"security"`
 		Reliability     string `json:"reliability"`
 		Maintainability string `json:"maintainability"`
@@ -152,6 +160,17 @@ type projectSummaryResponse struct {
 	LatestJob            *projectSummaryJobResponse      `json:"latest_job"`
 }
 
+func qualityCounts(types map[rule.Type]int) map[rating.Dimension]int {
+	if types == nil {
+		return nil
+	}
+	return map[rating.Dimension]int{
+		rating.Security:        types[rule.TypeVulnerability],
+		rating.Reliability:     types[rule.TypeBug],
+		rating.Maintainability: types[rule.TypeCodeSmell],
+	}
+}
+
 func (rt *Router) listProjects(w http.ResponseWriter, r *http.Request) {
 	list, err := rt.projects.ListSummaries(r.Context(), shared.ID(TenantFrom(r.Context())))
 	if err != nil {
@@ -161,7 +180,7 @@ func (rt *Router) listProjects(w http.ResponseWriter, r *http.Request) {
 	out := make([]projectSummaryResponse, len(list))
 	for i, summary := range list {
 		p := summary.Project
-		view := toProjectView(p)
+		view := toProjectView(p, "")
 		out[i] = projectSummaryResponse{
 			ID: view.ID, TenantID: view.TenantID, Name: view.Name, Key: view.Key,
 			SourceBinding: view.SourceBinding, DefaultProfileByLang: view.DefaultProfileByLang,
@@ -176,12 +195,14 @@ func (rt *Router) listProjects(w http.ResponseWriter, r *http.Request) {
 			out[i].LatestAnalysis = &projectSummaryAnalysisResponse{
 				ID: analysis.ID, CreatedAt: analysis.CreatedAt, Origin: origin, SourceCommit: analysis.SourceCommit,
 				GatePassed: analysis.Gate.Passed, GateInfo: analysis.GateInfo, Issues: analysis.Issues,
-				NewIssues: analysis.NewCode.Counts.Total,
+				GateStatus:    projectuc.OverviewGateStatusFor(analysis.Gate),
+				QualityCounts: qualityCounts(summary.IssueTypes),
+				NewIssues:     analysis.NewCode.Counts.Total,
 				Rating: struct {
 					Security        string `json:"security"`
 					Reliability     string `json:"reliability"`
 					Maintainability string `json:"maintainability"`
-				}{Security: string(analysis.Rating.Security), Reliability: string(analysis.Rating.Reliability), Maintainability: string(analysis.Rating.Maintainability)},
+				}{Security: string(analysis.Rating.Security), Reliability: string(projectuc.SupportedRatingGrade(analysis.Rating, rating.Reliability, analysis.Rating.Reliability)), Maintainability: string(projectuc.SupportedRatingGrade(analysis.Rating, rating.Maintainability, analysis.Rating.Maintainability))},
 			}
 		}
 		if summary.LatestJob != nil {
@@ -193,12 +214,13 @@ func (rt *Router) listProjects(w http.ResponseWriter, r *http.Request) {
 }
 
 func (rt *Router) getProject(w http.ResponseWriter, r *http.Request) {
-	p, err := rt.projects.Get(r.Context(), shared.ID(TenantFrom(r.Context())), r.PathValue("key"))
+	tenant := shared.ID(TenantFrom(r.Context()))
+	p, err := rt.projects.Get(r.Context(), tenant, r.PathValue("key"))
 	if err != nil {
 		writeError(w, rt.log, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toProjectView(p))
+	writeJSON(w, http.StatusOK, toProjectView(p, rt.projects.DeletionBlockedReason(r.Context(), tenant, p.ID)))
 }
 
 func (rt *Router) deleteProject(w http.ResponseWriter, r *http.Request) {
@@ -222,7 +244,7 @@ func (rt *Router) assignProjectGate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, rt.log, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toProjectView(p))
+	writeJSON(w, http.StatusOK, toProjectView(p, ""))
 }
 
 func (rt *Router) setProjectDecoration(w http.ResponseWriter, r *http.Request) {
@@ -238,7 +260,7 @@ func (rt *Router) setProjectDecoration(w http.ResponseWriter, r *http.Request) {
 		writeError(w, rt.log, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toProjectView(p))
+	writeJSON(w, http.StatusOK, toProjectView(p, ""))
 }
 
 type projectAnalysisJobResponse struct {
@@ -357,6 +379,8 @@ func (rt *Router) sanitizeProjectAnalysisResult(ctx context.Context, data []byte
 	if result == nil {
 		return nil, fmt.Errorf("analysis result must be an object")
 	}
+	// The diff route decides which text of a change a viewer may read.
+	delete(result, "file_changes")
 	if err := rt.filterFindings(ctx, result, "findings"); err != nil {
 		return nil, err
 	}

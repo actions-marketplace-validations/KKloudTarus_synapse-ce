@@ -18,6 +18,12 @@ import (
 )
 
 func TestAdvisoryMaterializerPostgresSnapshotLockSerializesLaterMaterialize(t *testing.T) {
+	for _, document := range []string{"", "RHSA-1"} {
+		t.Run("document "+document, func(t *testing.T) { testSnapshotLockSerializesLaterMaterialize(t, document) })
+	}
+}
+
+func testSnapshotLockSerializesLaterMaterialize(t *testing.T, document string) {
 	fixture := newAdvisorySnapshotPostgresFixture(t)
 	ctx := fixture.ctx
 	advisoryID := fixture.advisoryID()
@@ -42,6 +48,7 @@ func TestAdvisoryMaterializerPostgresSnapshotLockSerializesLaterMaterialize(t *t
 
 	ordinary := initial
 	ordinary.Observation.Advisory.Summary = "ordinary"
+	ordinary.Observation.Advisory.Document = document
 	ordinaryDone := make(chan error, 1)
 	go func() {
 		_, err := fixture.materializer.Materialize(ctx, []advisory.ObservationRecord{ordinary})
@@ -280,6 +287,7 @@ func TestAdvisoryMaterializerPostgresSnapshotLockValidatesAfterEarlierWriter(t *
 }
 
 type advisorySnapshotPostgresFixture struct {
+	published    bool // A committed receipt and its referenced rows are immutable.
 	ctx          context.Context
 	pool         *pgxpool.Pool
 	materializer *AdvisoryMaterializer
@@ -319,8 +327,8 @@ func newAdvisorySnapshotPostgresFixture(t *testing.T) *advisorySnapshotPostgresF
 		suffix:       strings.ToUpper(suffix),
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO vulnerability_sources
-		(id,source_key,display_name,adapter_type,endpoint,cadence_seconds,stale_after_seconds,sync_mode)
-		VALUES($1,$2,$2,'oval',$3,3600,7200,'full')`, fixture.sourceID.String(), "oval-snapshot-lock-"+suffix, "https://example.test/"+fixture.sourceID.String()); err != nil {
+		(id,source_key,display_name,adapter_type,endpoint,cadence_seconds,stale_after_seconds,sync_mode,enabled)
+		VALUES($1,$2,$2,'oval',$3,3600,7200,'full',TRUE)`, fixture.sourceID.String(), "oval-snapshot-lock-"+suffix, "https://example.test/"+fixture.sourceID.String()); err != nil {
 		t.Fatalf("seed source: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO tenants(id,name) VALUES($1,$1)`, fixture.tenantID.String()); err != nil {
@@ -334,6 +342,9 @@ func newAdvisorySnapshotPostgresFixture(t *testing.T) *advisorySnapshotPostgresF
 		t.Fatalf("seed sync run: %v", err)
 	}
 	t.Cleanup(func() {
+		if fixture.published {
+			return
+		}
 		cleanup := context.Background()
 		for _, statement := range []struct {
 			query string

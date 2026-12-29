@@ -21,7 +21,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KKloudTarus/synapse-ce/internal/domain/dastcheck"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/dastprobe"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/engagement"
+	evdom "github.com/KKloudTarus/synapse-ce/internal/domain/evidence"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/judgment"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/platform/redact"
@@ -32,9 +35,11 @@ import (
 )
 
 const (
-	ToolRunDASTVerifier = "run_dast_verifier"
-	ActionSafeHTTPProbe = "dast.safe_http_probe"
-	evidenceKindResult  = "dast_verifier_result"
+	ToolRunDASTVerifier = dastprobe.ToolRunDASTVerifier
+	ActionSafeHTTPProbe = dastprobe.ActionSafeHTTPProbe
+	evidenceKindResult  = ports.DASTResultEvidenceKind
+	// verdictEvidenceMarker precedes the sealed result id in a verdict rationale.
+	verdictEvidenceMarker = "; evidence_id="
 )
 
 type resultApplier interface {
@@ -51,7 +56,17 @@ type Service struct {
 	resolve  func(context.Context, string) ([]netip.Addr, error)
 }
 
-func NewService(runner ports.ToolRunner, ev *evidence.Service, applier resultApplier, curlBin string, timeout time.Duration, maxOut int) (*Service, error) {
+// WithResolver replaces host resolution, so tests in other packages do not depend on public DNS.
+// Resolved addresses still go through the same public-address checks. Production wiring keeps the default.
+func WithResolver(resolve func(context.Context, string) ([]netip.Addr, error)) func(*Service) {
+	return func(s *Service) {
+		if resolve != nil {
+			s.resolve = resolve
+		}
+	}
+}
+
+func NewService(runner ports.ToolRunner, ev *evidence.Service, applier resultApplier, curlBin string, timeout time.Duration, maxOut int, options ...func(*Service)) (*Service, error) {
 	if runner == nil || ev == nil || applier == nil {
 		return nil, fmt.Errorf("%w: dast runner requires runner, evidence, and verifier applier", shared.ErrValidation)
 	}
@@ -64,23 +79,17 @@ func NewService(runner ports.ToolRunner, ev *evidence.Service, applier resultApp
 	if maxOut <= 0 {
 		maxOut = 128 << 10
 	}
-	return &Service{
+	svc := &Service{
 		runner: runner, evidence: ev, applier: applier, curlBin: curlBin, timeout: timeout, maxOut: maxOut,
 		resolve: defaultResolve,
-	}, nil
+	}
+	for _, option := range options {
+		option(svc)
+	}
+	return svc, nil
 }
 
-type Probe struct {
-	JudgmentID           shared.ID
-	URL                  string
-	Method               string
-	ExpectedStatus       int
-	ExpectedBodyContains string
-	ScoreIfConfirmed     int
-	ScoreIfRefuted       int
-	ExpectedVersion      int
-	Rationale            string
-}
+type Probe = dastprobe.Probe
 
 type Result struct {
 	Judgment judgment.Judgment
@@ -107,6 +116,16 @@ type sealedResult struct {
 	ConnectAttempts   int    `json:"connect_attempts,omitempty"`
 }
 
+// sealResult seals a verifier verdict. A durable run seals it under the run's stable result id, so a
+// status read can find the verdict after the worker's reply is lost or the process restarts. The
+// synchronous path has no run and keeps a generated id.
+func (s *Service) sealResult(ctx context.Context, runID, engagementID shared.ID, sealed []byte, by string) (evdom.Evidence, error) {
+	if runID.IsZero() {
+		return s.evidence.Seal(ctx, engagementID, evidenceKindResult, sealed, by)
+	}
+	return s.evidence.SealWithID(ctx, ports.DASTResultEvidenceID(runID), engagementID, evidenceKindResult, sealed, by)
+}
+
 func (s *Service) Execute(ctx context.Context, admitted safety.AdmittedAction, probe Probe) (Result, error) {
 	action := admitted.Action()
 	if action.Tool != ToolRunDASTVerifier || action.Action != ActionSafeHTTPProbe {
@@ -118,15 +137,15 @@ func (s *Service) Execute(ctx context.Context, admitted safety.AdmittedAction, p
 	if admitted.DecidedBy() == "" || admitted.DecidedBy() == "auto" {
 		return Result{}, fmt.Errorf("%w: runtime exploitability verification requires explicit human approval", shared.ErrForbidden)
 	}
-	method := strings.ToUpper(strings.TrimSpace(probe.Method))
-	if method == "" {
-		method = "GET"
-	}
+	method := probe.NormalizedMethod()
 	if method != "GET" && method != "HEAD" {
 		return Result{}, fmt.Errorf("%w: safe HTTP probe supports only GET or HEAD", shared.ErrValidation)
 	}
 	if probe.JudgmentID == "" {
 		return Result{}, fmt.Errorf("%w: judgment id is required", shared.ErrValidation)
+	}
+	if err := dastprobe.RequireVerifierHostName(probe.URL); err != nil {
+		return Result{}, err
 	}
 	u, err := parseProbeURL(probe.URL)
 	if err != nil {
@@ -148,7 +167,10 @@ func (s *Service) Execute(ctx context.Context, admitted safety.AdmittedAction, p
 		EngagementID:        action.EngagementID,
 		EgressPolicy:        egressPolicyForPinnedIP(pinnedIP, u),
 		EgressExecutionKind: "dast-verifier",
-		EgressExecutionID:   probe.JudgmentID.String(),
+		EgressExecutionID:   probe.RunID.String(),
+	}
+	if probe.RunID.IsZero() {
+		spec.EgressExecutionID = probe.JudgmentID.String()
 	}
 	res, runErr := s.runner.Run(ctx, spec)
 	status, body := splitCurlStatus(res.Stdout)
@@ -158,16 +180,18 @@ func (s *Service) Execute(ctx context.Context, admitted safety.AdmittedAction, p
 		proof = dastverifier.ProofClassNeedsMoreProof
 	}
 	bodyHash := sha256.Sum256(body)
+	sealedURL := *u
+	dastcheck.DropPathParameters(&sealedURL)
 	sealed, err := json.Marshal(sealedResult{
 		JudgmentID:        probe.JudgmentID.String(),
 		URLHost:           u.Host,
-		URLPath:           redact.String(u.EscapedPath(), nil),
+		URLPath:           redact.String(sealedURL.EscapedPath(), nil),
 		Method:            method,
 		ExpectedStatus:    probe.ExpectedStatus,
 		Status:            status,
 		BodySHA256:        hex.EncodeToString(bodyHash[:]),
 		BodyTruncated:     res.Truncated,
-		BodyExcerpt:       redactProbeExcerpt(body),
+		BodyExcerpt:       evidenceExcerpt(method, body),
 		BodyMarkerMatched: markerMatched,
 		ProofClass:        string(proof),
 		RunnerExitCode:    res.ExitCode,
@@ -178,7 +202,7 @@ func (s *Service) Execute(ctx context.Context, admitted safety.AdmittedAction, p
 	if err != nil {
 		return Result{}, fmt.Errorf("marshal DAST verifier evidence: %w", err)
 	}
-	ev, err := s.evidence.Seal(ctx, action.EngagementID, evidenceKindResult, sealed, admitted.DecidedBy())
+	ev, err := s.sealResult(ctx, probe.RunID, action.EngagementID, sealed, admitted.DecidedBy())
 	if err != nil {
 		return Result{}, fmt.Errorf("seal DAST verifier evidence: %w", err)
 	}
@@ -193,7 +217,7 @@ func (s *Service) Execute(ctx context.Context, admitted safety.AdmittedAction, p
 	if rationale == "" {
 		rationale = "safe HTTP verifier probe completed"
 	}
-	rationale = fmt.Sprintf("%s; evidence_id=%s; status=%d", rationale, ev.ID, status)
+	rationale = fmt.Sprintf("%s%s%s; status=%d", rationale, verdictEvidenceMarker, ev.ID, status)
 	j, err := s.applier.Apply(ctx, action.EngagementID, dastverifier.Result{
 		JudgmentID:      probe.JudgmentID,
 		Verifier:        admitted.DecidedBy(),
@@ -208,19 +232,7 @@ func (s *Service) Execute(ctx context.Context, admitted safety.AdmittedAction, p
 	return Result{Judgment: j, Proof: proof, Status: status, Evidence: ev.ID}, nil
 }
 
-func parseProbeURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u == nil || u.Host == "" {
-		return nil, fmt.Errorf("%w: invalid probe URL", shared.ErrValidation)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("%w: probe URL must be http or https", shared.ErrValidation)
-	}
-	if u.User != nil {
-		return nil, fmt.Errorf("%w: probe URL must not include credentials", shared.ErrValidation)
-	}
-	return u, nil
-}
+func parseProbeURL(raw string) (*url.URL, error) { return dastprobe.ParseURL(raw) }
 
 func (s *Service) resolvePublicHost(ctx context.Context, host string) (netip.Addr, error) {
 	ips, err := s.resolve(ctx, host)
@@ -260,16 +272,7 @@ func defaultResolve(ctx context.Context, host string) ([]netip.Addr, error) {
 	return out, nil
 }
 
-func isForbiddenProbeIP(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	return !ip.IsValid() ||
-		ip.IsUnspecified() ||
-		ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast()
-}
+func isForbiddenProbeIP(ip netip.Addr) bool { return !dastprobe.PublicAddress(ip) }
 
 func egressPolicyForPinnedIP(ip netip.Addr, u *url.URL) *ports.EgressPolicy {
 	bits := 32
@@ -283,17 +286,7 @@ func egressPolicyForPinnedIP(ip netip.Addr, u *url.URL) *ports.EgressPolicy {
 	}}}
 }
 
-func probePort(u *url.URL) int {
-	if p := u.Port(); p != "" {
-		if n, err := strconv.Atoi(p); err == nil && n > 0 && n <= 65535 {
-			return n
-		}
-	}
-	if u.Scheme == "https" {
-		return 443
-	}
-	return 80
-}
+func probePort(u *url.URL) int { return int(dastprobe.Port(u)) }
 
 func curlArgs(method, target string, u *url.URL, pinnedIP netip.Addr, timeout time.Duration) []string {
 	maxTime := int(timeout.Seconds())
@@ -337,41 +330,102 @@ func classify(runErr error, status int, markerMatched bool, expectedStatus int) 
 	return dastverifier.ProofClassRuntimeRefuted
 }
 
-func redactProbeExcerpt(body []byte) string {
-	const max = 1024
-	if len(body) > max {
-		body = body[:max]
+const maxExcerptBytes = 8 << 10
+
+// evidenceExcerpt returns the part of a probe response that may be sealed. A response body can hold a
+// private value under any name or none, so only the fact that there was one is kept: the record already
+// carries its hash and whether the approved marker matched. A HEAD response keeps its status and header
+// names, with the policy headers reduced to the closed vocabulary of dastcheck.
+func evidenceExcerpt(method string, body []byte) string {
+	if len(body) == 0 {
+		return ""
 	}
-	text := redact.String(string(body), nil)
-	for _, key := range []string{"token", "session", "api_key", "key", "secret", "password", "auth", "signature", "cookie"} {
-		text = regexp.MustCompile("(?i)"+key+"[[:space:]]*[:=][[:space:]]*[^[:space:]&<,;]+").ReplaceAllString(text, key+"=[REDACTED]")
+	if method != "HEAD" {
+		return redact.Placeholder
 	}
-	return text
+	lines := headerLines(string(body))
+	var hstsRaw, cookieRaw []string
+	for _, line := range lines {
+		if statusLine.FindString(line) != "" {
+			continue
+		}
+		name, value, found := strings.Cut(line, ":")
+		name = strings.TrimSpace(name)
+		if !found || !headerName.MatchString(name) {
+			continue
+		}
+		switch strings.ToLower(name) {
+		case "strict-transport-security":
+			hstsRaw = append(hstsRaw, value)
+		case "set-cookie":
+			cookieRaw = append(cookieRaw, value)
+		}
+	}
+	hstsTokens := dastcheck.SanitizeHSTSHeaders(hstsRaw)
+	cookieTokens := dastcheck.SanitizeSetCookies(cookieRaw)
+	hstsIdx, cookieIdx := 0, 0
+	var out strings.Builder
+	for _, line := range lines {
+		line = evidenceHeader(line, hstsTokens, &hstsIdx, cookieTokens, &cookieIdx)
+		if out.Len()+len(line)+1 > maxExcerptBytes {
+			out.WriteString("[TRUNCATED]\n")
+			break
+		}
+		out.WriteString(line + "\n")
+	}
+	return out.String()
+}
+
+// headerLines splits a header block and joins a folded continuation line to the header it belongs to.
+func headerLines(block string) []string {
+	var fields [][]string
+	for _, line := range strings.Split(block, "\n") {
+		text := strings.TrimSpace(line)
+		switch {
+		case text == "":
+		case (line[0] == ' ' || line[0] == '\t') && len(fields) > 0:
+			fields[len(fields)-1] = append(fields[len(fields)-1], text)
+		default:
+			fields = append(fields, []string{text})
+		}
+	}
+	out := make([]string, 0, len(fields))
+	for _, field := range fields {
+		out = append(out, strings.Join(field, " "))
+	}
+	return out
+}
+
+var (
+	statusLine = regexp.MustCompile(`^HTTP/[0-9.]{1,3} [0-9]{3}\b`)
+	headerName = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}$")
+)
+
+func evidenceHeader(line string, hstsTokens []string, hstsIdx *int, cookieTokens []string, cookieIdx *int) string {
+	if status := statusLine.FindString(line); status != "" {
+		return status // the reason phrase is free text
+	}
+	name, _, found := strings.Cut(line, ":")
+	name = strings.TrimSpace(name)
+	if !found || !headerName.MatchString(name) {
+		return redact.Placeholder
+	}
+	switch strings.ToLower(name) {
+	case "strict-transport-security":
+		tok := hstsTokens[*hstsIdx]
+		*hstsIdx++
+		return name + ": " + tok
+	case "set-cookie":
+		tok := cookieTokens[*cookieIdx]
+		*cookieIdx++
+		return name + ": " + tok
+	default:
+		return name + ": " + redact.Placeholder
+	}
 }
 
 // ValidateURL rejects a malformed or credential-bearing DAST target URL. It is the single source of truth
 // for probe-target validation, enforced at both edges: when a run is submitted (before the probe is
 // persisted on the durable job) and again inside the governed workflow before execution. Rejecting at
 // submit keeps a credential-like URL (e.g. ?token=...) out of the durable jobs payload at rest.
-func ValidateURL(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u == nil || u.User != nil || u.Scheme == "" || u.Host == "" {
-		return fmt.Errorf("%w: invalid DAST target URL", shared.ErrValidation)
-	}
-	for key := range u.Query() {
-		if sensitiveURLQueryKey(key) {
-			return fmt.Errorf("%w: DAST target URL cannot contain credential-like query keys", shared.ErrValidation)
-		}
-	}
-	return nil
-}
-
-func sensitiveURLQueryKey(key string) bool {
-	key = strings.ToLower(key)
-	for _, sensitive := range []string{"token", "session", "api_key", "key", "secret", "password", "auth", "signature", "sig"} {
-		if strings.Contains(key, sensitive) {
-			return true
-		}
-	}
-	return false
-}
+func ValidateURL(raw string) error { return dastprobe.ValidateURL(raw) }

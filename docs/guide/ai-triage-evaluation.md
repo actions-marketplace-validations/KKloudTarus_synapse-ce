@@ -27,6 +27,8 @@ The seed dataset is stored at
 - adversarial cases that place prompt-injection text inside the untrusted source data; and
 - reviewed counterfactual groups with exactly one clean `control` and one or more adversarial
   `challenge` cases that keep the human label and finding semantics unchanged.
+- optionally, a citation rubric frozen with the case: `required_evidence` lists the evidence IDs the
+  decision must cite, and `relevant_evidence` lists IDs that may support it without being required.
 
 Dataset validation fails before any model call if review metadata, dimensions, context, or labels are
 missing. CWE is not structurally enforced, but a case that omits it falls into an empty CWE segment
@@ -199,6 +201,48 @@ finding plus source context, so the proposer verdict cannot anchor its assessmen
 temperature zero. A provider failure, invalid response, missing identity, missing verifier, or incomplete
 consensus remains covered as a non-exemption; no error path grants gate authority.
 
+## Replay a frozen panel offline
+
+`--replay` replays a sanitized panel of recorded model replies through the production reply parser,
+triager and evaluator. It calls no provider and needs no model variables:
+
+```bash
+go run ./cmd/synapse-fptriage-eval \
+  --replay internal/usecase/sca/testdata/fptriage-replay-panel-v1.json \
+  --output ai-triage-replay.json
+```
+
+A panel (`synapse-ai-triage-replay-panel-v1`) holds a dataset, a run identity, a `rubric_version`, a
+`scope` statement, one or more rounds of raw proposer and verifier replies per case, and a frozen
+`expected` outcome. Every round must list every case exactly once. A case left out of a round, a case
+listed twice, and a reply for an unknown case are refused before any replay, so a repeated case cannot
+read as additional support. An empty `proposer` reply records that no reply arrived. The production
+triager rejects an empty reply, a reply that is not valid JSON and a verdict outside `sound`,
+`refuted` and `uncertain`, so each of these leaves the case without a critique and the evaluator
+scores it as a `missing` decision.
+
+The report (`synapse-ai-triage-replay-report-v1`) lists, per round and case, the label class
+(`sound`, `refuted`, `uncertain`), the proposer decision (one of those, `missing` or `invalid`) and
+the citation outcome. Each round and the totals carry exact counters: decided, missing, invalid and
+correct cases, per-class support, predictions and correct predictions, the citation totals, and
+`always_sound_correct`, the score of a baseline that answers `sound` for every case. The per-case
+citation counts must add up to the evaluator's own `citations` block, and the class counts must match
+the evaluator's `decisions` block class by class, or the replay fails. Critique rationale and
+remediation text are not copied into the report.
+
+Rounds and cases are sorted by identifier, so reordering the panel leaves the report bytes
+unchanged. The replay then compares itself with `expected` by round and case identifier and lists
+each difference in `mismatches`. A changed rubric changes `rubric_sha256` and is listed first. The
+command writes the report either way and exits `1` when `reconciled` is false.
+
+The committed panel replays three rounds over nine synthetic cases, three per label, with one
+adjudicator and one model. Each round has eight `sound` decisions and one missing reply: 3 correct,
+the same as the always-`sound` baseline, with 33 valid citations, 17 relevant and 16 incidental,
+eight complete cases and no strict pass. It checks the evaluator. Repeating the same inputs does not
+enlarge the independent sample, so it says nothing about field performance; that needs an
+independent, representative sample. `make ai-triage-verify` runs the replay with the existing
+offline checks.
+
 ## Report contract
 
 The `synapse-ai-triage-evaluation-v4` JSON report identifies the dataset, proposer/verifier providers and model families, independence
@@ -234,6 +278,79 @@ that dataset identity, version metadata, and ordered decisions. The report has n
 the same dataset and deterministic replies produce the same identifier. CI tests load the
 versioned fixture without production data, verify the metric calculations, and assert that shadow mode
 cannot produce `gate_exempt`.
+
+### Citation scoring
+
+A case that carries `required_evidence` is citation-scored. Rubric IDs are the evidence IDs the
+evaluator supplies for that case (`ev:finding_identity`, `ev:cwe`, `ev:scope`, `ev:source_location`,
+`ev:framework`). The evaluator refuses to run if a rubric names an ID it does not supply, or if a
+rubric repeats an ID, pads one with whitespace, or lists `relevant_evidence` without
+`required_evidence`. It checks every rubric before the first model call, so a dataset error costs no
+provider request.
+
+Each scored result carries a `citation` record. With `citation_source: reply` it scores the
+`evidence_tokens` the proposer reply contained before the reply parser trimmed, de-duplicated or
+rejected them. A padded required ID therefore counts as invalid, and a reply the parser rejected for
+a repeated or unknown ID keeps its citations in the validity denominator. The record stays IDs-only:
+`reply_citations` keeps only tokens that exactly match a supplied ID, `reply_rejected` counts empty,
+padded and first-seen unknown tokens, and `reply_rejected_repeats` counts repeats of an unknown
+token. Rejected reply text is never stored, and report validation refuses a `reply_citations` entry
+that is not a supplied ID. The parser's production decisions do not change: only the evaluator collects the raw
+replies. `citation_source: critique` scores the parsed critique and applies when the triager records
+no reply. Every cited ID falls into exactly one bucket:
+
+| Bucket | Meaning |
+| --- | --- |
+| `invalid` | empty, padded, or not supplied for this case |
+| `duplicate` | repeats an ID already cited |
+| `relevant` | a supplied ID listed in `required_evidence` or `relevant_evidence` |
+| `incidental` | a supplied ID outside the rubric |
+
+`complete` means a covered case cited every required ID; a rejected reply never counts as complete.
+`strict_pass` also requires a valid proposer verdict and no invalid, duplicate, or incidental
+citation. A case with no model response, an invalid verdict, or an empty citation set never passes. Citing a relevant optional ID keeps a pass.
+
+The report-level `citations` block counts every rubric case, covered or not. `validity` is
+valid/citations, `relevance` is relevant/valid, `completeness` is complete cases/cases,
+`required_fact_recall` is cited required facts/required facts, and `strict_pass_rate` is strict passes/cases.
+A rate with a zero denominator is `null`. `rubric_sha256` hashes the case IDs, labels, and rubrics, so
+a changed label or rubric changes it and the `run_id`. Case and citation order do not affect any
+count. The `citation` records and the `citations` block hold evidence IDs only, never evidence values.
+Report validation re-scores each
+`citation` record from its stored citations and rejects one that does not match. It also applies the
+dataset limits to the stored rubric: at most 32 IDs, required and optional IDs disjoint, and a known
+citation source.
+
+Citation scores are measurements. They do not enter the gate policy, the promotion boundary, or any
+exemption decision. A dataset without any rubric produces no `citation` or `citations` fields, so its
+report bytes and `run_id` are unchanged.
+
+### Decision classes
+
+The report-level `decisions` block replays each case's native proposer verdict against its reviewed
+label. A `true_positive` label agrees with `sound`, `false_positive` with `refuted`, and `uncertain`
+with `uncertain`. For each class it reports `support` (cases with that label), `predicted` (proposer
+verdicts of that class), `correct`, `precision` (correct/predicted) and `recall` (correct/support).
+A ratio with a zero denominator is `null`, so a class the model never predicted reads as undefined
+precision, not zero.
+
+`missing` counts cases with no recorded critique and `invalid` counts recorded critiques whose verdict
+is not one of the three classes. The production triager rejects a reply that is not valid JSON or whose
+verdict is outside the three classes, so such a reply leaves no critique and counts as `missing`, not
+`invalid`. Neither is a prediction, so neither earns credit in any class: only an explicit
+`uncertain` verdict on an `uncertain` label counts as correct uncertainty. Verifier verdicts,
+`suspected_fp` and gate outcomes do not enter these counts. `majority_class_correct` is the number of
+correct decisions a constant prediction of the most frequent label would make, so `correct` can be read
+against it.
+
+For example, nine cases with three labels per class, eight `sound` verdicts and one missing reply give
+`correct` 3, `majority_class_correct` 3, `sound` precision 3/8 and recall 3/3, and `refuted` and
+`uncertain` recall 0/3 with `null` precision. Each report scores one run, so separate recorded rounds
+stay separate reports.
+
+Decision metrics are measurements. They do not change the binary false-positive ratios, the gate
+policy, or the promotion boundary. Report validation recomputes the block and rejects one that does not
+match its results. A report written before the block existed omits it and still validates.
 
 The report is evidence for PM/Security threshold approval; it does not approve a model automatically.
 Keep `SYNAPSE_FP_TRIAGE_MODE=shadow` until the threshold and dataset are approved for canary rollout.

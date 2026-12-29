@@ -99,6 +99,7 @@ type Router struct {
 	agent                    *agentDeps                 // optional; nil ⇒ agent routes are not registered
 	exploitation             findingVerifier            // optional; nil ⇒ the verify route is not registered
 	judgments                judgmentService            // optional; nil ⇒ judgment routes are not registered
+	dastProofs               dastProofPresenter         // optional; nil ⇒ DAST findings are listed as stored
 	autoVerifier             autoVerifierService        // optional; nil ⇒ the LLM auto-verify route is not registered
 	threatModels             threatModelService         // optional; nil ⇒ threat-model routes are not registered
 	drafts                   writeupDraftService        // optional; nil ⇒ writeup-draft sign-off routes are not registered
@@ -108,11 +109,12 @@ type Router struct {
 	hostVulns                hostVulnerabilityService   // optional; nil ⇒ host vulnerability routes are not registered (#820)
 	findingSummaries         ports.FindingSummaryReader // optional; nil ⇒ engagement list rows carry no finding counts
 	scanJobs                 ports.ScanJobStore         // optional; nil ⇒ engagement list rows carry no last scan
+	queuedScans              ports.HostScanReader       // optional; nil ⇒ running scans carry no queue state
 	scanRunHistory           scanRunHistoryReader       // optional; normalized provenance read side for the existing scan-runs route
-	alerts                   alertService               // optional; nil ⇒ operator alerting routes are not registered
 	offensivePolicy          *offensivepolicy.Register  // optional; nil ⇒ the policy register route is not registered
 	responses                responseService            // optional; nil ⇒ governed defensive-response routes are not registered (#425)
 	responseIDs              ports.IDGenerator          // set with responses; mints the server-authoritative action id
+	responseHaltStatus       responseHaltStatusReader   // set with responses when the service can read its halt state back
 	connectors               connectorService           // optional; nil ⇒ source-control connector routes are not registered
 	cspm                     *cspm.Service              // optional; nil ⇒ CSPM routes are not registered
 	businessAssets           businessAssetService       // optional; nil ⇒ business-level Asset routes are not registered
@@ -136,6 +138,7 @@ type Router struct {
 	retroHunter              retroHunter                // optional; nil ⇒ the retro-hunt route is not registered (#594 B7)
 	sarif                    sarifIngester              // optional; nil ⇒ the third-party SARIF import route is not registered
 	importedFindings         sarifReader                // optional read side for imported findings
+	observationBindings      observationBinder          // optional; nil ⇒ every imported link reads as a candidate
 	fleetRolloutAdmin        fleetRolloutService        // optional; nil ⇒ the operator rollout routes are not served
 	offensiveHalt            offensiveKillSwitch        // optional; nil ⇒ the red-team halt route is not served
 	detections               detectionReader            // optional read side for the detection ledger (#423)
@@ -149,11 +152,12 @@ type Router struct {
 	inboundWebhooks          *inboundWebhookPlane       // separate header-HMAC auth plane, no human fallback
 	inboundWebhookAdmin      *scmwebhookuc.Service      // tenant-authorized SCM endpoint provision/rotation
 	jiraWebhookAdmin         jiraWebhookAdmin
-	fleetAdmin               fleetAdminService     // optional; nil ⇒ operator agent-admin routes not registered
-	fleetKeys                fleetKeyAdmin         // optional; nil ⇒ operator signing-key routes not registered (A4 #625)
-	qualityGates             qualityGateService    // optional; nil ⇒ quality-gate routes are not registered
-	qualityProfiles          qualityProfileService // optional; nil ⇒ quality-profile routes are not registered
-	rules                    rulesService          // optional; nil ⇒ rule catalog routes are not registered
+	fleetAdmin               fleetAdminService       // optional; nil ⇒ operator agent-admin routes not registered
+	fleetKeys                fleetKeyAdmin           // optional; nil ⇒ operator signing-key routes not registered (A4 #625)
+	qualityGates             qualityGateService      // optional; nil ⇒ quality-gate routes are not registered
+	localTargetCheck         func(path string) error // optional; the operator floor on local scan targets (#1701)
+	qualityProfiles          qualityProfileService   // optional; nil ⇒ quality-profile routes are not registered
+	rules                    rulesService            // optional; nil ⇒ rule catalog routes are not registered
 	dastScan                 dastScanService
 	vulnerabilitySources     *vulnerabilitysourceuc.Service
 	vulnerabilityMonitor     *vulnerabilitymonitor.Service
@@ -252,6 +256,8 @@ func (rt *Router) SetDASTWorkflow(s dastWorkflowService) { rt.dastWorkflow = s }
 type dastRunService interface {
 	Submit(ctx context.Context, engagementID, actionID shared.ID, actor string, probe dastrunner.Probe) (dastrun.Run, error)
 	GetRun(ctx context.Context, tenantID, runID shared.ID) (dastrun.Run, error)
+	// GetRunStatus reads a run and the outcome its custody evidence supports, without side effects.
+	GetRunStatus(ctx context.Context, tenantID, runID shared.ID) (dastrun.Run, dastrun.Outcome, error)
 }
 
 // SetDASTRunner wires durable DAST verification execution: the run route enqueues a job and a status
@@ -286,6 +292,11 @@ type qualityGateService interface {
 
 // SetQualityGates wires quality gate management endpoints.
 func (rt *Router) SetQualityGates(s qualityGateService) { rt.qualityGates = s }
+
+// SetLocalTargetCheck installs the operator's floor on local scan targets, so a scan naming a path
+// the server will refuse is answered 400 at submit. The acquirer enforces the same floor at execution
+// whether or not this is set.
+func (rt *Router) SetLocalTargetCheck(check func(path string) error) { rt.localTargetCheck = check }
 
 // SetRules wires the rule catalog endpoints. nil ⇒ not registered.
 func (rt *Router) SetRules(s rulesService) { rt.rules = s }
@@ -442,7 +453,7 @@ func (rt *Router) authorize(action authz.Action, h http.HandlerFunc) http.Handle
 // as the matched handler, so r.PathValue("id") is populated.
 func (rt *Router) withEngTenant(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if _, err := rt.eng.Get(r.Context(), shared.ID(TenantFrom(r.Context())), shared.ID(r.PathValue("id"))); err != nil {
+		if err := rt.eng.RequireVisible(r.Context(), shared.ID(TenantFrom(r.Context())), shared.ID(r.PathValue("id"))); err != nil {
 			writeError(w, rt.log, err)
 			return
 		}
@@ -602,9 +613,6 @@ func (rt *Router) routes() *http.ServeMux {
 		mux.HandleFunc("GET /api/v1/assets/{assetID}/vulnerabilities", rt.authz(userdom.PermView, rt.getHostVulnerabilities))
 		mux.HandleFunc("GET /api/v1/assets/{assetID}/packages", rt.authz(userdom.PermView, rt.getHostPackages))
 	}
-	if rt.alerts != nil {
-		mux.HandleFunc("POST /api/v1/alerts/test", rt.authz(userdom.PermManageIntegrations, rt.testAlert))
-	}
 	if rt.notifications != nil {
 		mux.HandleFunc("GET /api/v1/notifications/email-settings", rt.authz(userdom.PermAdminister, rt.getNotificationEmailSettings))
 		mux.HandleFunc("PUT /api/v1/notifications/email-settings", rt.authz(userdom.PermAdminister, rt.putNotificationEmailSettings))
@@ -763,10 +771,10 @@ func (rt *Router) routes() *http.ServeMux {
 			// from the authenticated principal.
 			mux.HandleFunc("POST /api/v1/fleet/incidents/{id}/risk/reassess", rt.authz(userdom.PermOperate, rt.reassessIncidentRisk))
 		}
-		if rt.incidentCorrelator != nil {
+		if rt.incidentCorrelator != nil && rt.eng != nil {
 			// Correlation (#594 C2/C3): fold the engagement's sealed detections into incidents (auto-scoring
 			// each when tri-score is wired). Operator action (creates incidents), actor from the principal.
-			mux.HandleFunc("POST /api/v1/fleet/engagements/{id}/correlate", rt.authz(userdom.PermOperate, rt.correlateEngagement))
+			mux.HandleFunc("POST /api/v1/fleet/engagements/{id}/correlate", rt.authz(userdom.PermOperate, rt.withEngTenant(rt.correlateEngagement)))
 		}
 		if rt.endpointProcesses != nil {
 			// B5 per-host running-process projection (#594): report the processes running on a host asset
@@ -785,27 +793,31 @@ func (rt *Router) routes() *http.ServeMux {
 			mux.HandleFunc("GET /api/v1/fleet/assets/{id}/timeline", rt.authz(userdom.PermView, rt.queryEndpointTimeline))
 		}
 		if rt.retroHunter != nil {
-			// B7 retro-hunt (#594): re-hunt a window of the timeline around a pivot. PermView (read-only analysis).
-			mux.HandleFunc("POST /api/v1/fleet/assets/{id}/retro-hunt", rt.authz(userdom.PermView, rt.retroHuntEndpoint))
+			// B7 retro-hunt (#594): re-hunt a window of the timeline around a pivot. It discloses nothing the
+			// timeline read does not, but it runs a query over a caller-chosen window, so starting one is an
+			// operating action like its siblings above (#1702): PermOperate, not PermView.
+			mux.HandleFunc("POST /api/v1/fleet/assets/{id}/retro-hunt", rt.authz(userdom.PermOperate, rt.retroHuntEndpoint))
 		}
 		if rt.legalHolds != nil {
 			// Legal hold (#635): place/release a hold on an engagement's data (exempts it from retention
 			// expiry) and list active holds. Place/release = PermReview (a governance/compliance decision);
 			// list = PermView. Actor + tenant are server-side.
-			mux.HandleFunc("PUT /api/v1/fleet/engagements/{id}/legal-hold", rt.authz(userdom.PermReview, rt.placeLegalHold))
-			mux.HandleFunc("DELETE /api/v1/fleet/engagements/{id}/legal-hold", rt.authz(userdom.PermReview, rt.releaseLegalHold))
+			if rt.eng != nil {
+				mux.HandleFunc("PUT /api/v1/fleet/engagements/{id}/legal-hold", rt.authz(userdom.PermReview, rt.withEngTenant(rt.placeLegalHold)))
+				mux.HandleFunc("DELETE /api/v1/fleet/engagements/{id}/legal-hold", rt.authz(userdom.PermReview, rt.releaseLegalHold))
+			}
 			mux.HandleFunc("GET /api/v1/fleet/legal-holds", rt.authz(userdom.PermView, rt.listLegalHolds))
 		}
-		if rt.privacyExport != nil {
+		if rt.privacyExport != nil && rt.eng != nil {
 			// Data-subject / DPO export (#635): the governance data the control plane holds for one
 			// engagement (detections + active legal holds). Read-only + audited; a governance read → PermReview.
-			mux.HandleFunc("GET /api/v1/fleet/engagements/{id}/privacy-export", rt.authz(userdom.PermReview, rt.exportEngagementData))
+			mux.HandleFunc("GET /api/v1/fleet/engagements/{id}/privacy-export", rt.authz(userdom.PermReview, rt.withEngTenant(rt.exportEngagementData)))
 		}
-		if rt.dataPurge != nil {
+		if rt.dataPurge != nil && rt.eng != nil {
 			// On-demand data deletion / right-to-erasure (#635): purge ALL of an engagement's detection
 			// projection now (legal-hold-checked, audited, chain preserved). Destructive + a governance
 			// decision → PermReview; a reason is required. Actor + tenant are server-side.
-			mux.HandleFunc("DELETE /api/v1/fleet/engagements/{id}/detection-data", rt.authz(userdom.PermReview, rt.purgeEngagementData))
+			mux.HandleFunc("DELETE /api/v1/fleet/engagements/{id}/detection-data", rt.authz(userdom.PermReview, rt.withEngTenant(rt.purgeEngagementData)))
 		}
 		if rt.desiredCapabilities != nil {
 			// Desired-vs-observed (#633): declare the capabilities an asset SHOULD have (PermOperate),
@@ -931,6 +943,11 @@ func (rt *Router) routes() *http.ServeMux {
 		mux.HandleFunc("POST /api/v1/blueteam/response/{id}/decide", rt.authz(userdom.PermReview, rt.decideResponse))
 		mux.HandleFunc("POST /api/v1/blueteam/response/{id}/revert", rt.authz(userdom.PermOperate, rt.revertResponse))
 		mux.HandleFunc("GET /api/v1/blueteam/response", rt.authz(userdom.PermView, rt.listResponses))
+		if rt.responseHaltStatus != nil {
+			// Read-only halt readback: the durable dispatch fence and the commands still awaiting
+			// verification, visible after a restart without issuing another halt.
+			mux.HandleFunc("GET /api/v1/blueteam/response/halt", rt.authz(userdom.PermView, rt.getResponseHaltStatus))
+		}
 	}
 	if rt.connectors != nil {
 		// Source-control connectors: tenant-scoped git-host + PAT bindings that let a server-initiated
@@ -968,6 +985,15 @@ func (rt *Router) routes() *http.ServeMux {
 		// it is: every row carries its provenance and states that it is external and cannot promote
 		// itself, rather than the governance claim being made by a method nothing calls.
 		mux.HandleFunc("GET /api/v1/engagements/{id}/imported-findings", rt.authz(userdom.PermView, rt.withEngTenant(rt.listImportedFindings)))
+	}
+	if rt.observationBindings != nil {
+		// Approving an observation onto a canonical finding is an OPERATE action: it decides which
+		// remediation workflow owns the issue. Without this route the deduplicator's location match stays
+		// what it is, a candidate, and the read above says so.
+		mux.HandleFunc("POST /api/v1/engagements/{id}/imported-findings/{observationId}/binding", rt.authz(userdom.PermOperate, rt.withEngTenant(rt.decideObservationBinding)))
+		// The lineage read carries superseded versions too, so a decision that turned out to be wrong can
+		// be audited against what it replaced.
+		mux.HandleFunc("GET /api/v1/engagements/{id}/observation-bindings", rt.authz(userdom.PermView, rt.withEngTenant(rt.listObservationBindings)))
 	}
 	if rt.detections != nil {
 		mux.HandleFunc("GET /api/v1/engagements/{id}/detections", rt.authz(userdom.PermView, rt.withEngTenant(rt.listDetections)))
@@ -1158,6 +1184,7 @@ func (rt *Router) routes() *http.ServeMux {
 	mux.HandleFunc("GET /api/v1/engagements/{id}/recon/runs", rt.authz(userdom.PermView, rt.withEngTenant(rt.listReconRuns)))
 	mux.HandleFunc("GET /api/v1/engagements/{id}/recon/runs/{rid}", rt.authz(userdom.PermView, rt.withEngTenant(rt.getReconRun)))
 	mux.HandleFunc("GET /api/v1/engagements/{id}/recon/runs/{rid}/logs", rt.authz(userdom.PermView, rt.withEngTenant(rt.streamReconLogs)))
+	mux.HandleFunc("GET /api/v1/engagements/{id}/recon/runs/{rid}/results", rt.authz(userdom.PermView, rt.withEngTenant(rt.getReconRunResults)))
 
 	// AI agent orchestration (only when wired via EnableAgent). decide = sign-off →
 	// PermReview (a machine role is granted nothing, so it cannot approve its own actions).

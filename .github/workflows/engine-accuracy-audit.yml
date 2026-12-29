@@ -72,7 +72,7 @@ jobs:
         shell: bash
         run: test "$(git rev-parse HEAD)" = "${{ needs.route.outputs.source_sha }}"
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: go.mod
           cache: true
@@ -173,7 +173,7 @@ jobs:
           print("sha256=" + envelope["sha256"])
           PY
       - name: Assume constrained AWS SSM role
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: arn:aws:iam::116378167742:role/synapse-epic1034-ci-oidc-20260925
           role-session-name: sca-accuracy-${{ github.run_id }}-${{ github.run_attempt }}

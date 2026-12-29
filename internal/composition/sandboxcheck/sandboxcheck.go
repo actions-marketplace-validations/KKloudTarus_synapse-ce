@@ -73,6 +73,9 @@ type checkSpec struct {
 
 func Run(mode string, strict bool, readyWait time.Duration) (Report, error) {
 	cfg := config.Load()
+	if err := cfg.ValidateSettingSyntax(); err != nil {
+		return Report{}, err
+	}
 	// Strict conformance gates whether the worker may start at all. At first boot the
 	// delegated memory and PID controllers can appear moments after the unit starts,
 	// so wait a bounded time without weakening the fail-closed outcome.
@@ -307,7 +310,7 @@ func integrityCheck(runner *sandbox.Runner, self string) CheckResult {
 	if _, err := runner.Run(context.Background(), ports.ToolSpec{Name: copyPath, Args: []string{"-probe=ok"}, Workdir: dir}); err != nil {
 		return FailResult("binary-integrity", "integrity", "initial binary pin failed: "+redact.String(err.Error(), nil))
 	}
-	if err := os.WriteFile(copyPath, append(contents, '\n'), 0o755); err != nil {
+	if err := replaceProbeExecutable(copyPath, append(contents, '\n')); err != nil {
 		return FailResult("binary-integrity", "integrity", "tamper temporary tool: "+redact.String(err.Error(), nil))
 	}
 	_, err = runner.Run(context.Background(), ports.ToolSpec{Name: copyPath, Args: []string{"-probe=ok"}, Workdir: dir})
@@ -315,6 +318,15 @@ func integrityCheck(runner *sandbox.Runner, self string) CheckResult {
 		return FailResult("binary-integrity", "integrity", "tampered binary was not rejected")
 	}
 	return PassResult("binary-integrity", "integrity", "tampered TOFU-pinned binary was rejected before execution")
+}
+
+func replaceProbeExecutable(path string, contents []byte) error {
+	// Replace the path without truncating an inode that Linux may still hold for execution.
+	replacement := path + ".replacement"
+	if err := os.WriteFile(replacement, contents, 0o755); err != nil {
+		return err
+	}
+	return os.Rename(replacement, path)
 }
 
 func runCheck(runner *sandbox.Runner, c checkSpec) CheckResult {
@@ -340,6 +352,56 @@ func resultDetail(err error, res ports.ToolResult) string {
 		parts = append(parts, redact.String(err.Error(), nil))
 	}
 	return strings.Join(parts, "; ")
+}
+
+// FullCheckNames are the checks a full conformance run reports. TestFullCheckNamesMatchSource keeps
+// the list equal to the checks this file builds.
+func FullCheckNames() []string {
+	return []string{
+		"runner-ready", "capabilities", "network", "filesystem", "seccomp", "timeout",
+		"pids-limit", "memory-limit", "binary-integrity", "output-truncation", "secret-redaction", "recovery",
+	}
+}
+
+// Exact returns nil only for the production conformance result the worker launch gate requires: a
+// full, strict run with enforced cgroup limits in which every check of FullCheckNames ran exactly
+// once and passed, and no other check appeared.
+func Exact(r Report) error {
+	if r.Mode != "full" {
+		return fmt.Errorf("conformance mode is %q, want full", r.Mode)
+	}
+	if !r.Strict {
+		return errors.New("conformance did not run strict")
+	}
+	if !r.CgroupLimitsEnforced {
+		return errors.New("delegated cgroup limits are not enforced")
+	}
+	want := map[string]bool{}
+	for _, name := range FullCheckNames() {
+		want[name] = true
+	}
+	seen := map[string]bool{}
+	var problems []string
+	for _, c := range r.Checks {
+		switch {
+		case !want[c.Name]:
+			problems = append(problems, fmt.Sprintf("unexpected check %q", c.Name))
+		case seen[c.Name]:
+			problems = append(problems, fmt.Sprintf("check %q reported twice", c.Name))
+		case c.Status != StatusPass:
+			problems = append(problems, fmt.Sprintf("check %q is %s: %s", c.Name, c.Status, c.Detail))
+		}
+		seen[c.Name] = true
+	}
+	for _, name := range FullCheckNames() {
+		if !seen[name] {
+			problems = append(problems, fmt.Sprintf("check %q did not run", name))
+		}
+	}
+	if len(problems) > 0 {
+		return errors.New(strings.Join(problems, "; "))
+	}
+	return nil
 }
 
 func Failed(r Report) bool {

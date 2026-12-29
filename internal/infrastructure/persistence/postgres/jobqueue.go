@@ -26,8 +26,20 @@ func NewJobQueue(pool *pgxpool.Pool, ids ports.IDGenerator) *JobQueue {
 var _ ports.JobQueue = (*JobQueue)(nil)
 var _ ports.JobStatusReader = (*JobQueue)(nil)
 var _ ports.AggregateJobQueueStatsReader = (*JobQueue)(nil)
+var _ ports.ImportedLicenseQueue = (*JobQueue)(nil)
+
+func (q *JobQueue) EnqueueImportedLicense(ctx context.Context, scanID string, payload []byte) (string, error) {
+	if scanID == "" {
+		return "", fmt.Errorf("%w: imported license scan ID is required", shared.ErrValidation)
+	}
+	return q.enqueue(ctx, ports.ImportedLicenseQueueID(scanID), "sca", payload)
+}
 
 func (q *JobQueue) Enqueue(ctx context.Context, kind string, payload []byte) (string, error) {
+	return q.enqueue(ctx, "", kind, payload)
+}
+
+func (q *JobQueue) enqueue(ctx context.Context, id, kind string, payload []byte) (string, error) {
 	if kind == "" {
 		return "", fmt.Errorf("%w: job kind is required", shared.ErrValidation)
 	}
@@ -35,7 +47,9 @@ func (q *JobQueue) Enqueue(ctx context.Context, kind string, payload []byte) (st
 	if !ok {
 		return "", fmt.Errorf("%w: tenant context is required for durable job", shared.ErrValidation)
 	}
-	id := q.ids.NewID().String()
+	if id == "" {
+		id = q.ids.NewID().String()
+	}
 	if payload == nil {
 		payload = []byte{}
 	}
@@ -109,6 +123,30 @@ func (q *JobQueue) Complete(ctx context.Context, id string, fence int64) error {
 	return q.update(ctx, id, fence, `UPDATE jobs SET status='done',claimed_until=NULL,updated_at=now() WHERE id=$1 AND status='claimed' AND claim_fence=$2`)
 }
 
+// CompleteLeased marks the job done only while it is claimed at fence with a lease unexpired by the
+// database clock. Called with a bound tenant transaction it joins it, so the acknowledgement commits with
+// the handler's terminal writes.
+var _ ports.LeasedJobCompleter = (*JobQueue)(nil)
+
+func (q *JobQueue) CompleteLeased(ctx context.Context, id string, fence int64) error {
+	return q.update(ctx, id, fence, `UPDATE jobs SET status='done',claimed_until=NULL,updated_at=now() WHERE id=$1 AND status='claimed' AND claim_fence=$2 AND claimed_until > clock_timestamp()`)
+}
+
+// VerifyClaim locks the job's row and requires the claim to be current, with an unexpired lease.
+func (q *JobQueue) VerifyClaim(ctx context.Context, id string, fence int64) error {
+	return WithContextTenant(ctx, q.pool, func(tx pgx.Tx) error {
+		var held bool
+		err := tx.QueryRow(ctx, `SELECT true FROM jobs WHERE id=$1 AND status='claimed' AND claim_fence=$2 AND claimed_until > clock_timestamp() FOR UPDATE`, id, fence).Scan(&held)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("job %s fence %d: %w", id, fence, ports.ErrStaleLease)
+		}
+		if err != nil {
+			return fmt.Errorf("verify job %s claim: %w", id, err)
+		}
+		return nil
+	})
+}
+
 func (q *JobQueue) Deadletter(ctx context.Context, id string, fence int64) error {
 	return q.update(ctx, id, fence, `UPDATE jobs SET status='failed',claimed_until=NULL,updated_at=now() WHERE id=$1 AND status='claimed' AND claim_fence=$2`)
 }
@@ -180,6 +218,7 @@ func (q *JobQueue) JobStatus(ctx context.Context, id string) (status ports.JobSt
 			return err
 		}
 		status.DeadLettered = jobState == "failed"
+		status.Active = jobState == "queued" || jobState == "claimed"
 		return nil
 	})
 	return status, err

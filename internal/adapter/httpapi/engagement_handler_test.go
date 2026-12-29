@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -454,7 +455,7 @@ func TestListEngagementsCarriesFindingCountsAndLastScan(t *testing.T) {
 	}
 
 	bare := list()[0]
-	for _, key := range []string{"findings_count", "last_scan_date", "last_scan_status"} {
+	for _, key := range []string{"findings_count", "last_scan_date", "last_scan_status", "last_scan_stage"} {
 		if _, ok := bare[key]; ok {
 			t.Errorf("unwired list carries %q: %v", key, bare)
 		}
@@ -482,5 +483,146 @@ func TestListEngagementsCarriesFindingCountsAndLastScan(t *testing.T) {
 	}
 	if got, _ := row["last_scan_date"].(string); !strings.HasPrefix(got, "2026-09-05T10:00:00") {
 		t.Fatalf("last_scan_date = %v, want the job's finish time", row["last_scan_date"])
+	}
+	if _, ok := row["last_scan_stage"]; ok {
+		t.Fatalf("a job without a recorded stage carries last_scan_stage: %v", row["last_scan_stage"])
+	}
+}
+
+// TestListEngagementsCarriesLastScanStage: an admitted job is status running with stage "queued"
+// until a worker claims it. The list must carry the stage so the console can show waiting rather
+// than execution, and must follow the recorded stage once the worker reports one.
+func TestListEngagementsCarriesLastScanStage(t *testing.T) {
+	rt, _, _ := newEngRouter(t)
+	jobs := memory.NewScanJobStore()
+	admitted := time.Date(2026, 9, 5, 9, 0, 0, 0, time.UTC)
+	job := ports.ScanJob{ID: "job-q", EngagementID: "eng-1", Kind: "sbom", Status: ports.ScanRunning, Stage: "queued", StartedAt: admitted}
+	if err := jobs.CreateRunning(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	rt.SetScanJobs(jobs)
+	list := func() map[string]any {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/engagements", nil)
+		rec := httptest.NewRecorder()
+		rt.listEngagements(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("list: code=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var rows []map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("rows = %d, want 1", len(rows))
+		}
+		return rows[0]
+	}
+
+	tests := []struct {
+		name  string
+		stage string
+	}{
+		{name: "admitted and not claimed", stage: "queued"},
+		{name: "claimed and executing", stage: "acquiring target"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			job.Stage = tc.stage
+			if err := jobs.Save(context.Background(), job); err != nil {
+				t.Fatal(err)
+			}
+			row := list()
+			if row["last_scan_status"] != "running" {
+				t.Fatalf("last_scan_status = %v, want running", row["last_scan_status"])
+			}
+			if row["last_scan_stage"] != tc.stage {
+				t.Fatalf("last_scan_stage = %v, want %q", row["last_scan_stage"], tc.stage)
+			}
+			if got, _ := row["last_scan_date"].(string); !strings.HasPrefix(got, "2026-09-05T09:00:00") {
+				t.Fatalf("last_scan_date = %v, want the admission time", row["last_scan_date"])
+			}
+		})
+	}
+}
+
+func TestProcessScopeHTTPRoundTripAndInvalidEdit(t *testing.T) {
+	rt, repo, audit := newEngRouter(t)
+	const entity = "pe_11111111111111111111111111111111"
+	body := `{"in_scope":[{"kind":"process","value":"` + entity + `"}],"out_of_scope":[]}`
+	rec := engCall(rt.updateScope, http.MethodPut, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("update: %d %s", rec.Code, rec.Body.String())
+	}
+	got, err := repo.GetByID(context.Background(), "eng-1")
+	want := engdom.Target{Kind: engdom.TargetProcess, Value: entity}
+	if err != nil || len(got.Scope.InScope) != 1 || got.Scope.InScope[0] != want || !auditHas(audit, "engagement.scope.update") {
+		t.Fatalf("scope not persisted/audited: %+v err=%v", got, err)
+	}
+	for _, bad := range []string{"1234", "pe_*", strings.ToUpper(entity), entity + " "} {
+		raw, _ := json.Marshal(map[string]any{"in_scope": []map[string]string{{"kind": "process", "value": bad}}})
+		rec = engCall(rt.updateScope, http.MethodPut, string(raw))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("accepted %q: %d", bad, rec.Code)
+		}
+		got, _ = repo.GetByID(context.Background(), "eng-1")
+		if len(got.Scope.InScope) != 1 || got.Scope.InScope[0] != want {
+			t.Fatal("invalid edit changed durable scope")
+		}
+	}
+}
+
+// TestEngagementScansCarryQueueState: a retried job keeps the stage of the earlier attempt, so the
+// list must carry the queue state of the running scan beside it.
+func TestEngagementScansCarryQueueState(t *testing.T) {
+	rt, _, _ := newEngRouter(t)
+	jobs := memory.NewScanJobStore()
+	job := ports.ScanJob{ID: "job-r", EngagementID: "eng-1", Kind: "sbom", Status: ports.ScanRunning, Stage: "deriving findings", Progress: 92, StartedAt: time.Date(2026, 9, 5, 9, 0, 0, 0, time.UTC)}
+	if err := jobs.CreateRunning(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	rt.SetScanJobs(jobs)
+	list := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		rt.listEngagements(rec, httptest.NewRequest(http.MethodGet, "/api/v1/engagements", nil))
+		return rec
+	}
+	row := func() map[string]any {
+		rec := list()
+		var rows []map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &rows); rec.Code != http.StatusOK || err != nil || len(rows) != 1 {
+			t.Fatalf("list: code=%d err=%v body=%s", rec.Code, err, rec.Body.String())
+		}
+		return rows[0]
+	}
+	absent := func(name string) {
+		t.Helper()
+		if got, ok := row()["last_scan_queue_state"]; ok {
+			t.Fatalf("%s: last_scan_queue_state = %v, want absent", name, got)
+		}
+	}
+
+	absent("reader not wired")
+	reader := &queuedScansFake{scan: &ports.HostScan{ID: "job-r", QueueState: "retry"}}
+	rt.SetQueuedScans(reader)
+	if got := row(); got["last_scan_queue_state"] != "retry" || got["last_scan_stage"] != "deriving findings" {
+		t.Fatalf("retrying scan row = %v", got)
+	}
+	if reader.tenant != shared.DefaultTenant || len(reader.ids) != 1 || reader.ids[0] != "eng-1" {
+		t.Fatalf("reader got tenant %q ids %v", reader.tenant, reader.ids)
+	}
+	reader.scan = &ports.HostScan{ID: "job-newer", QueueState: "retry"}
+	absent("another job")
+	reader.err = errors.New("queue down")
+	if rec := list(); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("reader error: code=%d, want 500", rec.Code)
+	}
+	job.Status = ports.ScanSucceeded
+	if err := jobs.Save(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	reader.calls = 0
+	absent("finished job")
+	if reader.calls != 0 {
+		t.Fatalf("reader called %d times for a finished job", reader.calls)
 	}
 }

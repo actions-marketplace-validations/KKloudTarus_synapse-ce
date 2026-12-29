@@ -6,14 +6,21 @@ package syft
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/sbom"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/anchore"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 )
 
@@ -27,6 +34,12 @@ func sourceScheme(targetRef string) string {
 	}
 	return "dir"
 }
+
+// fixedEnv applies to every start of Syft and wins over the operator's own settings. By default Syft runs `go list`
+// in the scanned folder when go is on PATH. That can rewrite go.mod, contact hosts that an untrusted go.mod names, and
+// add packages from a module cache that the cache identity does not cover. Syft also asks its vendor for a new
+// version on every scan, which an offline scan must not do.
+var fixedEnv = []string{"SYFT_GOLANG_USE_PACKAGES_LIB=false", "SYFT_CHECK_FOR_APP_UPDATE=false"}
 
 // Generator runs Syft to produce an SBOM. bin is the Syft executable (path or name).
 type Generator struct {
@@ -49,6 +62,135 @@ func New(bin string) *Generator {
 func (g *Generator) WithRunner(r ports.ToolRunner) *Generator { g.runner = r; return g }
 
 var _ ports.SBOMGenerator = (*Generator)(nil)
+var _ ports.SBOMProducerIdentity = (*Generator)(nil)
+
+// SBOMProducerIdentity includes the executable contents and the effective configuration
+// loaded in the same execution boundary as the scan. Unidentifiable inputs disable both
+// cache lookup and storage without changing normal generation.
+func (g *Generator) SBOMProducerIdentity(ctx context.Context, targetRef string) (string, bool, error) {
+	// A sandbox may resolve a bare name against a curated PATH rather than the host PATH.
+	if g.runner != nil && !filepath.IsAbs(g.bin) {
+		return "", false, nil
+	}
+	resolved, err := exec.LookPath(g.bin)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve syft executable: %w", err)
+	}
+	cacheable, inputs, err := syftInputCacheable(ctx, targetRef)
+	if err != nil || !cacheable {
+		return "", false, err
+	}
+	file, err := os.Open(resolved)
+	if err != nil {
+		return "", false, fmt.Errorf("open syft executable: %w", err)
+	}
+	h := sha256.New()
+	_, err = io.Copy(h, file)
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		return "", false, fmt.Errorf("read syft executable")
+	}
+	binaryHash := h.Sum(nil)
+
+	dir, err := anchore.WorkFolder("syft")
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	result, err := g.start(ctx, dir, targetRef, 10*time.Second, 1<<20, "config", "--load")
+	// Runner errors and stderr can contain configuration secrets; never expose them.
+	if err != nil || result.ExitCode != 0 || result.TimedOut || result.Truncated || len(result.Stdout) == 0 || len(result.Stdout) > 1<<20 || len(result.Stderr) > 1<<20 {
+		return "", false, nil
+	}
+	var config struct {
+		Enrich []string `yaml:"enrich"`
+		Golang struct {
+			SearchLocalModCacheLicenses bool `yaml:"search-local-mod-cache-licenses"`
+			SearchLocalVendorLicenses   bool `yaml:"search-local-vendor-licenses"`
+			SearchRemoteLicenses        bool `yaml:"search-remote-licenses"`
+			UsePackagesLib              bool `yaml:"use-packages-lib"`
+		} `yaml:"golang"`
+		JavaScript struct {
+			SearchRemoteLicenses bool `yaml:"search-remote-licenses"`
+		} `yaml:"javascript"`
+		Python struct {
+			SearchRemoteLicenses bool `yaml:"search-remote-licenses"`
+		} `yaml:"python"`
+	}
+	var document yaml.Node
+	if yaml.Unmarshal(result.Stdout, &document) != nil || document.Kind != yaml.DocumentNode || len(document.Content) != 1 || document.Content[0].Kind != yaml.MappingNode {
+		return "", false, nil
+	}
+	hasEnrich := false
+	for i := 0; i+1 < len(document.Content[0].Content); i += 2 {
+		if document.Content[0].Content[i].Value == "enrich" {
+			hasEnrich = true
+		}
+	}
+	if !hasEnrich || document.Decode(&config) != nil || len(config.Enrich) != 0 ||
+		config.Golang.SearchLocalModCacheLicenses || config.Golang.SearchLocalVendorLicenses ||
+		config.Golang.SearchRemoteLicenses || config.Golang.UsePackagesLib ||
+		config.JavaScript.SearchRemoteLicenses || config.Python.SearchRemoteLicenses {
+		return "", false, nil
+	}
+	// The output names the working folder when Syft was given the empty configuration in it.
+	configHash := sha256.Sum256(bytes.ReplaceAll(result.Stdout, []byte(dir), nil))
+	return fmt.Sprintf("syft:v3:%x:%x:%s", binaryHash, configHash, inputs), true, nil
+}
+
+// Maven resolution can read mutable local or remote POMs not represented by the
+// target digest. Images and archives can contain such inputs without exposing their
+// names to a filesystem walk, so decline caching rather than assume they are absent.
+func syftInputCacheable(ctx context.Context, targetRef string) (bool, string, error) {
+	if sourceScheme(targetRef) != "dir" {
+		return false, "", nil
+	}
+	const maxEntries = 300000 // At most the SBOM cache's fingerprint walk budget.
+	entries := 0
+	cacheable := true
+	// Syft can catalog any file, so its identity covers the content of every regular file. The SBOM cache key is
+	// file metadata only; two trees that share path, size and modification time would otherwise share an entry.
+	inputs := newContentDigest(targetRef)
+	err := filepath.WalkDir(targetRef, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries++
+		if entries > maxEntries || entry.Type()&os.ModeSymlink != 0 {
+			cacheable = false
+			return fs.SkipAll
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		name := strings.ToLower(entry.Name())
+		ext := strings.ToLower(filepath.Ext(name))
+		switch ext {
+		case ".pom", ".jar", ".war", ".ear", ".jpi", ".hpi", ".zip", ".tar", ".gz", ".tgz":
+			cacheable = false
+			return fs.SkipAll
+		}
+		if name == "pom.xml" {
+			cacheable = false
+			return fs.SkipAll
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		if !inputs.add(path) {
+			cacheable = false
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if err != nil || !cacheable {
+		return false, "", err
+	}
+	return true, inputs.sum256(), nil
+}
 
 // Generate runs `syft scan dir:<target> -o cyclonedx-json` and maps the result
 // to the domain SBOM. argv (no shell); the `dir:` source scheme both pins the
@@ -66,31 +208,44 @@ func (g *Generator) Generate(ctx context.Context, targetRef string) (*sbom.SBOM,
 	return &sbom.SBOM{TargetRef: targetRef, Source: "syft", GeneratorVersion: ver, Components: comps, Dependencies: deps, Raw: out}, nil
 }
 
-// run executes Syft (sandboxed when a runner is set, else direct os/exec) and returns the
-// raw CycloneDX bytes. The sandbox does not change argv or output – only how Syft runs.
+// run executes Syft and returns the raw CycloneDX bytes.
 func (g *Generator) run(ctx context.Context, targetRef string) ([]byte, error) {
-	args := []string{"scan", sourceScheme(targetRef) + ":" + targetRef, "-o", "cyclonedx-json", "-q"}
-	if g.runner != nil {
-		// Isolated sandbox: bind the target dir read-only (the acquired workspace usually
-		// lives under /tmp, which the sandbox masks with a fresh tmpfs); the SBOM goes to
-		// stdout (captured). Offline tool → no egress needed.
-		res, err := g.runner.Run(ctx, ports.ToolSpec{Name: g.bin, Args: args, ReadOnlyPaths: []string{targetRef}})
-		if err != nil {
-			return nil, fmt.Errorf("syft scan %q (sandboxed): %w: %s", targetRef, err, truncate(string(res.Stderr), 300))
-		}
-		if res.ExitCode != 0 {
-			return nil, fmt.Errorf("syft scan %q: exit %d: %s", targetRef, res.ExitCode, truncate(string(res.Stderr), 300))
-		}
-		return res.Stdout, nil
-	}
-	var stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, g.bin, args...)
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	target, err := filepath.Abs(targetRef) // Syft does not start in this process's working folder
 	if err != nil {
-		return nil, fmt.Errorf("syft scan %q: %w: %s", targetRef, err, truncate(stderr.String(), 300))
+		return nil, fmt.Errorf("resolve syft target: %w", err)
 	}
-	return out, nil
+	dir, err := anchore.WorkFolder("syft")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	res, err := g.start(ctx, dir, target, 0, 0, "scan", sourceScheme(target)+":"+target, "-o", "cyclonedx-json", "-q")
+	if err != nil {
+		return nil, fmt.Errorf("syft scan %q: %w: %s", targetRef, err, truncate(string(res.Stderr), 300))
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("syft scan %q: exit %d: %s", targetRef, res.ExitCode, truncate(string(res.Stderr), 300))
+	}
+	return res.Stdout, nil
+}
+
+// start runs Syft in dir, an empty folder of the caller. Syft loads .syft.yaml and similar files from its working
+// folder, so it must never start in the scanned one. The limits apply to the sandbox; zero means its defaults.
+func (g *Generator) start(ctx context.Context, dir, target string, timeout time.Duration, maxOut int, args ...string) (ports.ToolResult, error) {
+	if g.runner != nil {
+		// Isolated sandbox: bind the target dir read-only (the acquired workspace usually lives under /tmp, which
+		// the sandbox masks with a fresh tmpfs). Offline tool, so no egress. It has its own clean environment.
+		return g.runner.Run(ctx, ports.ToolSpec{
+			Name: g.bin, Args: args, ReadOnlyPaths: []string{target}, Workdir: dir, Env: fixedEnv,
+			Timeout: timeout, MaxOutputBytes: maxOut,
+		})
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return anchore.Run(ctx, "syft", g.bin, dir, target, fixedEnv, args...)
 }
 
 // --- CycloneDX JSON (minimal subset we consume) ---
@@ -221,9 +376,11 @@ func (c cdxComponent) primaryLocation() (path, layerID string) {
 }
 
 // rootLockfiles are hoisted lockfiles whose path carries no per-workspace scope
-// signal (all workspaces' deps are flattened into them).
+// signal (all workspaces' deps are flattened into them). Syft reads bun.lock and
+// deno.lock as well, so they rank with the other JavaScript lockfiles.
 var rootLockfiles = map[string]bool{
 	"package-lock.json": true, "pnpm-lock.yaml": true, "yarn.lock": true, "npm-shrinkwrap.json": true,
+	"bun.lock": true, "deno.lock": true,
 	"gemfile.lock": true, "go.sum": true, "cargo.lock": true, "poetry.lock": true, "pipfile.lock": true,
 	"composer.lock": true,
 }
@@ -278,7 +435,7 @@ func parseCycloneDX(data []byte) ([]sbom.Component, []sbom.Dependency, string, e
 		comp := sbom.Component{
 			Name: c.Name, Version: c.Version, PURL: c.PURL, CPE: c.CPE,
 			Location:       loc,
-			Scope:          sbom.ClassifyScope(loc, c.Scope),
+			Scope:          sbom.ClassifyScope("/", loc, c.Scope), // Syft locations are rooted at the scanned source
 			Supplier:       supplier,
 			SupplierSource: supplierSrc,
 			LayerID:        layerID,

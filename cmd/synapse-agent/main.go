@@ -223,6 +223,8 @@ type config struct {
 	responseTrustFile       string
 	responseObserverEnabled bool
 	responseObserverDelay   time.Duration
+	certificateStatus       bool
+	renewCertificate        bool
 }
 
 func main() {
@@ -233,6 +235,14 @@ func main() {
 		log.Fatalf("synapse-agent: %v", err)
 	}
 	cfg := parseConfig()
+	if cfg.certificateStatus || cfg.renewCertificate {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := runCertificateCommand(ctx, cfg, os.Stdout); err != nil {
+			log.Fatalf("synapse-agent: %v", err)
+		}
+		return
+	}
 	if cfg.baseURL == "" {
 		log.Fatal("synapse-agent: SYNAPSE_FLEET_URL (or -url) is required")
 	}
@@ -305,6 +315,8 @@ func parseConfig() config {
 	flag.DurationVar(&cfg.poll, "poll", 60*time.Second, "poll interval between claim cycles")
 	flag.IntVar(&cfg.maxOrders, "max-orders", 8, "max work orders to claim per cycle")
 	flag.BoolVar(&cfg.once, "once", false, "run a single cycle then exit")
+	flag.BoolVar(&cfg.certificateStatus, "certificate-status", false, "show the local client certificate expiry and next action, then exit")
+	flag.BoolVar(&cfg.renewCertificate, "renew-certificate", false, "renew the enrolled client certificate over fleet HTTPS with the service stopped, then exit")
 	flag.StringVar(&cfg.detectClasses, "detect-classes", os.Getenv("SYNAPSE_DETECT_CLASSES"), "comma-separated eBPF detection classes to run (process,network,file,privilege); empty = detection engine off (#422, Linux+root only)")
 	flag.Float64Var(&cfg.detectCeiling, "detect-ceiling", parseCeiling(os.Getenv("SYNAPSE_DETECT_CPU_CEIL_PCT")), "CPU ceiling percent for the detection engine; over it, classes are shed in a defined order (0 = no shedding)")
 	flag.Int64Var(&cfg.spoolBytes, "telemetry-spool-bytes", parsePositiveBytes(os.Getenv("SYNAPSE_TELEMETRY_SPOOL_BYTES"), 512<<20), "maximum bytes retained by the priority telemetry WAL")
@@ -320,6 +332,9 @@ func parseConfig() config {
 	flag.BoolVar(&cfg.responseObserverEnabled, "response-observer", envEnabled(os.Getenv("SYNAPSE_RESPONSE_OBSERVER_ENABLED")), "enable independent response post-condition observation (requires process detection and a server-assigned asset)")
 	flag.DurationVar(&cfg.responseObserverDelay, "response-observer-delay", parsePositiveDuration(os.Getenv("SYNAPSE_RESPONSE_OBSERVER_DELAY"), 5*time.Second), "delay before emitting a verdict-free response readiness report")
 	flag.Parse()
+	if cfg.certificateStatus || cfg.renewCertificate {
+		return cfg
+	}
 	if cfg.responseObserverEnabled {
 		classes, err := parseDetectClasses(cfg.detectClasses)
 		if err != nil {
@@ -357,6 +372,9 @@ type runner struct {
 	responseObserver  responseObservationRunner
 	cfg               config
 	store             *fleetclient.CredentialStore
+	// telemetryDelivery measures first-send wait, request duration and retries for
+	// the telemetry shipper. Nil disables the measurements.
+	telemetryDelivery *telemetryDeliveryMetrics
 }
 
 func (r *runner) run(ctx context.Context) error {
@@ -697,7 +715,7 @@ func (r *runner) submitResponseResult(ctx context.Context, cred fleetclient.Cred
 	request := fleetclient.ResponseResultRequest{
 		Status: status, Reason: reason, AttemptKey: result.AttemptKey,
 		CommandDigest: result.CommandDigest, ExecutionState: result.State, ObservedRadius: result.ObservedRadius,
-		AffectedCount: result.AffectedCount, AlreadyApplied: result.AlreadyApplied, CompletedAt: result.CompletedAt,
+		AffectedCount: result.AffectedCount, AlreadyApplied: result.AlreadyApplied, CompletedAt: result.CompletedAt, ReplacementProcessEntityID: result.ReplacementProcessEntityID,
 		LeaseID: result.LeaseID,
 	}
 	if err := r.api.SubmitResponseResult(ctx, cred.Token, orderID, request); err != nil {

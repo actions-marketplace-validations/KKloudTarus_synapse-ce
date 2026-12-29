@@ -33,6 +33,17 @@ type Service struct {
 	notifications             ports.NotificationOutbox
 	notificationFacts         ports.NotificationLifecycleFactsReader
 	notificationLocker        ports.EngagementMutationLocker
+	localScopeCheck           func(path string) error
+}
+
+// SetLocalScopeCheck installs the operator's floor on local repository targets. An in-scope repo
+// entry naming an absolute path the floor refuses is rejected when the scope is written, so a scope
+// cannot authorize a target the executor will refuse (#1701). Nil, the default, checks nothing; the
+// acquirer enforces the floor at execution either way.
+func (s *Service) SetLocalScopeCheck(check func(path string) error) { s.localScopeCheck = check }
+
+func (s *Service) checkLocalScope(e *domain.Engagement, inherited []domain.Target) error {
+	return domain.CheckLocalRepos(e.Scope.InScope, inherited, s.localScopeCheck)
 }
 
 // NewService wires the engagement use case with its driven ports.
@@ -78,6 +89,7 @@ type CreateInput struct {
 	Client                                 string
 	InScope                                []domain.Target
 	OutOfScope                             []domain.Target
+	InheritedInScope                       []domain.Target // entries copied from a predecessor; the local floor does not re-judge them
 	AuthorizedFrom                         *time.Time
 	AuthorizedTo                           *time.Time
 	Timezone                               string
@@ -357,6 +369,9 @@ func (s *Service) create(ctx context.Context, in CreateInput, id shared.ID) (*do
 	if err := e.SetScope(in.InScope, in.OutOfScope, now); err != nil {
 		return nil, err
 	}
+	if err := s.checkLocalScope(e, in.InheritedInScope); err != nil {
+		return nil, err
+	}
 	if err := e.SetAuthorizationWindow(in.AuthorizedFrom, in.AuthorizedTo, in.Timezone, now); err != nil {
 		return nil, err
 	}
@@ -382,6 +397,32 @@ func (s *Service) Get(ctx context.Context, tenantID, id shared.ID) (*domain.Enga
 	return s.repo.GetByIDInTenant(ctx, tenantID, id)
 }
 
+// RequireVisible checks ownership without loading the engagement's targets when the store supports it.
+func (s *Service) RequireVisible(ctx context.Context, tenantID, id shared.ID) error {
+	if checker, ok := s.repo.(ports.EngagementTenantChecker); ok {
+		visible, err := checker.EngagementInTenant(ctx, tenantID, id)
+		if err != nil {
+			return err
+		}
+		if !visible {
+			return shared.ErrNotFound
+		}
+		return nil
+	}
+	_, err := s.Get(ctx, tenantID, id)
+	return err
+}
+
+// InternalContextInTenant distinguishes owned internal contexts for releasing pre-existing holds.
+// Repositories without the classification probe retain their normal tenant-scoped visibility.
+func (s *Service) InternalContextInTenant(ctx context.Context, tenantID, id shared.ID) (bool, error) {
+	if reader, ok := s.repo.(ports.EngagementContextReader); ok {
+		return reader.InternalContextInTenant(ctx, tenantID, id)
+	}
+	_, err := s.Get(ctx, tenantID, id)
+	return false, err
+}
+
 // List returns engagements for a tenant (zero tenant = all, single-tenant mode).
 func (s *Service) List(ctx context.Context, tenantID shared.ID) ([]*domain.Engagement, error) {
 	return s.repo.List(ctx, tenantID)
@@ -400,6 +441,9 @@ func (s *Service) UpdateScope(ctx context.Context, actor string, tenantID, id sh
 		now := s.clock.Now()
 		cp := *current
 		if err := cp.SetScope(in, out, now); err != nil {
+			return err
+		}
+		if err := s.checkLocalScope(&cp, current.Scope.InScope); err != nil {
 			return err
 		}
 		cp.Audit.UpdatedBy = actor

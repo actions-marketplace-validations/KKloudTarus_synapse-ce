@@ -242,6 +242,14 @@ func (rt *Router) runSCAScan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: msg})
 		return
 	}
+	// The operator's floor on local paths (#1701). The acquirer enforces it again at execution; this
+	// copy answers 400 at submit instead of accepting the scan and failing it asynchronously.
+	if !usingImportedSBOM && (req.Kind == "" || req.Kind == ports.TargetLocal) && rt.localTargetCheck != nil {
+		if err := rt.localTargetCheck(strings.TrimSpace(req.Target)); err != nil {
+			writeError(w, rt.log, err)
+			return
+		}
+	}
 	if msg := validateScanMode(req.Mode); msg != "" {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: msg})
 		return
@@ -342,7 +350,7 @@ func (rt *Router) scanStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, rt.log, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, job)
+	rt.writeScanJob(w, r, job)
 }
 
 // scanJob returns one asynchronous scan by job ID. The job is resolved first, then its
@@ -362,7 +370,23 @@ func (rt *Router) scanJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, rt.log, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, job)
+	rt.writeScanJob(w, r, job)
+}
+
+// scanJobView adds the queue state of a running scan to its stored job.
+type scanJobView struct {
+	ports.ScanJob
+	QueueState string `json:"queue_state,omitempty"`
+}
+
+func (rt *Router) writeScanJob(w http.ResponseWriter, r *http.Request, job ports.ScanJob) {
+	id := shared.ID(job.EngagementID)
+	states, err := rt.scanQueueStates(r.Context(), map[shared.ID]ports.ScanJob{id: job})
+	if err != nil {
+		writeError(w, rt.log, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, scanJobView{ScanJob: job, QueueState: states[id]})
 }
 
 // latestScan returns the engagement's most recent full scan result (JSON) so the

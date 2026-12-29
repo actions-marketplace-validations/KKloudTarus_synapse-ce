@@ -1,14 +1,7 @@
-CC = "commentOnlyLine"
+from pathlib import Path
+from runpy import run_path
 
-
-def r(**k):
-    k.setdefault("lang", "py")
-    k.setdefault("owasp", "")
-    k.setdefault("effort", 15)
-    k.setdefault("tags", ["sast", "python", "security"])
-    k.setdefault("cat_desc", k["desc"])
-    k.setdefault("skip", CC)
-    return k
+r = run_path(str(Path(__file__).with_name("python_rule_defaults.py")))["security_rule"]
 
 
 # Python security pack, second batch: Django/Flask config, SQL string-building, archive extraction,
@@ -38,7 +31,7 @@ RULES = [
       remediation="Use subprocess.run([...], shell=False) with an argument list.",
       source="https://cwe.mitre.org/data/definitions/78.html",
       re=r"subprocess\.getoutput\s*\(", nc="out = subprocess.getoutput(cmd)", c="out = subprocess.run(args, capture_output=True).stdout"),
-    r(id="python-django-allowed-hosts-wildcard", type="hotspot", qual="sec", sev="medium", cwe="CWE-346", owasp="A05:2021",
+    r(id="python-django-allowed-hosts-wildcard", type="hotspot", qual="sec", sev="medium", cwe="CWE-346", owasp="A07:2021",
       title="Wildcard ALLOWED_HOSTS", desc="ALLOWED_HOSTS = [\"*\"] accepts any Host header.",
       rationale="A wildcard host allowlist enables Host-header poisoning (cache, password-reset links).",
       remediation="List the exact hostnames the site serves.",

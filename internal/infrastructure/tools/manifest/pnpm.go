@@ -3,10 +3,28 @@ package manifest
 import (
 	"strings"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/KKloudTarus/synapse-ce/internal/domain/sbom"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/ownsbom"
 )
+
+// Reuse the owned parser's exact snapshot traversal from the checksum pass.
+// Importer-only files have no package records, so keep their direct declarations.
+func collectPnpmScopes(scopes map[string]string, comps []sbom.Component, data []byte) {
+	if len(comps) == 0 {
+		for key, scope := range parsePnpmScopes(data) {
+			scopes[key] = sbom.MergeScope(scopes[key], scope)
+		}
+		return
+	}
+	for _, c := range comps {
+		key := c.Name + "@" + c.Version
+		if current, ok := scopes[key]; ok {
+			scopes[key] = sbom.MergeScope(current, c.Scope)
+		} else {
+			scopes[key] = c.Scope
+		}
+	}
+}
 
 type pnpmLock struct {
 	Importers map[string]pnpmImporter `yaml:"importers"`
@@ -27,15 +45,11 @@ type pnpmDep struct {
 	Version string `yaml:"version"`
 }
 
-// parsePnpmScopes attributes each resolved package (name@version) to a scope by
-// which workspace importer declares it (pnpm hoists all workspaces into one root
-// lock, losing the per-workspace signal otherwise). A dep declared by a production
-// importer is production; one declared only under examples/ or test/ takes that
-// scope; devDependencies are development. Returns name@version -> scope for the
-// direct deps it can attribute (the common case for stale vulnerable pins).
+// parsePnpmScopes recovers direct scope from a partial lock with only importers.
 func parsePnpmScopes(data []byte) map[string]string {
 	var lock pnpmLock
-	if yaml.Unmarshal(data, &lock) != nil {
+	root, err := ownsbom.PnpmProjectDocument(data)
+	if err != nil || root.Decode(&lock) != nil {
 		return nil
 	}
 	best := map[string]string{} // name@version -> most-production scope seen
@@ -49,7 +63,7 @@ func parsePnpmScopes(data []byte) map[string]string {
 		}
 	}
 	apply := func(dir string, imp pnpmImporter) {
-		base := sbom.ClassifyScope(dir+"/package.json", "")
+		base := sbom.ClassifyScope("", dir+"/package.json", "") // importer keys are relative to the lock
 		prodScope := base
 		devScope := base
 		if base == sbom.ScopeProduction {

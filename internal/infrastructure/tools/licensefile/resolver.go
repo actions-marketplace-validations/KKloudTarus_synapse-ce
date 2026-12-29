@@ -8,50 +8,57 @@
 // a license file at the workspace root → the project's own (FIRST-PARTY) components,
 // not every dependency declared in the root manifest (that would mis-license deps);
 // node_modules/<pkg>/LICENSE, vendor/<mod>/LICENSE, packages/<pkg>/LICENSE, etc. →
-// the enclosing dependency, by directory name.
+// the enclosing dependency. Go notices require the exact vendored module path and version;
+// a notice in a module subfolder is recorded with that folder as its scope (gosubfolder.go).
 //
-// Deterministic, offline, read-only, best-effort, and bounded. It only fills components
-// that still have NO license (never overwrites declared/registry data).
+// The offline walk fills missing licenses and compares npm declarations with local evidence.
 package licensefile
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/sbom"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/licensetext"
+	"github.com/KKloudTarus/synapse-ce/internal/platform/fssecurity"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 )
 
 const (
 	maxFiles        = 50000   // bound the walk (workspace size is capped upstream)
 	maxLicenseBytes = 1 << 20 // a LICENSE file is small; cap the read defensively
+
+	maxSubfolderBytes = 16 << 20 // total text read from Go module subfolders; classifying costs seconds per 16 MiB
 )
 
 // skipDir names are never worth walking for license files.
 var skipDir = map[string]bool{".git": true, ".hg": true, ".svn": true, ".idea": true, ".vscode": true}
 
 // Resolver classifies workspace LICENSE files and fills missing component licenses.
-type Resolver struct{}
+type Resolver struct{ maxFiles int }
 
 // New returns a resolver.
-func New() *Resolver { return &Resolver{} }
+func New() *Resolver { return &Resolver{maxFiles: maxFiles} }
 
 var _ ports.LicenseFileResolver = (*Resolver)(nil)
 
-// Resolve walks wsDir for license files and fills the license of any component that still
-// has none and matches a file by directory. Returns the number of components resolved.
+// Resolve returns the number of previously unlicensed components resolved by this walk.
 func (r *Resolver) Resolve(ctx context.Context, wsDir string, comps []sbom.Component) int {
 	if strings.TrimSpace(wsDir) == "" {
 		return 0
 	}
 	need := false
 	for i := range comps {
-		if len(comps[i].Licenses) == 0 {
+		// A vendored Go module is walked even when licensed: its subfolders may carry their own notices.
+		if len(comps[i].Licenses) == 0 || len(comps[i].NPMInstallPaths) != 0 || strings.HasPrefix(comps[i].PURL, "pkg:golang/") {
 			need = true
 			break
 		}
@@ -65,9 +72,23 @@ func (r *Resolver) Resolve(ctx context.Context, wsDir string, comps []sbom.Compo
 	// (the project itself) – never to dependencies, which carry their own licenses.
 	byName := map[string]int{}
 	ambiguous := map[string]bool{}
+	root, err := os.OpenRoot(wsDir)
+	if err != nil {
+		return 0
+	}
+	defer func() { _ = root.Close() }()
+	goModules, goPackages := goNoticeIndex(root, comps)
+	npmDirs := make(map[string]int)
 	var firstParty []int
 	for i := range comps {
-		if n := strings.ToLower(strings.TrimSpace(comps[i].Name)); n != "" {
+		for _, dir := range comps[i].NPMInstallPaths {
+			if prev, ok := npmDirs[dir]; ok && prev != i {
+				npmDirs[dir] = -1
+			} else {
+				npmDirs[dir] = i
+			}
+		}
+		if n := strings.ToLower(strings.TrimSpace(comps[i].Name)); n != "" && allowNameMatch(&comps[i]) {
 			if _, ok := byName[n]; ok {
 				ambiguous[n] = true
 			} else {
@@ -79,7 +100,9 @@ func (r *Resolver) Resolve(ctx context.Context, wsDir string, comps []sbom.Compo
 		}
 	}
 
-	resolved, count := 0, 0
+	resolved, count, stopped := 0, 0, false
+	assigned := map[int]bool{}
+	var subfolderNotices []goSubfolderNotice
 	_ = filepath.WalkDir(wsDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -90,6 +113,35 @@ func (r *Resolver) Resolve(ctx context.Context, wsDir string, comps []sbom.Compo
 		if d.IsDir() {
 			if skipDir[d.Name()] {
 				return filepath.SkipDir
+			}
+			if len(npmDirs) != 0 && p != wsDir {
+				rel, err := filepath.Rel(wsDir, p)
+				if err != nil {
+					return nil
+				}
+				dir := filepath.ToSlash(rel)
+				i, ok := npmDirs[dir]
+				if !ok && path.Dir(dir) == "packages" {
+					i, ok = lookup(byName, ambiguous, path.Base(dir))
+					ok = ok && comps[i].Name == path.Base(dir) && slices.Contains(comps[i].NPMInstallPaths, "node_modules/"+comps[i].Name)
+				}
+				if ok && i >= 0 {
+					if count >= r.maxFiles {
+						stopped = true
+						return filepath.SkipAll
+					}
+					count++
+					c := &comps[i]
+					missing := len(c.Licenses) == 0
+					if !installedManifest(root, dir+"/package.json", c) {
+						npmDirs[dir] = -1
+					} else {
+						npmDirs[dir] = i
+						if missing && len(c.Licenses) > 0 {
+							resolved++
+						}
+					}
+				}
 			}
 			return nil
 		}
@@ -102,7 +154,8 @@ func (r *Resolver) Resolve(ctx context.Context, wsDir string, comps []sbom.Compo
 		if !isLicenseFileName(d.Name()) {
 			return nil
 		}
-		if count >= maxFiles {
+		if count >= r.maxFiles {
+			stopped = true
 			return filepath.SkipAll
 		}
 		count++
@@ -111,14 +164,39 @@ func (r *Resolver) Resolve(ctx context.Context, wsDir string, comps []sbom.Compo
 		if relErr != nil {
 			return nil
 		}
-		targets := matchComponents(rel, byName, ambiguous, firstParty)
+		rel = filepath.ToSlash(rel)
+		var targets []int
+		goRoot := false
+		i, npm := npmDirs[path.Dir(rel)]
+		if npm {
+			if i < 0 {
+				return nil
+			}
+			targets = []int{i}
+		} else if file, vendor := strings.CutPrefix(rel, "vendor/"); vendor && (goModules != nil || strings.Contains(file, "/") && strings.Contains(strings.SplitN(file, "/", 2)[0], ".")) {
+			if i, ok := goModules[path.Dir(file)]; ok {
+				if i >= 0 {
+					targets, goRoot = []int{i}, true
+				}
+			} else if i, sub, ok := goNoticeOwner(goModules, path.Dir(file)); ok && sub != "" {
+				if info, err := d.Info(); err == nil && info.Mode().IsRegular() {
+					subfolderNotices = append(subfolderNotices, goSubfolderNotice{index: i, rel: rel, sub: sub, info: info, packages: goPackages[i]})
+				}
+				return nil
+			}
+		} else {
+			targets = matchComponents(rel, byName, ambiguous, firstParty)
+			if len(targets) == 1 && len(comps[targets[0]].NPMInstallPaths) != 0 {
+				return nil
+			}
+		}
 		if len(targets) == 0 {
 			return nil
 		}
 		// Skip the read+classify entirely unless a target still needs a license.
-		needAny := false
+		needAny := npm
 		for _, i := range targets {
-			if len(comps[i].Licenses) == 0 {
+			if len(comps[i].Licenses) == 0 || assigned[i] {
 				needAny = true
 				break
 			}
@@ -126,25 +204,85 @@ func (r *Resolver) Resolve(ctx context.Context, wsDir string, comps []sbom.Compo
 		if !needAny {
 			return nil
 		}
-		id, confidence, ok := licensetext.Classify(readCapped(p), 0)
-		if !ok {
+		info, err := d.Info()
+		if err != nil || !info.Mode().IsRegular() {
 			return nil
+		}
+		data := readCapped(root, rel, info)
+		grants := classifyNotice(ctx, data)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		for _, i := range targets {
 			c := &comps[i]
-			if len(c.Licenses) > 0 {
+			missing := len(c.Licenses) == 0
+			if !missing && !assigned[i] && !npm {
 				continue
 			}
-			c.Licenses = []sbom.License{{SPDXID: id, Name: id}}
-			c.LicenseSource = sbom.LicenseSourceLicenseFile
-			c.LicenseConfidence = "declared"
-			c.LicenseConfidencePct = confidence
-			c.UnknownReason = ""
-			resolved++
+			for _, g := range grants {
+				g.Record(c, rel)
+			}
+			if goRoot && len(grants) == 0 {
+				if listed, code := unclassifiedNotice(rel, data != nil); listed {
+					c.LicenseEvidence = append(c.LicenseEvidence, sbom.LicenseEvidence{Value: unrecognizedLicense, Source: sbom.LicenseSourceLicenseFile, Path: rel})
+					if code && len(c.Licenses) == 0 {
+						markLicenseGap(c)
+					}
+				}
+			}
+			if missing && len(c.Licenses) > 0 {
+				assigned[i] = true
+				resolved++
+			}
 		}
 		return nil
 	})
+	recordGoSubfolderNotices(ctx, root, comps, subfolderNotices, maxSubfolderBytes)
+	if stopped || ctx.Err() != nil {
+		// The walk or the reads ended early, so any vendored module may have notices nobody saw.
+		for _, i := range goModules {
+			if i >= 0 {
+				markLicenseGap(&comps[i])
+			}
+		}
+	}
 	return resolved
+}
+
+// A directory basename cannot establish ownership for a separate package database or release.
+func allowNameMatch(c *sbom.Component) bool {
+	kind, _, _ := strings.Cut(c.PURL, "/")
+	switch kind {
+	case "pkg:golang", "pkg:apk", "pkg:rpm", "pkg:deb":
+		return false
+	case "pkg:pypi", "pkg:maven", "pkg:npm":
+		return len(c.NPMInstallPaths) > 0 || c.UnknownReason == ""
+	}
+	return true
+}
+
+// An installed manifest, when present, must confirm the locked package before
+// its declaration or its adjacent notices can be attributed to that slot.
+func installedManifest(root *os.Root, file string, c *sbom.Component) bool {
+	info, err := root.Lstat(file)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	if !info.Mode().IsRegular() {
+		return false
+	}
+	var pkg struct {
+		Name, Version string
+		License       json.RawMessage
+	}
+	if json.Unmarshal(readCapped(root, file, info), &pkg) != nil || pkg.Name != c.Name || pkg.Version != c.Version {
+		return false
+	}
+	var value string
+	if len(pkg.License) > 0 && json.Unmarshal(pkg.License, &value) == nil {
+		c.DeclareLicense(sbom.LicenseSourceManifest, file, value)
+	}
+	return true
 }
 
 // matchComponents maps a license file (path relative to the workspace) to component
@@ -187,26 +325,25 @@ func lookup(byName map[string]int, ambiguous map[string]bool, name string) (int,
 	return idx, ok
 }
 
-// isLicenseFileName matches common license-text file names (NOTICE is attribution, not a
-// license, so it is intentionally excluded).
+// isLicenseFileName matches common license-text file names, including suffixed notices such
+// as LICENSE.md, LICENSE-MIT or LICENSE-SQLITE_VEC (NOTICE is attribution, not a license, so it
+// is intentionally excluded).
 func isLicenseFileName(name string) bool {
-	base := strings.ToLower(name)
-	for _, p := range []string{"license", "licence", "copying", "unlicense"} {
-		if base == p || strings.HasPrefix(base, p+".") {
-			return true
-		}
-	}
-	return false
+	ok, _, _ := licensetext.NoticeName(name)
+	return ok
 }
 
-func readCapped(path string) []byte {
-	f, err := os.Open(path)
+func readCapped(root *os.Root, rel string, info fs.FileInfo) []byte {
+	if info.Size() > maxLicenseBytes {
+		return nil
+	}
+	f, err := fssecurity.OpenWalkFile(root, rel, info)
 	if err != nil {
 		return nil
 	}
 	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(io.LimitReader(f, maxLicenseBytes))
-	if err != nil {
+	data, err := io.ReadAll(io.LimitReader(f, maxLicenseBytes+1))
+	if err != nil || len(data) > maxLicenseBytes {
 		return nil
 	}
 	return data

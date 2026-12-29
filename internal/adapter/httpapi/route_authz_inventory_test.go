@@ -38,13 +38,11 @@ var publicRoutePatterns = map[string]string{
 // registeredRoutes parses router.go into the routes it actually registers. Parsing rather than
 // matching text is what makes the guards below hard to fool: a registration written across several
 // lines, one built with mux.Handle, or a line that merely mentions rt.authz in a comment all read
-// correctly, and a form the parser does not model is a failure rather than a silent skip.
+// correctly, and a form the parser does not model is a failure rather than a silent skip. The outer
+// mux Router.Handler builds is left out here: TestEveryNonHumanRouteHasAReasonedEntry reads it.
 func registeredRoutes(t *testing.T) []RouteRegistration {
 	t.Helper()
-	routes, err := ParseRouteRegistrations("router.go")
-	if err != nil {
-		t.Fatalf("read the route table: %v", err)
-	}
+	routes, _ := routerRegistrations(t)
 	if len(routes) < 100 {
 		t.Fatalf("found %d route registrations; the inventory is no longer reading the route table", len(routes))
 	}
@@ -97,77 +95,223 @@ func TestPublicRouteExceptionsAreAllRegistered(t *testing.T) {
 }
 
 // TestTenantScopedRoutesAreCoveredByTheHostileHarness reports how much of the tenant-scoped
-// surface the cross-tenant harness actually probes, so the gap is visible and cannot grow.
+// surface the cross-tenant harness actually proves, so the gap is visible and cannot grow.
 //
 // Coverage is measured on the WHOLE pattern with its parameters filled in, not on the fixed prefix
 // before the first parameter. Measuring the prefix counts every route under /api/v1/engagements as
 // covered the moment the harness mentions any engagement path once, so the number rises with each
 // new route and the guard can never fire for the case it exists to catch.
+//
+// A route earns credit only with a completed owner outcome: a read whose owned result the
+// generated sweep asserts (a seed declares that the route serves tenantA its own data, and the sweep
+// fails by name when it does not), or a write whose stored effect the write sweep reads back
+// (harnessWriteStoredEffect: tenantA's own write changed what tenantA's GET of that path, or its
+// nearest parent, returns). Both sweeps also send tenantB's request for the same path, so every
+// credited route carries its unrelated-tenant check. A write that only answered tenantA with a
+// success shows a status, not a stored effect, and stays unmeasured. A request
+// the harness merely sends does not earn credit: a cross-tenant denial, an absent-object control or
+// a request the owner's role is refused proves the guard turns something away, not that the owner's
+// operation completed. Those are reported as their own categories and stay unmeasured.
 func TestTenantScopedRoutesAreCoveredByTheHostileHarness(t *testing.T) {
 	harness := harnessSource(t)
 
 	tenantScoped := map[string]bool{}
 	for _, route := range registeredRoutes(t) {
-		pattern := route.Pattern
-		// Routes under an engagement, a project or an asset carry another tenant's data when the
-		// path id is guessed, which is exactly what the harness exists to reject.
-		if strings.Contains(pattern, "/engagements/{") || strings.Contains(pattern, "/projects/{") || strings.Contains(pattern, "/assets/{") {
-			tenantScoped[pattern] = true
+		// A route that names one tenant's resource by id carries that tenant's data when the id is
+		// guessed or copied, which is exactly what the harness exists to reject.
+		if isTenantScopedPattern(route.Pattern) {
+			tenantScoped[route.Pattern] = true
 		}
 	}
 	if len(tenantScoped) == 0 {
 		t.Fatal("found no tenant-scoped routes; the inventory is no longer reading the route table")
 	}
 
-	// Every (method, path) pair the harness actually sends, including the generated sweep, which
-	// builds its paths from this same route table.
-	type request struct{ method, path string }
-	var sent []request
-	for _, m := range harnessRequest.FindAllStringSubmatch(harness, -1) {
-		sent = append(sent, request{method: strings.ToUpper(m[1]), path: m[2]})
+	var observations []harnessObservation
+	// Owner outcomes: the reads the generated sweep proves serve tenantA its own data, and the writes
+	// the write sweep proves. A route listed as unaddressable cannot also be declared as serving: the
+	// sweep fails on that contradiction, so nothing here credits a route the sweep never reached.
+	for route := range harnessExpectedRoutes() {
+		observations = append(observations, harnessObservation{route: route, kind: harnessOwnerOutcome})
 	}
+	for _, route := range harnessWriteStoredEffect {
+		observations = append(observations, harnessObservation{route: route, kind: harnessOwnerOutcome})
+	}
+	// A proven write without a read-back effect shows that tenantA's request succeeded, not what it
+	// stored, so it is an owner status. A foreign success shown to leave tenantA's record unchanged
+	// is an unrelated-tenant check: tenantA's own write was never sent.
+	for _, route := range harnessWriteProven {
+		observations = append(observations, harnessObservation{route: route, kind: harnessOwnerStatusOnly})
+	}
+	for route := range harnessWriteForeignNoEffect {
+		observations = append(observations, harnessObservation{route: route, kind: harnessForeignCheck})
+	}
+	// Unrelated-tenant checks: every route the generated sweep addresses gets a tenantB probe.
 	for _, route := range tenantScopedGETRoutes(t) {
-		if path := concreteHarnessPath(route); path != "" {
-			sent = append(sent, request{method: "GET", path: path})
-		}
-	}
-	if len(sent) < 40 {
-		t.Fatalf("read %d harness requests; the harness is no longer being parsed", len(sent))
-	}
-
-	covered := 0
-	var uncovered []string
-	for pattern := range tenantScoped {
-		method, path, _ := strings.Cut(pattern, " ")
-		matcher := patternMatcher(path)
-		hit := false
-		for _, req := range sent {
-			if req.method == method && matcher.MatchString(req.path) {
-				hit = true
-				break
-			}
-		}
-		if hit {
-			covered++
+		if _, listed := harnessKnownUnaddressable[route]; listed {
 			continue
 		}
-		uncovered = append(uncovered, pattern)
+		if concreteHarnessPath(route) != "" {
+			observations = append(observations, harnessObservation{route: route, kind: harnessForeignCheck})
+		}
 	}
-	sort.Strings(uncovered)
+	// The hand-written case table: each row names the caller's tenant and the status it expects.
+	rows := harnessCaseRows(harness)
+	if len(rows) < 40 {
+		t.Fatalf("read %d hand-written harness cases; the case table is no longer being parsed", len(rows))
+	}
+	for _, row := range rows {
+		for pattern := range tenantScoped {
+			method, path, _ := strings.Cut(pattern, " ")
+			if row.method == method && patternMatcher(path).MatchString(row.path) {
+				observations = append(observations, harnessObservation{route: pattern, kind: row.kind()})
+			}
+		}
+	}
 
-	// The honest measurement when this guard was rewritten. The ratchet may only improve: raise the
-	// floor when you add coverage, never lower it.
-	const minimumCovered = 94
-	if covered < minimumCovered {
-		t.Errorf("hostile harness covers %d of %d tenant-scoped routes, below the ratchet of %d; add cases rather than lowering the floor.\nUncovered:\n  %s",
-			covered, len(tenantScoped), minimumCovered, strings.Join(uncovered, "\n  "))
+	ledger := reconcileHarnessCoverage(tenantScoped, observations)
+
+	// The honest measurement under the owner-outcome rule. The earlier count credited any request
+	// the harness source mentioned, including cross-tenant denials, requests the owner's role is
+	// refused and writes that only answered tenantA with a success. The ratchet may only improve:
+	// raise the floor when you add coverage, never lower it.
+	const minimumCovered = 179
+	if len(ledger.credited) < minimumCovered {
+		t.Errorf("hostile harness proves an owner outcome on %d of %d tenant-scoped routes, below the ratchet of %d; add cases rather than lowering the floor.\nUnmeasured:\n  %s",
+			len(ledger.credited), len(tenantScoped), minimumCovered, strings.Join(ledger.unmeasured(), "\n  "))
 	}
-	t.Logf("hostile harness covers %d of %d tenant-scoped routes; %d uncovered", covered, len(tenantScoped), len(uncovered))
+	t.Logf("hostile harness proves an owner outcome on %d of %d tenant-scoped routes; %d unmeasured", len(ledger.credited), len(tenantScoped), len(ledger.unmeasured()))
+	t.Logf("unmeasured with only an unrelated-tenant check (%d):\n  %s", len(ledger.foreignOnly), strings.Join(ledger.foreignOnly, "\n  "))
+	t.Logf("unmeasured with only an absent-object control (%d):\n  %s", len(ledger.absentOnly), strings.Join(ledger.absentOnly, "\n  "))
+	t.Logf("unmeasured with only an owner success status, no owned result or stored effect (%d):\n  %s", len(ledger.statusOnly), strings.Join(ledger.statusOnly, "\n  "))
+	t.Logf("unmeasured with only requests the caller is refused (%d):\n  %s", len(ledger.rejectedOnly), strings.Join(ledger.rejectedOnly, "\n  "))
+	t.Logf("unmeasured with no observation (%d)", len(ledger.unobserved))
 }
 
-// harnessRequest matches the http.MethodX, "/path" pairs the harness sends, which is how a request
-// appears both in its table entries and in its inline assertions.
-var harnessRequest = regexp.MustCompile(`http\.Method(\w+),\s*"(/[^"]*)"`)
+// harnessObservationKind is what one harness request shows about a route.
+type harnessObservationKind int
+
+const (
+	// harnessOwnerOutcome is a completed owner operation: an owned read result or a stored write
+	// effect, proven by a sweep that also sent the unrelated tenant's request.
+	harnessOwnerOutcome harnessObservationKind = iota
+	// harnessForeignCheck is an unrelated tenant turned away from the owner's path.
+	harnessForeignCheck
+	// harnessAbsentControl is the owner's own tenant asking for an object that does not exist.
+	harnessAbsentControl
+	// harnessRejected is a request the caller's role or authentication is refused. It shows the
+	// authorization guard, not tenant isolation, and never earns owner credit.
+	harnessRejected
+	// harnessOwnerStatusOnly is an owner request expected to succeed whose result the case table
+	// does not inspect. A status alone does not show the owned result, so it earns no credit.
+	harnessOwnerStatusOnly
+)
+
+type harnessObservation struct {
+	route string
+	kind  harnessObservationKind
+}
+
+// harnessCoverageLedger splits the tenant-scoped routes by the strongest evidence the harness holds
+// for each. Every route lands in exactly one list, so the lists add up to the inventory and no
+// observation source adds a denominator of its own.
+type harnessCoverageLedger struct {
+	credited, foreignOnly, absentOnly, statusOnly, rejectedOnly, unobserved []string
+}
+
+func (l harnessCoverageLedger) unmeasured() []string {
+	out := make([]string, 0, len(l.foreignOnly)+len(l.absentOnly)+len(l.statusOnly)+len(l.rejectedOnly)+len(l.unobserved))
+	out = append(out, l.foreignOnly...)
+	out = append(out, l.absentOnly...)
+	out = append(out, l.statusOnly...)
+	out = append(out, l.rejectedOnly...)
+	out = append(out, l.unobserved...)
+	sort.Strings(out)
+	return out
+}
+
+// reconcileHarnessCoverage credits a route once when it holds an owner outcome. Observations are
+// collected per route as a set, so a route observed twice, by two sweeps or by a sweep and the case
+// table, counts once, and an observation for a route outside the inventory is ignored. A route
+// without an owner outcome is filed under its strongest remaining evidence: an unrelated-tenant
+// check, then an absent-object control, then an owner status without a result, then a refused
+// request.
+func reconcileHarnessCoverage(inventory map[string]bool, observations []harnessObservation) harnessCoverageLedger {
+	seen := map[string]map[harnessObservationKind]bool{}
+	for _, obs := range observations {
+		if !inventory[obs.route] {
+			continue
+		}
+		if seen[obs.route] == nil {
+			seen[obs.route] = map[harnessObservationKind]bool{}
+		}
+		seen[obs.route][obs.kind] = true
+	}
+	var ledger harnessCoverageLedger
+	for route := range inventory {
+		kinds := seen[route]
+		switch {
+		case kinds[harnessOwnerOutcome]:
+			ledger.credited = append(ledger.credited, route)
+		case kinds[harnessForeignCheck]:
+			ledger.foreignOnly = append(ledger.foreignOnly, route)
+		case kinds[harnessAbsentControl]:
+			ledger.absentOnly = append(ledger.absentOnly, route)
+		case kinds[harnessOwnerStatusOnly]:
+			ledger.statusOnly = append(ledger.statusOnly, route)
+		case kinds[harnessRejected]:
+			ledger.rejectedOnly = append(ledger.rejectedOnly, route)
+		default:
+			ledger.unobserved = append(ledger.unobserved, route)
+		}
+	}
+	for _, list := range [][]string{ledger.credited, ledger.foreignOnly, ledger.absentOnly, ledger.statusOnly, ledger.rejectedOnly, ledger.unobserved} {
+		sort.Strings(list)
+	}
+	return ledger
+}
+
+// harnessCaseRow is one row of the hand-written case table in TestHostileHarness.
+type harnessCaseRow struct {
+	tenant, method, path, status string
+}
+
+// kind classifies a row by the caller's tenant and the status it expects. The fixture's owner
+// tenant is tenantA; any other named tenant is the unrelated one.
+func (r harnessCaseRow) kind() harnessObservationKind {
+	owner := r.tenant == "tenantA"
+	switch {
+	case owner && harnessSuccessStatus(r.status):
+		return harnessOwnerStatusOnly
+	case owner && r.status == "NotFound":
+		return harnessAbsentControl
+	case !owner && r.tenant != "" && (r.status == "NotFound" || r.status == "Forbidden"):
+		return harnessForeignCheck
+	default:
+		return harnessRejected
+	}
+}
+
+// harnessSuccessStatus reports whether an http.StatusX name the case table uses is a 2xx status.
+func harnessSuccessStatus(name string) bool {
+	switch name {
+	case "OK", "Created", "Accepted", "NoContent":
+		return true
+	}
+	return false
+}
+
+// harnessCaseRowPattern matches a case table row:
+// {"name", "role", "tenant", authed, http.MethodX, "/path", http.StatusY}.
+var harnessCaseRowPattern = regexp.MustCompile(`\{"[^"]*",\s*"(\w*)",\s*"(\w*)",\s*(?:true|false),\s*http\.Method(\w+),\s*"(/[^"]*)",\s*http\.Status(\w+)\}`)
+
+func harnessCaseRows(source string) []harnessCaseRow {
+	var rows []harnessCaseRow
+	for _, m := range harnessCaseRowPattern.FindAllStringSubmatch(source, -1) {
+		rows = append(rows, harnessCaseRow{tenant: m[2], method: strings.ToUpper(m[3]), path: m[4], status: m[5]})
+	}
+	return rows
+}
 
 // patternMatcher turns a ServeMux pattern into a matcher for the concrete paths the harness sends.
 // A {name} segment matches one path segment; a {name...} wildcard matches the rest of the path.

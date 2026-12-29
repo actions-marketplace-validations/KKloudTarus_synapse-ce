@@ -80,10 +80,12 @@ func TestPostgresScanSourceJobRoundTripAndStatusUpdates(t *testing.T) {
 			if len(jobs) != 1 {
 				t.Fatalf("stale running count = %d, want 1", len(jobs))
 			}
-			if jobs[0].TenantID != item.TenantID {
-				t.Fatalf("stale job tenant = %q, want %q", jobs[0].TenantID, item.TenantID)
+			candidate := jobs[0]
+			if candidate.TenantID != item.TenantID || candidate.Job.ID != job.ID || candidate.Job.EngagementID != job.EngagementID ||
+				candidate.Job.Status != ports.ScanRunning || !candidate.Job.StartedAt.Equal(job.StartedAt) {
+				t.Fatalf("unexpected stale candidate: %+v", candidate)
 			}
-			return jobs[0].Job, nil
+			return store.GetJob(ctx, candidate.Job.ID)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -391,7 +393,13 @@ func TestPostgresScanSourceDoesNotReconstructUnboundHistory(t *testing.T) {
 }
 
 func TestPostgresScanSourceMigrationRollbackGuard(t *testing.T) {
-	ctx, pool := setupTestDB(t)
+	ctx := context.Background()
+	dsn := isolatedMigrationAt(t, 160)
+	pool, err := Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
 	db, err := goose.OpenDBWithDriver("pgx", pool.Config().ConnString())
 	if err != nil {
 		t.Fatal(err)

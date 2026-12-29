@@ -25,6 +25,7 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/domain/importedfinding"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/judgment"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/notification"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/observationbinding"
 	projectdom "github.com/KKloudTarus/synapse-ce/internal/domain/project"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/purplecoverage"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/rule"
@@ -49,6 +50,7 @@ import (
 	coverageuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/coverage"
 	hostvulnuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/hostvuln"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/fleetrolloutuc"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/observationbindinguc"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 	projectuc "github.com/KKloudTarus/synapse-ce/internal/usecase/projectuc"
 	promotionuc "github.com/KKloudTarus/synapse-ce/internal/usecase/promotion"
@@ -164,6 +166,23 @@ func (harnessImportedFindings) ListByEngagement(context.Context, shared.ID, shar
 	return nil, nil
 }
 
+// harnessObservationBindings registers the #1184 binding routes so the harness guards their operate,
+// view and tenant gates. Every assertion against it is a DENY, so returning nothing is enough: a request
+// that reaches this fake has already crossed a gate it should not have.
+type harnessObservationBindings struct{}
+
+func (harnessObservationBindings) Decide(context.Context, observationbindinguc.DecideRequest) (observationbinding.Binding, error) {
+	return observationbinding.Binding{}, nil
+}
+
+func (harnessObservationBindings) Current(context.Context, shared.ID, shared.ID) (map[observationbinding.Identity]observationbinding.Binding, error) {
+	return nil, nil
+}
+
+func (harnessObservationBindings) List(context.Context, shared.ID, shared.ID) ([]observationbinding.Binding, error) {
+	return nil, nil
+}
+
 // harnessDetections is the #423 detection-ledger read side: it returns one tenant-A detection carrying a
 // marker asset, so the harness proves a cross-tenant read (blocked by withEngTenant → 404) never reaches
 // it, while a same-tenant read does.
@@ -269,6 +288,13 @@ func (fakeDASTRunner) GetRun(_ context.Context, tenantID, runID shared.ID) (dast
 	}
 	return dastrun.Run{}, fmt.Errorf("%w: DAST run", shared.ErrNotFound)
 }
+func (f fakeDASTRunner) GetRunStatus(ctx context.Context, tenantID, runID shared.ID) (dastrun.Run, dastrun.Outcome, error) {
+	run, err := f.GetRun(ctx, tenantID, runID)
+	if err != nil {
+		return dastrun.Run{}, dastrun.Outcome{}, err
+	}
+	return run, dastrun.ResolveOutcome(run, dastrun.Custody{}), nil
+}
 
 type fakeThreatModel struct{}
 
@@ -372,6 +398,8 @@ var (
 func TestHostileHarness(t *testing.T) {
 	t.Run("document integration egress rejects foreign tenants", runDocumentIntegrationEgressHarness)
 	t.Run("ticket manual routes isolate finding and tenant", runTicketManualHostileHarness)
+	t.Run("detection ingest refuses a foreign engagement", runDetectionIngestEngagementHarness)
+	t.Run("fleet engagement routes require tenant ownership", runFleetEngagementTenantHarness)
 	t.Run("notification event rules reject foreign tenants", func(t *testing.T) {
 		for _, eventType := range []notification.EventType{
 			notification.EventFindingCreated, notification.EventFindingStatusChanged, notification.EventFindingRetestCompleted,
@@ -482,7 +510,8 @@ func TestHostileHarness(t *testing.T) {
 	analysisStore := memory.NewProjectAnalysisStore()
 	projectSvc.SetHotspotStore(analysisStore)
 	projectSvc.SetAnalysisStore(analysisStore)
-	usersSvc, err := usersuc.NewService(memory.NewUserRepository(), &fakeAudit{}, fixedClock{}, &seqIDs{})
+	userRepo := memory.NewUserRepository()
+	usersSvc, err := usersuc.NewService(userRepo, &fakeAudit{}, fixedClock{}, &seqIDs{})
 	if err != nil {
 		t.Fatalf("users svc: %v", err)
 	}
@@ -565,6 +594,7 @@ func TestHostileHarness(t *testing.T) {
 	rt.SetAttackPaths(attackSvc)              // real #419 service proves cross-tenant derived data isolation
 	rt.SetSARIFIngest(harnessSARIF{})         // register the #415 import route so the harness guards its operate/tenant gates
 	rt.SetImportedFindings(harnessImportedFindings{})
+	rt.SetObservationBindings(harnessObservationBindings{}) // register the #1184 binding routes so the harness guards their operate/view/tenant gates
 	rt.SetVulnerabilityAudit(audit)
 	rt.SetDetectionReader(harnessDetections{})  // register the #423 detection-ledger read route
 	rt.SetPurpleCoverageReader(harnessPurple{}) // register the #426 purple-coverage read route
@@ -594,6 +624,10 @@ func TestHostileHarness(t *testing.T) {
 		t.Fatalf("host vulnerability service: %v", err)
 	}
 	rt.SetHostVulnerabilities(hostVulns)
+	// The host-asset check the process report and re-baseline routes run before writing, wired over
+	// the fixture's asset store as cmd/synapse-api wires it over the real one. Without it those
+	// routes store a report under the caller's tenant for any asset id, even one it does not have.
+	rt.SetHostAssetVerifier(attackAssets)
 	rt.SetFleetRolloutAdmin(harnessRollout{})
 	rt.SetAssessmentCycles(lifecycleAPI, true, func(string) bool { return true })
 	rt.SetAssessmentLifecycleRollout(func(string) bool { return true }, func(string) bool { return true })
@@ -615,6 +649,13 @@ func TestHostileHarness(t *testing.T) {
 		t.Fatalf("siem service: %v", siemErr)
 	}
 	rt.SetSIEM(siemSvc)
+	// Group seeds (harness_seed_test.go) wire more subsystems and plant tenantA data before the
+	// route table is built, so the routes they enable are part of the sweep below.
+	seedMarkers := runHarnessSeeds(&harnessWorld{
+		t: t, rt: rt, engagements: engRepo, engSvc: engagementService, projectRepo: projectRepo,
+		projects: projectSvc, analyses: analysisStore, assets: attackAssets, users: usersSvc, userRepo: userRepo, audit: audit,
+		siem: siemStore, assessmentCycleAPI: lifecycleAPI, assessmentCycles: lifecycleCycles, state: map[string]any{},
+	})
 	mux := rt.routes()
 
 	send := func(role, tenant, method, path string, authed bool) (int, string) {
@@ -624,6 +665,17 @@ func TestHostileHarness(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+
+	// sendTenantBound is send for a route whose use case reads the tenant from the request context.
+	// The production auth middleware sets it there (auth.go), and this harness injects the principal
+	// directly, so without it such a use case answers every caller with "tenant context is required".
+	sendTenantBound := func(role, tenant, method, path string) (int, string) {
+		req := httptest.NewRequest(method, path, nil)
+		ctx := context.WithValue(req.Context(), principalKey, Principal{ID: "p", Role: role, TenantID: tenant})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req.WithContext(shared.WithTenant(ctx, shared.ID(tenant))))
 		return rec.Code, rec.Body.String()
 	}
 
@@ -775,9 +827,9 @@ func TestHostileHarness(t *testing.T) {
 		{"readonly may get own-tenant engagement", "readonly", "tenantA", true, http.MethodGet, "/api/v1/engagements/engA", http.StatusOK},
 		{"readonly may list projects", "readonly", "tenantA", true, http.MethodGet, "/api/v1/projects", http.StatusOK},
 		{"readonly may get own-tenant project", "readonly", "tenantA", true, http.MethodGet, "/api/v1/projects/project-a", http.StatusOK},
-		{"readonly may read project analysis status", "readonly", "tenantA", true, http.MethodGet, "/api/v1/projects/project-a/analysis-status", http.StatusNotFound},
-		{"readonly may read project dependency graph", "readonly", "tenantA", true, http.MethodGet, "/api/v1/projects/project-a/dependency-graph", http.StatusNotFound},
-		{"readonly may export project dependency graph", "readonly", "tenantA", true, http.MethodGet, "/api/v1/projects/project-a/dependency-graph/export", http.StatusNotFound},
+		{"readonly may read project analysis status", "readonly", "tenantA", true, http.MethodGet, "/api/v1/projects/project-a/analysis-status", http.StatusOK},
+		{"readonly may read project dependency graph", "readonly", "tenantA", true, http.MethodGet, "/api/v1/projects/project-a/dependency-graph", http.StatusOK},
+		{"readonly may export project dependency graph", "readonly", "tenantA", true, http.MethodGet, "/api/v1/projects/project-a/dependency-graph/export", http.StatusOK},
 		{"readonly may list project hotspots", "readonly", "tenantA", true, http.MethodGet, "/api/v1/projects/project-a/hotspots", http.StatusOK},
 		{"machine may not read project dependency graph", "agent", "tenantA", true, http.MethodGet, "/api/v1/projects/project-a/dependency-graph", http.StatusForbidden},
 		{"machine may not list project hotspots", "agent", "tenantA", true, http.MethodGet, "/api/v1/projects/project-a/hotspots", http.StatusForbidden},
@@ -893,6 +945,20 @@ func TestHostileHarness(t *testing.T) {
 		{"readonly may read imported findings (view)", "readonly", "tenantA", true, http.MethodGet, "/api/v1/engagements/engA/imported-findings", http.StatusOK},
 		{"cross-tenant imported-finding read → 404", "consultant", "tenantB", true, http.MethodGet, "/api/v1/engagements/engA/imported-findings", http.StatusNotFound},
 		{"principal-less imported-finding read is denied", "", "", false, http.MethodGet, "/api/v1/engagements/engA/imported-findings", http.StatusUnauthorized},
+		// #1184 approved observation-to-finding bindings. Recording one decides which remediation
+		// workflow owns an observation, so it is an OPERATE action; reading the lineage is a VIEW. Both
+		// are engagement children, so a caller in another tenant is stopped at withEngTenant with a 404
+		// before the handler can name anything that exists.
+		// The harness sends no body, so an allowed write lands on the handler's own body check. 400 is
+		// therefore the pass: it proves the request crossed the authz and tenant gates, which is what
+		// the two denials below have to be measured against.
+		{"consultant reaches the binding handler (operate)", "consultant", "tenantA", true, http.MethodPost, "/api/v1/engagements/engA/imported-findings/obsA/binding", http.StatusBadRequest},
+		{"readonly may not record a binding (operate)", "readonly", "tenantA", true, http.MethodPost, "/api/v1/engagements/engA/imported-findings/obsA/binding", http.StatusForbidden},
+		{"cross-tenant binding write → 404", "consultant", "tenantB", true, http.MethodPost, "/api/v1/engagements/engA/imported-findings/obsA/binding", http.StatusNotFound},
+		{"principal-less binding write is denied", "", "", false, http.MethodPost, "/api/v1/engagements/engA/imported-findings/obsA/binding", http.StatusUnauthorized},
+		{"readonly may read the binding lineage (view)", "readonly", "tenantA", true, http.MethodGet, "/api/v1/engagements/engA/observation-bindings", http.StatusOK},
+		{"cross-tenant binding lineage read → 404", "consultant", "tenantB", true, http.MethodGet, "/api/v1/engagements/engA/observation-bindings", http.StatusNotFound},
+		{"principal-less binding lineage read is denied", "", "", false, http.MethodGet, "/api/v1/engagements/engA/observation-bindings", http.StatusUnauthorized},
 		{"readonly may read detections (view)", "readonly", "tenantA", true, http.MethodGet, "/api/v1/engagements/engA/detections", http.StatusOK},
 		{"cross-tenant detection read → 404", "consultant", "tenantB", true, http.MethodGet, "/api/v1/engagements/engA/detections", http.StatusNotFound},
 		{"principal-less detection read is denied", "", "", false, http.MethodGet, "/api/v1/engagements/engA/detections", http.StatusUnauthorized},
@@ -1154,7 +1220,7 @@ func TestHostileHarness(t *testing.T) {
 		// Markers seeded into tenantA only. A tenantB caller must never see one of these.
 		// Values the fixture seeds for tenantA only. "tenantA" itself is the broadest: a response
 		// to a tenantB caller that names tenantA is a leak whatever else it contains.
-		markers := []string{"tenantA", "promotion-finding-A", "asset-A", "ag1", "A Admin", "det-A", "ev-A", "agent:A", "host-A"}
+		markers := append([]string{"tenantA", "promotion-finding-A", "asset-A", "ag1", "A Admin", "det-A", "ev-A", "agent:A", "host-A"}, seedMarkers...)
 		containsMarker := func(body string) string {
 			for _, marker := range markers {
 				if strings.Contains(body, marker) {
@@ -1167,38 +1233,80 @@ func TestHostileHarness(t *testing.T) {
 		// deliberately leaves optional subsystems unwired, and their handlers dereference the
 		// dependency the router guarantees them in production, so an unwired route panics here.
 		// That is a gap in the fixture rather than a tenancy finding, so it is counted and skipped.
-		probe := func(tenant, path string) (code int, body string, ran bool) {
+		probe := func(tenant, path string, tenantBound bool) (code int, body string, ran bool) {
 			defer func() {
 				if recover() != nil {
 					ran = false
 				}
 			}()
-			code, body = send("admin", tenant, http.MethodGet, path, true)
+			if tenantBound {
+				code, body = sendTenantBound("admin", tenant, http.MethodGet, path)
+			} else {
+				code, body = send("admin", tenant, http.MethodGet, path, true)
+			}
 			return code, body, true
 		}
 
+		expected := harnessExpectedRoutes()
+		tenantBound := harnessTenantBoundRoutes()
+		queries := harnessRouteQueries()
+		foreignDenied := harnessForeignDeniedRoutes()
+		// A value declared for one route must still name a route, and a parameter it carries, or
+		// the route it was meant for falls back to a value that reaches nothing.
+		registered := map[string]bool{}
+		for _, route := range registeredRoutes(t) {
+			registered[route.Pattern] = true
+		}
+		for _, problem := range harnessRoutePathValueProblems(registered) {
+			t.Error(problem)
+		}
 		var probed, unwired, servingTenantA int
-		var servingRoutes []string
+		var servingRoutes, unwiredRoutes, vacuousRoutes, unaddressable, unproven []string
 		for _, route := range tenantScopedGETRoutes(t) {
 			path := concreteHarnessPath(route)
 			if path == "" {
+				// A parameter without a value: the route cannot be addressed, and it is checked
+				// against harnessKnownUnaddressable below so that it cannot drop out unseen.
+				unaddressable = append(unaddressable, route)
 				continue
 			}
+			path += queries[route]
+			bind := tenantBound[route]
 			// Control: does this route serve tenantA its own seeded data? A route that answers
 			// nobody proves nothing when it also answers tenantB nothing, so the count below keeps
 			// the sweep from decaying into a set of vacuous passes.
-			code, body, ran := probe("tenantA", path)
+			code, body, ran := probe("tenantA", path, bind)
 			if !ran {
 				unwired++
+				unwiredRoutes = append(unwiredRoutes, route)
+				// The tenantA control panicked because a dependency this route needs is not wired in this
+				// fixture, so its own data cannot be shown. A foreign caller must still be turned away by
+				// the tenant guard before any handler runs, so it never reaches that dependency. That
+				// needs no dependency to check, and it keeps a route that lost its guard from passing
+				// just because it is unwired.
+				t.Run(route+" (guard only)", func(t *testing.T) {
+					code, body, ran := probe("tenantB", path, bind)
+					if !ran {
+						t.Fatalf("%s ran its handler for a tenantB caller; a tenant guard must reject first", route)
+					}
+					if code != http.StatusForbidden && code != http.StatusNotFound {
+						t.Errorf("%s answered a tenantB caller with %d, want 403 or 404: %s", route, code, body)
+					}
+				})
 				continue
 			}
 			probed++
 			if code == http.StatusOK && containsMarker(body) != "" {
 				servingTenantA++
 				servingRoutes = append(servingRoutes, route)
+			} else {
+				vacuousRoutes = append(vacuousRoutes, fmt.Sprintf("%s  [tenantA got %d]", route, code))
+				if !foreignDenied[route] {
+					unproven = append(unproven, route)
+				}
 			}
 			t.Run(route, func(t *testing.T) {
-				code, body, ran := probe("tenantB", path)
+				code, body, ran := probe("tenantB", path, bind)
 				if !ran {
 					t.Skip("subsystem is not wired in this fixture")
 				}
@@ -1210,25 +1318,135 @@ func TestHostileHarness(t *testing.T) {
 				if code >= 500 {
 					t.Errorf("%s returned %d for a cross-tenant read; a guard must reject, not crash: %s", route, code, body)
 				}
+				// A tenant-bound route is probed with the caller's own tenant in the context, which is
+				// what production does, so a store that partitions by that context answers a foreign
+				// caller an empty page rather than tenantA's rows. The marker check above then finds
+				// nothing and passes whether or not the ROUTE still has a guard. Requiring the reject
+				// status keeps that partitioning from standing in for the guard: the route must turn
+				// the caller away before the store is asked, exactly as the (guard only) check above
+				// requires of an unwired route.
+				if bind && code != http.StatusForbidden && code != http.StatusNotFound {
+					t.Errorf("%s is tenant-bound and answered a tenantB caller with %d, want 403 or 404; the store's own partitioning is not the route's guard: %s", route, code, body)
+				}
+				// A route whose body names no tenant cannot be checked with a marker, so its seed
+				// declares it and the guard is proven by the refusal instead.
+				if foreignDenied[route] && code != http.StatusForbidden && code != http.StatusNotFound {
+					t.Errorf("%s is declared as refused for a foreign caller and answered tenantB with %d, want 403 or 404: %s", route, code, body)
+				}
 			})
 		}
 		if probed < 40 {
 			t.Errorf("the sweep probed %d routes; the route table is no longer being read", probed)
 		}
-		// Five routes in this fixture are seeded with tenantA data, so for those the tenantB probe
-		// proves a real absence. For the rest the sweep proves the weaker but still useful property
-		// that a cross-tenant read neither crashes nor echoes a tenantA identifier. Raise this floor
-		// when you seed more fixture data; never lower it.
-		if servingTenantA < 5 {
-			t.Errorf("only %d of %d probed routes served tenantA its own seeded data (%v); the sweep is passing vacuously", servingTenantA, probed, servingRoutes)
+		// How many routes serve tenantA data is not asserted as a number: each seed declares its own
+		// routes below, which fails by name, and the fixture's own five routes are declared by the
+		// "baseline" seed.
+		// A route the sweep proves nothing on must be listed with a reason, and a listed route the
+		// sweep proves something on now must leave the list. Nothing is proven when a path parameter
+		// has no value, and nothing is proven when the value reaches no record of tenantA's: tenantA's
+		// own request comes back without its data, so tenantB's answer says nothing about a guard.
+		// Otherwise a route whose family no seed plants yet drops out of the sweep without anyone
+		// seeing it. A route declared as refused for a foreign caller is proven by that refusal.
+		sort.Strings(unaddressable)
+		sort.Strings(unproven)
+		reached := map[string]bool{}
+		for _, route := range unaddressable {
+			reached[route] = true
+			if _, listed := harnessKnownUnaddressable[route]; !listed {
+				t.Errorf("%s cannot be addressed: a path parameter has no value. Plant the record in a seed and declare its id in PathValues or RoutePathValues, or list the route in harnessKnownUnaddressable with the reason", route)
+			}
+		}
+		for _, route := range unproven {
+			reached[route] = true
+			if _, listed := harnessKnownUnaddressable[route]; !listed {
+				t.Errorf("%s answers tenantA without any of its seeded data, so a tenantB probe proves nothing. Plant tenantA's record in a seed and declare the route, or list it in harnessKnownUnaddressable with the reason", route)
+			}
+		}
+		for route, reason := range harnessKnownUnaddressable {
+			if !reached[route] {
+				t.Errorf("%s is listed in harnessKnownUnaddressable (%s) but the sweep proves something on it now, or it is no longer a tenant-scoped GET route; delete the entry", route, reason)
+			}
+		}
+		// The list may only shrink. Seeding a family lowers the ceiling with it, so a route added to
+		// a family no seed plants yet fails here instead of joining the list unnoticed.
+		if listed := len(harnessKnownUnaddressable); listed > harnessUnaddressableCeiling {
+			t.Errorf("harnessKnownUnaddressable lists %d routes, above its ceiling of %d; seed the new route rather than listing it", listed, harnessUnaddressableCeiling)
+		} else if listed < harnessUnaddressableCeiling {
+			t.Errorf("harnessKnownUnaddressable lists %d routes; lower harnessUnaddressableCeiling from %d to %d so the list cannot grow back", listed, harnessUnaddressableCeiling, listed)
+		}
+		// A seed names the routes it makes serve tenantA's data. One that no longer does, for example
+		// because two seeds built the same service and the later one replaced the earlier, fails by
+		// name here instead of lowering a count nobody reads.
+		serving := map[string]bool{}
+		for _, route := range servingRoutes {
+			serving[route] = true
+		}
+		declared := make([]string, 0, len(expected))
+		for route := range expected {
+			declared = append(declared, route)
+		}
+		sort.Strings(declared)
+		for _, route := range declared {
+			if !serving[route] {
+				t.Errorf("seed %q declares that %s serves tenantA its own data, but the sweep did not see that; a later seed may have replaced a service it needs", expected[route], route)
+			}
 		}
 		t.Logf("generated sweep probed %d tenant-scoped GET routes (%d serve tenantA real data); %d skipped as unwired in this fixture", probed, servingTenantA, unwired)
+		t.Logf("routes that serve tenantA real data (%d):\n  %s", len(servingRoutes), strings.Join(servingRoutes, "\n  "))
+		t.Logf("routes skipped as unwired (%d):\n  %s", len(unwiredRoutes), strings.Join(unwiredRoutes, "\n  "))
+		t.Logf("routes probed but answering tenantA no seeded data (%d):\n  %s", len(vacuousRoutes), strings.Join(vacuousRoutes, "\n  "))
+		t.Logf("routes the sweep cannot address (%d):\n  %s", len(unaddressable), strings.Join(unaddressable, "\n  "))
+		t.Logf("harnessKnownUnaddressable lists %d routes (%d without a value, %d reaching no tenantA record)", len(harnessKnownUnaddressable), len(unaddressable), len(unproven))
 	})
+	// The write sweep (harness_write_sweep_test.go) changes tenantA's data with tenantA's own
+	// requests, so it runs last, after every read and hand-written case above.
+	t.Run("cross-tenant write sweep", func(t *testing.T) { runHostileWriteSweep(t, mux) })
 }
 
-// tenantScopedGETRoutes reads the route table and returns every GET route whose path carries an
-// engagement, project or asset id. Those are the routes that serve one tenant's resource by id, so
-// a caller from another tenant must not be answered with it.
+// harnessGlobalReferencePaths are the path prefixes whose parameter names data every tenant shares.
+// A tenantB caller asking for the same id is answered with the same record, so nothing in the path
+// belongs to tenantA and there is no tenant boundary to probe. Each entry names the code that makes
+// it global. The prefix ends at the parameter's opening brace, so the collection route beside it is
+// not matched, and TestGlobalReferencePathsMatchRegisteredRoutes keeps every entry in use.
+//
+// The recon tool list and the CVSS calculator are global too, but they carry no parameter, so the
+// selection below already leaves them out without an entry here.
+var harnessGlobalReferencePaths = map[string]string{
+	"/api/v1/rules/{": "the rule catalog: getRule (rule_handler.go) asks rules.Service.Get for the key alone, and the " +
+		"catalog is built into the binary, with no tenant in it",
+	"/api/v1/vulnerability/advisories/{": "tenants share the same advisory records. " +
+		"vulnerabilityinteluc.Service reads public details and revisions in the caller's tenant context. " +
+		"Occurrence, risk, action and coverage summaries and sync run provenance are specific to that tenant. " +
+		"The reconcile action under the same prefix runs for the tenant in " +
+		"the caller's context (vulnerabilityreconciliation.Service.Start)",
+	"/api/v1/vulnerability/sources/{": "deployment-wide feed configuration: vulnerabilitysource.Source has no tenant, " +
+		"vulnerabilitysourceuc.Service.Get reads a source by id alone, and every route under the prefix is for the " +
+		"platform operator only (rt.requirePlatformAdmin in router.go)",
+}
+
+// isTenantScopedPattern reports whether a registered route pattern names one tenant's resource by id:
+// its path carries a parameter, and that parameter is not global reference data. A caller from
+// another tenant who guesses or copies the id must not be answered with that resource.
+//
+// Selecting on the parameter rather than on a list of parent resources is the point. A resource
+// addressed by its own id (an integration, a SIEM sink, a notification channel) has no engagement,
+// project or asset in its path, and a list of parents misses it.
+func isTenantScopedPattern(pattern string) bool {
+	_, path, _ := strings.Cut(pattern, " ")
+	if !strings.Contains(path, "{") {
+		return false
+	}
+	for prefix := range harnessGlobalReferencePaths {
+		if strings.HasPrefix(path, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+// tenantScopedGETRoutes reads the route table and returns every GET route that serves one tenant's
+// resource by id (isTenantScopedPattern), so a caller from another tenant must not be answered with
+// it.
 func tenantScopedGETRoutes(t *testing.T) []string {
 	t.Helper()
 	var out []string
@@ -1237,12 +1455,31 @@ func tenantScopedGETRoutes(t *testing.T) []string {
 		if !strings.HasPrefix(pattern, "GET ") {
 			continue
 		}
-		if strings.Contains(pattern, "/engagements/{") || strings.Contains(pattern, "/projects/{") || strings.Contains(pattern, "/assets/{") {
+		if isTenantScopedPattern(pattern) {
 			out = append(out, pattern)
 		}
 	}
 	sort.Strings(out)
 	return out
+}
+
+// TestGlobalReferencePathsMatchRegisteredRoutes keeps the global list honest: an entry that matches no
+// registered route with a parameter excludes nothing today, and would silently exclude whatever
+// route is registered under it tomorrow.
+func TestGlobalReferencePathsMatchRegisteredRoutes(t *testing.T) {
+	routes := registeredRoutes(t)
+	for prefix, reason := range harnessGlobalReferencePaths {
+		used := false
+		for _, route := range routes {
+			if _, path, _ := strings.Cut(route.Pattern, " "); strings.HasPrefix(path, prefix) {
+				used = true
+				break
+			}
+		}
+		if !used {
+			t.Errorf("global reference prefix %q (%s) matches no registered route with a parameter; remove the entry", prefix, reason)
+		}
+	}
 }
 
 // harnessPathValues maps a route parameter to the concrete id the harness fixture seeds for it.
@@ -1268,13 +1505,64 @@ func concreteHarnessPath(route string) string {
 			return ""
 		}
 		param := path[open : open+closeAt+1]
-		value, ok := harnessPathValues[param]
+		value, ok := harnessPathValue(route, param)
 		if !ok {
 			return ""
 		}
 		path = path[:open] + value + path[open+closeAt+1:]
 	}
 }
+
+// harnessKnownUnaddressable lists the tenant-scoped GET routes the sweep proves nothing on, each with
+// the reason. Either a path parameter has no value, or its value reaches no record of tenantA's (most
+// often "{id}" falling back to the engagement id engA), so tenantA's own request comes back without
+// its data and a tenantB refusal says nothing about a guard. A route is not allowed to drop out of
+// the sweep unseen: the sweep fails for such a route that is missing here, and for an entry it proves
+// something on now. harnessUnaddressableCeiling keeps the list from growing.
+//
+// The routes are grouped by the family whose seed will plant the record, so removing them touches
+// separate parts of the list.
+var harnessKnownUnaddressable = map[string]string{
+	// Planted by the engagement-analysis seeds.
+
+	// Planted by the engagement-data seeds.
+	"GET /api/v1/engagements/{id}/observation-bindings": "the fixture's binding stand-in (harnessObservationBindings) answers every caller with no bindings",
+
+	// Ticket metadata (#1702): the ticket workflow the engagement seed wires has no Jira integration.
+	"GET /api/v1/integrations/{integrationID}/jira-metadata":   "addressed at the seeded tenantA Jira integration; the harness provider registry has no Jira descriptor, so tenantA's metadata read is refused too",
+	"GET /api/v1/integrations/{integrationID}/ticket-metadata": "addressed at the seeded tenantA Jira integration; the harness provider registry has no Jira descriptor, so tenantA's metadata read is refused too",
+
+	// Document publications, links and schedules (#1702): "{id}" falls back to engA, and the
+	// engagement seed's document stand-in (engmiscDocuments) serves engagement and project links only.
+	"GET /api/v1/document-publications/{id}":    "document family not seeded yet (#1702)",
+	"GET /api/v1/document-links/{id}/snapshots": "document family not seeded yet (#1702)",
+	"GET /api/v1/document-schedules/{id}/runs":  "document family not seeded yet (#1702)",
+
+	// Fleet (#1702): "{id}" falls back to engA, which names no agent, key or incident. The fixture's
+	// coverage stand-in knows agent ag1, but it filters by tenant itself, so serving ag1 here would
+	// prove the stand-in rather than a guard; the hand-written fleet checks cover that route.
+	"GET /api/v1/fleet/agents/{id}":    "fleet family not seeded yet (#1702)",
+	"GET /api/v1/fleet/incidents/{id}": "fleet incident family not seeded yet (#1702)",
+
+	// Scan jobs and users (#1702): "{id}" falls back to engA, which names neither.
+	"GET /api/v1/sca/scans/{id}": "scan job family not seeded yet (#1702)",
+
+	// Quality gates and profiles (#1702): "{key}" falls back to the project key project-a.
+	"GET /api/v1/quality-gates/{key}":    "quality gate family not seeded yet (#1702)",
+	"GET /api/v1/quality-profiles/{key}": "quality profile family not seeded yet (#1702)",
+
+	// Vulnerability runs and occurrences (#1702): "{id}" falls back to engA, which names no run and
+	// is not an occurrence id at all.
+	"GET /api/v1/vulnerability/occurrences/{id}/assessments": "vulnerability occurrence family not seeded yet (#1702)",
+	"GET /api/v1/vulnerability/occurrences/{id}/transitions": "vulnerability occurrence family not seeded yet (#1702)",
+	"GET /api/v1/vulnerability/reconcile-runs/{id}":          "vulnerability reconcile run family not seeded yet (#1702)",
+	"GET /api/v1/vulnerability/reconcile-runs/{id}/diffs":    "vulnerability reconcile run family not seeded yet (#1702)",
+	"GET /api/v1/vulnerability/sync-runs/{id}":               "vulnerability sync run family not seeded yet (#1702)",
+}
+
+// harnessUnaddressableCeiling is how many routes harnessKnownUnaddressable may list. It only goes
+// down: the seed that takes routes off the list lowers it by as many.
+const harnessUnaddressableCeiling = 16
 
 // The real root Router keeps tenant resolution entirely on the endpoint ID.
 // The hostile harness exercises both directions with an otherwise valid MAC.

@@ -1,8 +1,10 @@
 import { ChevronRight, HelpCircle, Shield01, ShieldTick } from '@untitledui/icons'
 import { useState } from 'react'
+import { useOptionalAuth } from '../../../auth/AuthContext'
 import { Tooltip, TooltipTrigger } from '../../../components/base/tooltip/tooltip'
 import { Button, cn } from '../../../components/ui'
 import { ApiError, api } from '../../../lib/api'
+import { canTriage } from '../../../lib/roles'
 import type { Finding, Vulnerability } from '../../../lib/types'
 import { ConfidenceBadge, DetectedBy, shortPkg } from '../VulnsTab'
 import { AssigneeControl, CommentsPanel, RetestPanel } from './FindingCollab'
@@ -57,6 +59,25 @@ export function DetailKV({ label, value, valueClass }: { label: string; value: s
   )
 }
 
+const sourceOriginLabel: Record<string, string> = {
+  field: 'Authored field',
+  resource: 'Resource declaration',
+  patch: 'Inline patch entry',
+  render: 'Kustomization',
+}
+
+export function FindingSourcePosition({ finding }: { finding: Finding }) {
+  const source = finding.sourceLocation
+  if (finding.kind !== 'misconfig' || !source) return null
+
+  const label = source.origin && Object.hasOwn(sourceOriginLabel, source.origin) ? sourceOriginLabel[source.origin] : 'Source location'
+  return (
+    <div className="rounded-lg border border-secondary bg-primary p-3.5 text-xs">
+      <DetailKV label={label} value={`${source.file}:${source.startLine}`} valueClass="font-mono" />
+    </div>
+  )
+}
+
 function EvidenceGate({
   finding,
   engagementId,
@@ -73,6 +94,8 @@ function EvidenceGate({
   const [rationale, setRationale] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const role = useOptionalAuth()?.currentUser?.role
+  const mayVerify = role === 'admin' || role === 'reviewer'
   const proven = finding.evidenceScore >= EVIDENCE_BAR
 
   async function submit() {
@@ -110,7 +133,7 @@ function EvidenceGate({
         {finding.proposedBy && <DetailKV label="proposed by" value={finding.proposedBy} />}
       </div>
 
-      {!proven && (
+      {!proven && mayVerify && (
         <div className="mt-2">
           {!open ? (
             <Button variant="secondary" onClick={() => setOpen(true)} className="px-2.5 py-1 text-xs">
@@ -172,10 +195,12 @@ export function FindingDetail({
   onUpdated: (f: Finding) => void
   onReload: () => void
 }) {
+  const readOnly = !canTriage(useOptionalAuth()?.currentUser?.role)
   return (
-    <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-12">
+    <div className="grid min-w-0 grid-cols-1 items-start gap-4 wrap-anywhere lg:grid-cols-12">
       {/* Left Column (7 cols): Technical Analysis & Remediation Specs */}
-      <div className="space-y-3.5 lg:col-span-7">
+      <div className="min-w-0 space-y-3.5 lg:col-span-7">
+        <FindingSourcePosition finding={finding} />
         {/* Description & Remediation Section */}
         {finding.description && (
           <div className="rounded-lg border border-secondary bg-primary p-3.5 shadow-2xs">
@@ -301,31 +326,30 @@ export function FindingDetail({
       </div>
 
       {/* Right Column (5 cols): Collaboration, Assignment & Retests */}
-      <div className="space-y-3.5 lg:col-span-5">
-		<FindingOwnership engagement={engagementId} finding={finding.id} version={finding.version} onChanged={onReload} />
+      <div className="min-w-0 space-y-3.5 lg:col-span-5">
+        <FindingOwnership engagement={engagementId} finding={finding.id} version={finding.version} onChanged={onReload} />
         {/* Assignment & Status Box */}
         <div className="rounded-lg border border-secondary bg-primary p-3.5 shadow-2xs space-y-3">
           <div className="text-xs font-bold uppercase tracking-wider text-secondary">
             Triage &amp; Assignment
           </div>
-          <AssigneeControl
-            finding={finding}
-            engagementId={engagementId}
-            onUpdated={onUpdated}
-            onReload={onReload}
-          />
+          {readOnly
+            ? <DetailKV label="Assignee" value={finding.assignee || finding.assigneeUserId || 'Unassigned'} />
+            : <AssigneeControl finding={finding} engagementId={engagementId} onUpdated={onUpdated} onReload={onReload} />}
         </div>
 
         {/* Retests History & Form */}
         <div className="rounded-lg border border-secondary bg-primary p-3.5 shadow-2xs space-y-3">
-          <RetestPanel finding={finding} engagementId={engagementId} onUpdated={onUpdated} />
+          <RetestPanel finding={finding} engagementId={engagementId} onUpdated={onUpdated} readOnly={readOnly} />
         </div>
 
         {/* Comments Thread */}
         <div className="rounded-lg border border-secondary bg-primary p-3.5 shadow-2xs space-y-3">
-          <CommentsPanel engagementId={engagementId} findingId={finding.id} />
+          <CommentsPanel engagementId={engagementId} findingId={finding.id} readOnly={readOnly} />
         </div>
-        <TicketsPanel engagementId={engagementId} findingId={finding.id} />
+      </div>
+      <div className="min-w-0 lg:col-span-12">
+        <TicketsPanel engagementId={engagementId} findingId={finding.id} findingTitle={finding.title} />
       </div>
     </div>
   )

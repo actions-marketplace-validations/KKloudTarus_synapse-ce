@@ -21,6 +21,8 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/platform/logging"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/agenttools"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/approval"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/dastrunner"
+	dastworkflowuc "github.com/KKloudTarus/synapse-ce/internal/usecase/dastworkflow"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/evidence"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/execution"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/orchestrator"
@@ -287,6 +289,37 @@ func TestDecideApprovalExecutesOnResume(t *testing.T) {
 		got, _ := rig.sessions.GetSession(ctx, sess.ID)
 		return got.Status == agent.StatusSucceeded && rig.exec.calls == 1
 	})
+}
+
+func TestDecideAgentApprovalRefusesDASTApprovals(t *testing.T) {
+	actions := []agent.ProposedAction{
+		{ID: "dast-active-1", SessionID: shared.ID("dast-active:" + strings.Repeat("0", 64) + ":alice"), EngagementID: "eng-1",
+			Tool: dastworkflowuc.ToolActiveScan, Action: dastworkflowuc.ActionActiveScan, Risk: agent.RiskIntrusive, ProposedAt: time.Now()},
+		{ID: "dast-probe-1", SessionID: "dast:j-1#proposer=YWxpY2U", EngagementID: "eng-1",
+			Tool: dastrunner.ToolRunDASTVerifier, Action: dastrunner.ActionSafeHTTPProbe, Risk: agent.RiskIntrusive, ProposedAt: time.Now()},
+	}
+	for _, action := range actions {
+		t.Run(action.Tool, func(t *testing.T) {
+			rig := newAgentRig(t, agent.ModeManual, nil)
+			ctx := shared.WithTenant(context.Background(), "tenant-test")
+			if err := rig.apprStore.Enqueue(ctx, action); err != nil {
+				t.Fatal(err)
+			}
+			id := action.ID.String()
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/engagements/eng-1/agent/approvals/"+id+"/decide", strings.NewReader(`{"approve":true,"reason":"self"}`))
+			req.SetPathValue("id", "eng-1")
+			req.SetPathValue("aid", id)
+			req = req.WithContext(shared.WithTenant(context.WithValue(req.Context(), principalKey, testPrincipal("alice", "admin", "tenant-test")), "tenant-test"))
+			rec := httptest.NewRecorder()
+			rig.rt.decideAgentApproval(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("agent route decided a DAST approval: status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if _, dec, err := rig.apprStore.Get(ctx, action.ID); err != nil || dec.State != agent.ApprovalPending {
+				t.Fatalf("decision recorded: %+v err=%v", dec, err)
+			}
+		})
+	}
 }
 
 func waitFor(t *testing.T, cond func() bool) {

@@ -3,7 +3,15 @@ package ast
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/codeanalysis"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/codeinventory"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/codequality"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/pythonprogram"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
@@ -38,8 +46,8 @@ func TestBugsUnavailableWhenBinaryMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("missing binary must not error, got %v", err)
 	}
-	if available || len(bugs) != 0 {
-		t.Errorf("missing binary must report unavailable + no bugs, got available=%v bugs=%d", available, len(bugs))
+	if available || len(bugs.Findings) != 0 {
+		t.Errorf("missing binary must report unavailable + no bugs, got available=%v bugs=%d", available, len(bugs.Findings))
 	}
 }
 
@@ -62,8 +70,59 @@ func TestAnalyzeUnavailableWhenBinaryMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("missing binary must not error, got %v", err)
 	}
-	if len(report.Findings) != 0 || report.Truncated {
-		t.Errorf("missing binary must return an empty complete report, got %+v", report)
+	if len(report.Findings) != 0 || report.Truncated || !report.Unavailable {
+		t.Errorf("missing binary must report unavailable, got %+v", report)
+	}
+}
+
+func TestQualityBackendOutcome(t *testing.T) {
+	failure := errors.New("runner failed")
+	for _, tc := range []struct {
+		name        string
+		runner      fakeRunner
+		unavailable bool
+		failed      bool
+	}{
+		{"backend absent", fakeRunner{result: ports.ToolResult{ExitCode: 3}}, true, false},
+		{"binary missing", fakeRunner{err: os.ErrNotExist}, true, false},
+		{"runner error", fakeRunner{err: failure}, false, true},
+		{"timeout", fakeRunner{result: ports.ToolResult{TimedOut: true}, stdout: []byte(`{"findings":[]}`)}, false, true},
+		{"abnormal exit", fakeRunner{result: ports.ToolResult{ExitCode: 2}}, false, true},
+		{"completed empty", fakeRunner{stdout: []byte(`{"findings":[]}`)}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := New("synapse-ast").WithRunner(tc.runner)
+			got, err := p.Analyze(t.Context(), t.TempDir())
+			if got.Unavailable != tc.unavailable || (err != nil) != tc.failed {
+				t.Fatalf("analysis = %+v, error = %v", got, err)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := New(os.Args[0]).Analyze(ctx, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("direct cancellation = %v", err)
+	}
+}
+
+func TestQualityRejectsWrongDocument(t *testing.T) {
+	for _, wire := range []string{"null", "{}", `{"findings":null,"functions":null,"bugs":null}`, `{"findings":[{"kind":"quality","rule":"python-star-import","file":"app.py","line":1}]}`} {
+		p := New("synapse-ast").WithRunner(fakeRunner{stdout: []byte(wire)})
+		svc := codequality.New(codeanalysis.New(), codequality.WithStructuralAnalyzer(p), codequality.WithComplexity(p, 15), codequality.WithBugs(p))
+		rep, err := svc.BuildReport(t.Context(), t.TempDir())
+		if err == nil || len(rep.ASTCoverage) != 3 {
+			t.Fatalf("invalid response %s: outcomes=%v err=%v", wire, rep.ASTCoverage, err)
+		}
+		validStructural := strings.Contains(wire, "python-star-import")
+		for _, outcome := range rep.ASTCoverage {
+			if outcome.Dimension == "structural" && validStructural {
+				if outcome.Status != "completed" || len(rep.Findings) != 1 || rep.Findings[0].RuleKey != "python-star-import" {
+					t.Fatalf("lost valid structural result: %+v", rep)
+				}
+			} else if outcome.Status != "failed" || outcome.Reason != "analysis_failed" {
+				t.Fatalf("invalid response %s: %+v", wire, outcome)
+			}
+		}
 	}
 }
 
@@ -179,4 +238,34 @@ type fakeRunner struct {
 func (r fakeRunner) Run(context.Context, ports.ToolSpec) (ports.ToolResult, error) {
 	r.result.Stdout = r.stdout
 	return r.result, r.err
+}
+
+func TestInventoryOnlyUsesCompleteFunctionCounts(t *testing.T) {
+	for _, tc := range []struct {
+		wire  string
+		known bool
+		count int
+	}{
+		{`{"functions":{"Python":1},"truncated":true}`, false, 0},
+		{`{"functions":{"Python":0}}`, true, 0},
+	} {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, "app.py"), []byte("x = 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		provider := New("synapse-ast").WithRunner(fakeRunner{stdout: []byte(tc.wire)})
+		inventory, err := codeinventory.New(codeinventory.WithASTProvider(provider)).Inventory(context.Background(), root)
+		if err != nil || len(inventory.Languages) != 1 || inventory.Languages[0].FunctionsKnown != tc.known || inventory.Languages[0].Functions != tc.count {
+			t.Fatalf("wire %s, inventory %+v, error %v", tc.wire, inventory, err)
+		}
+	}
+}
+
+func TestQualityReportPreservesPartialBugPass(t *testing.T) {
+	root := t.TempDir()
+	provider := New("synapse-ast").WithRunner(fakeRunner{stdout: []byte(`{"bugs":[{"file":"a.go","line":7,"rule":"reliability-unreachable-code","message":"unreachable"}],"truncated":true}`)})
+	report, err := codequality.New(codeanalysis.New(), codequality.WithBugs(provider)).BuildReport(context.Background(), root)
+	if err != nil || !report.Truncated || len(report.Findings) != 1 {
+		t.Fatalf("quality report=%+v, err=%v", report, err)
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/telemetry"
 	"golang.org/x/net/idna"
 )
 
@@ -196,20 +197,61 @@ func NormalizeTarget(t Target, scopeEntry bool) (Target, error) {
 		if err != nil {
 			return Target{}, validationError("invalid IP address %q", t.Value)
 		}
+		// One spelling per address. ::ffff:203.0.113.5 and 203.0.113.5 are the same host, and
+		// netip compares them as different: neither Contains nor Overlaps crosses the mapping. An
+		// out-of-scope entry written in the 4-in-6 form therefore matched nothing, so the host it
+		// excluded was scanned with no warning. Canonicalizing here fixes the scope matcher, the
+		// unreachable floors and the egress compiler at once, because all three read this value.
+		addr = addr.Unmap()
+		if reserved, ok := unreachableRange(addr); ok {
+			return Target{}, validationError("%s is in %s (%s) and is dropped by the sandbox before any tool runs, so it can never be a target", addr, reserved.Prefix, reserved.Why)
+		}
 		out.Value = addr.String()
 	case TargetCIDR:
 		pfx, err := netip.ParsePrefix(v)
 		if err != nil {
 			return Target{}, validationError("invalid CIDR %q", t.Value)
 		}
-		out.Value = pfx.Masked().String()
+		// Same canonicalization as TargetIP. A 4-in-6 prefix also carries 96 bits of mapping
+		// prefix, so the bit count moves with the address.
+		if pfx.Addr().Is4In6() {
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96)
+		}
+		pfx = pfx.Masked()
+		if reserved, ok := unreachablePrefix(pfx); ok {
+			return Target{}, validationError("%s lies entirely within %s (%s), which the sandbox drops before any tool runs, so it can never be a target", pfx, reserved.Prefix, reserved.Why)
+		}
+		out.Value = pfx.String()
 	case TargetURL:
 		identity, err := NormalizeURL(v)
 		if err != nil {
 			return Target{}, err
 		}
+		// Only a literal address can be judged here. A hostname would need DNS, which the domain
+		// does not do and must not: the sandbox's own resolution is what the kernel floor covers.
+		if addr, addrErr := netip.ParseAddr(identity.Host); addrErr == nil {
+			if reserved, ok := unreachableRange(addr.Unmap()); ok {
+				return Target{}, validationError("%s is in %s (%s) and is dropped by the sandbox before any tool runs, so it can never be a target", addr, reserved.Prefix, reserved.Why)
+			}
+		}
 		out.Value = identity.URL
-	case TargetRepo, TargetImage, TargetCloudAccount:
+	case TargetProcess:
+		if !telemetry.ValidProcessEntityID(t.Value) {
+			return Target{}, validationError("process scope requires a canonical ProcessEntityID")
+		}
+		out.Value = t.Value
+	case TargetRepo:
+		// A repo value is a URL, an owner/name pair, or a path on the machine running the server. Only
+		// the last one is checked here, and only against locations that can never be a repository: the
+		// scope gate is this server's authorization boundary and the tenant writes the scope, so a value
+		// of "/" would have made the gate agree to anything on the host.
+		if localRepoPath(v) {
+			if refused, ok := unscannablePath(v); ok {
+				return Target{}, validationError("%q cannot be a repository target: %s", v, refused.Why)
+			}
+		}
+		out.Value = v
+	case TargetImage, TargetCloudAccount:
 		out.Value = v
 	default:
 		return Target{}, validationError("unknown scope target kind %q", t.Kind)

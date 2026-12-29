@@ -11,10 +11,9 @@ import (
 	"strconv"
 	"strings"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/KKloudTarus/synapse-ce/internal/domain/jsresolution"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/sbom"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/ownsbom"
 )
 
 // Importer context is what turns a multi-version ambiguity into a deterministic identity. When a
@@ -47,8 +46,49 @@ type importerResolutions struct {
 	// yarnIdentityPreserving records validated Yarn npm:<range> requests whose imported name remains
 	// the package identity rather than becoming an npm alias target.
 	yarnIdentityPreserving map[string]map[string]struct{}
+	// declaredWithoutVersion records dependencies a lockfile lists for an importer but does not resolve to a
+	// registry version there. A lookup for such a name stops at that importer instead of taking the version
+	// an outer importer resolves for the same name.
+	declaredWithoutVersion map[string]map[string]struct{}
+	// aliased maps an importer directory to a dependency KEY that the importer installs under an npm alias
+	// ("msalias": "npm:ms@2.1.3") and the package and version the lockfile records for that key. byImporter
+	// answers by package name, so it cannot tell which package a key installs; this does.
+	aliased map[string]map[string]jsresolution.PackageIdentity
 	// present records that at least one supported lockfile was read.
 	present bool
+}
+
+func (i *importerResolutions) markDeclaredWithoutVersion(importerDir, name string) {
+	if i.declaredWithoutVersion[importerDir] == nil {
+		i.declaredWithoutVersion[importerDir] = map[string]struct{}{}
+	}
+	i.declaredWithoutVersion[importerDir][name] = struct{}{}
+}
+
+// recordAlias records that importerDir installs the package target at version under the dependency key.
+func (i *importerResolutions) recordAlias(importerDir, key, target, version string) {
+	if i.aliased == nil {
+		i.aliased = map[string]map[string]jsresolution.PackageIdentity{}
+	}
+	if i.aliased[importerDir] == nil {
+		i.aliased[importerDir] = map[string]jsresolution.PackageIdentity{}
+	}
+	i.aliased[importerDir][key] = jsresolution.PackageIdentity{Name: target, Version: version}
+}
+
+// selectAliasedVersion returns the version a lockfile records for an aliased dependency key in the importer
+// that declares it, and only when that record installs the package the declaration names. It does not walk
+// outward: the alias belongs to the importer whose package.json declares it, and an outer importer's key of
+// the same spelling is another dependency, possibly of another package.
+func (i *importerResolutions) selectAliasedVersion(importerDir, key, target string) (string, bool) {
+	if i == nil || !i.present {
+		return "", false
+	}
+	installed, ok := i.aliased[importerDir][key]
+	if !ok || installed.Name != target || installed.Version == "" {
+		return "", false
+	}
+	return installed.Version, true
 }
 
 // selectVersion returns the version an importer resolves for a package name. It walks outward from the
@@ -63,6 +103,14 @@ func (i *importerResolutions) selectVersion(importerDir, packageName string) (st
 			if version, ok := versions[packageName]; ok && version != "" {
 				return version, true
 			}
+		}
+		if _, declared := i.declaredWithoutVersion[dir][packageName]; declared {
+			return "", false
+		}
+		// This importer installs the key under an alias of another package, so a version recorded further out
+		// for the package of that name is not the one this importer gets.
+		if _, ok := i.aliased[dir][packageName]; ok {
+			return "", false
 		}
 		if dir == "." || dir == "" {
 			return "", false
@@ -81,6 +129,8 @@ func (r *Resolver) readImporterResolutions(ctx context.Context, root string, pac
 		byImporter:             map[string]map[string]string{},
 		yarnInvalidByImporter:  map[string]map[string]struct{}{},
 		yarnIdentityPreserving: map[string]map[string]struct{}{},
+		declaredWithoutVersion: map[string]map[string]struct{}{},
+		aliased:                map[string]map[string]jsresolution.PackageIdentity{},
 	}
 
 	rootDir, err := os.OpenRoot(root)
@@ -96,7 +146,7 @@ func (r *Resolver) readImporterResolutions(ctx context.Context, root string, pac
 	rootManager := readRootPackageManagerFamily(rootDir, packageManagerBytes)
 	_, shrinkwrapErr := rootDir.Lstat(npmShrinkwrapName)
 	shrinkwrapPresent := shrinkwrapErr == nil
-	for _, name := range []string{pnpmLockfileName, npmShrinkwrapName, npmLockfileName, yarnLockfileName} {
+	for _, name := range []string{pnpmLockfileName, npmShrinkwrapName, npmLockfileName, yarnLockfileName, bunLockfileName} {
 		if err := ctx.Err(); err != nil {
 			return out
 		}
@@ -111,7 +161,15 @@ func (r *Resolver) readImporterResolutions(ctx context.Context, root string, pac
 		if rootManager == "yarn" && name != yarnLockfileName {
 			continue
 		}
+		// The same holds for Bun: when the root selects it, the other lockfiles are leftovers, and a
+		// bun.lock is the install's only when the root selects Bun or no other lockfile competes with it.
+		if rootManager == "bun" && name != bunLockfileName {
+			continue
+		}
 		if name == npmLockfileName && shrinkwrapPresent {
+			continue
+		}
+		if name == bunLockfileName && !bunLockfileApplies(rootDir, rootManager, coverage) {
 			continue
 		}
 		data, ok := readBoundedLockfile(rootDir, name, r.limits.maxLockfileBytes)
@@ -141,6 +199,15 @@ func (r *Resolver) readImporterResolutions(ctx context.Context, root string, pac
 				coverage.add(jsresolution.CoverageIssue{
 					Kind: jsresolution.CoverageUnsupportedPackageManager, Path: name,
 					Detail: "npm lockfile could not be interpreted safely, so per-importer version selection is unavailable",
+				})
+			}
+		case bunLockfileName:
+			if parseBunImporters(data, out) {
+				out.present = true
+			} else {
+				coverage.add(jsresolution.CoverageIssue{
+					Kind: jsresolution.CoverageUnsupportedPackageManager, Path: name,
+					Detail: "bun.lock could not be interpreted safely, so per-importer version selection is unavailable",
 				})
 			}
 		case yarnLockfileName:
@@ -209,7 +276,7 @@ func readRootPackageManagerFamily(rootDir *os.Root, maxBytes int64) string {
 		value = value[:at]
 	}
 	switch value {
-	case "npm", "pnpm", "yarn":
+	case "npm", "pnpm", "yarn", "bun":
 		return value
 	default:
 		return ""
@@ -251,7 +318,8 @@ func parsePnpmImporters(data []byte, out *importerResolutions) bool {
 		Packages        map[string]any         `yaml:"packages"`
 		Snapshots       map[string]any         `yaml:"snapshots"`
 	}{}
-	if err := yaml.Unmarshal(data, &lock); err != nil {
+	root, err := ownsbom.PnpmProjectDocument(data)
+	if err != nil || root.Decode(&lock) != nil {
 		return false
 	}
 
@@ -437,6 +505,7 @@ func pnpmPackageIdentityKey(name, version string) string {
 
 // npmLockPackage is the subset of a lockfileVersion 2/3 `packages` entry this reader needs.
 type npmLockPackage struct {
+	Name         string            `json:"name"`
 	Version      string            `json:"version"`
 	Dependencies map[string]string `json:"dependencies"`
 	DevDeps      map[string]string `json:"devDependencies"`
@@ -480,6 +549,14 @@ func parseNPMImporters(data []byte, out *importerResolutions) bool {
 					// A link points at a local workspace, not a registry version.
 					continue
 				}
+				// npm writes the real package name on an entry that is installed under another key, which is
+				// how `"msalias": "npm:ms@2.1.3"` appears: node_modules/msalias {"name": "ms", ...}.
+				if installed.Name != "" && installed.Name != name {
+					if target, err := jsresolution.NormalizePackageName(installed.Name); err == nil {
+						out.recordAlias(dir, name, target, installed.Version)
+					}
+					continue
+				}
 				if out.byImporter[dir] == nil {
 					out.byImporter[dir] = map[string]string{}
 				}
@@ -487,7 +564,7 @@ func parseNPMImporters(data []byte, out *importerResolutions) bool {
 			}
 		}
 	}
-	return len(out.byImporter) > 0
+	return len(out.byImporter) > 0 || len(out.aliased) > 0
 }
 
 // resolveHoistedInstall applies npm's resolution rule: search the importer's own node_modules first,
@@ -529,11 +606,16 @@ func normalizeImporterDir(raw string) string {
 // disambiguateByImporter selects the single candidate whose version the importer resolves. It returns
 // false when the importer offers no signal or the selected version matches no candidate, so ambiguity is
 // preserved rather than resolved by guesswork.
+//
+// importName is the name the source imports and packageName is the package it resolves to; they differ for
+// an npm alias. The lockfile records an alias under the importer's own key, so it is looked up by that key
+// and must install packageName. Looking up packageName instead would return the version of an unrelated
+// copy of the package that the same importer installs under its own name.
 func disambiguateByImporter(
 	candidates []jsresolution.PackageIdentity,
 	resolutions *importerResolutions,
 	packages []jsresolution.PackageMetadata,
-	importer, packageName string,
+	importer, importName, packageName string,
 ) (jsresolution.PackageIdentity, bool) {
 	if len(candidates) < 2 || resolutions == nil || !resolutions.present {
 		return jsresolution.PackageIdentity{}, false
@@ -542,7 +624,13 @@ func disambiguateByImporter(
 	if owner, ok := packageForRepositoryTarget(packages, importer); ok && owner.Path != "" {
 		importerDir = owner.Path
 	}
-	version, ok := resolutions.selectVersion(importerDir, packageName)
+	var version string
+	var ok bool
+	if importName != packageName {
+		version, ok = resolutions.selectAliasedVersion(importerDir, importName, packageName)
+	} else {
+		version, ok = resolutions.selectVersion(importerDir, packageName)
+	}
 	if !ok {
 		return jsresolution.PackageIdentity{}, false
 	}

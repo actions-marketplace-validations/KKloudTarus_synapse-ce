@@ -83,8 +83,10 @@ func (s *Scanner) Scan(ctx context.Context, doc *sbom.SBOM) ([]vulnerability.Raw
 	}
 
 	type item struct {
-		compIdx int
-		purl    string
+		compIdx   int
+		purl      string
+		name      string // with ecosystem, a versionless package query (versionlessEcosystems)
+		ecosystem string
 	}
 	var items []item
 	for i, c := range doc.Components {
@@ -105,7 +107,11 @@ func (s *Scanner) Scan(ctx context.Context, doc *sbom.SBOM) ([]vulnerability.Raw
 		// ecosystems we do not resolve locally (Composer, Hex, Pub, Swift, Conan, …). Gating the query on
 		// IdentityResolved silently dropped those ecosystems from OSV entirely (a false "not vulnerable").
 		// Identity is used only to ENRICH the affected-range/fix data below, never to suppress a match.
-		items = append(items, item{compIdx: i, purl: c.PURL})
+		if identity := sbom.IdentityFromComponent(c); identity.Status == sbom.IdentityResolved && versionlessEcosystems[identity.Ecosystem] {
+			items = append(items, item{compIdx: i, name: identity.Package, ecosystem: identity.Ecosystem})
+			continue
+		}
+		items = append(items, item{compIdx: i, purl: queryPURL(c.PURL)})
 	}
 	if len(items) == 0 {
 		return nil, nil
@@ -119,7 +125,7 @@ func (s *Scanner) Scan(ctx context.Context, doc *sbom.SBOM) ([]vulnerability.Raw
 		chunk := items[start:end]
 		queries := make([]batchQuery, len(chunk))
 		for j, it := range chunk {
-			queries[j] = batchQuery{Package: batchPkg{PURL: it.purl}}
+			queries[j] = batchQuery{Package: batchPkg{PURL: it.purl, Name: it.name, Ecosystem: it.ecosystem}}
 		}
 		results, err := s.queryBatch(ctx, queries)
 		if err != nil {
@@ -165,6 +171,11 @@ func (s *Scanner) Scan(ctx context.Context, doc *sbom.SBOM) ([]vulnerability.Raw
 			// so we trust OSV's versioned-PURL match and emit the finding (with fix data left empty rather
 			// than fabricated) — otherwise a whole ecosystem silently reports zero OSV vulns.
 			if identity.Status == sbom.IdentityResolved && len(matchingAffected(identity, component.PURL, detail.Affected)) == 0 {
+				continue
+			}
+			// A versionless query returned every advisory of the package; keep one only when a range or an
+			// explicit version provably includes this component's version.
+			if versionlessEcosystems[identity.Ecosystem] && len(versionScopedAffected(identity, matchingAffected(identity, component.PURL, detail.Affected))) == 0 {
 				continue
 			}
 			out = append(out, osvToRaw(component, detail))
@@ -350,8 +361,16 @@ type batchQuery struct {
 	Package batchPkg `json:"package"`
 }
 type batchPkg struct {
-	PURL string `json:"purl"`
+	PURL      string `json:"purl,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Ecosystem string `json:"ecosystem,omitempty"`
 }
+
+// versionlessEcosystems are the ecosystems OSV.dev publishes advisories for but does not version-match:
+// a query that names a version returns nothing, so the adapter asks for every advisory of the package and
+// places the version against each advisory's ranges itself (#1665).
+var versionlessEcosystems = map[string]bool{"GitHub Actions": true}
+
 type batchResp struct {
 	Results []batchResult `json:"results"`
 }
@@ -408,10 +427,10 @@ type osvRange struct {
 func osvToRaw(comp sbom.Component, v osvVuln) vulnerability.RawFinding {
 	identity := sbom.IdentityFromComponent(comp)
 	matchedAffected := matchingAffected(identity, comp.PURL, v.Affected)
-	fixedVersions, rejectedFixedVersions := validatedFixedVersions(identity, matchedAffected)
+	fixedVersions, rejectedFixedVersions, unresolvedFixedVersions := validatedFixedVersions(identity, matchedAffected)
 	out := vulnerability.RawFinding{
 		Source:                "osv",
-		AdvisoryID:            preferCVE(v.ID, v.Aliases),
+		AdvisoryID:            vulnerability.PreferCVE(v.ID, v.Aliases),
 		Aliases:               append([]string{v.ID}, v.Aliases...),
 		Severity:              shared.SeverityUnknown,
 		Component:             comp.Name,
@@ -420,12 +439,17 @@ func osvToRaw(comp sbom.Component, v osvVuln) vulnerability.RawFinding {
 		PackagePURL:           comp.PURL,
 		FixedVersions:         fixedVersions,
 		RejectedFixedVersions: rejectedFixedVersions,
-		Description:           firstNonEmpty(v.Summary, v.Details),
+		// Fixes the matching contract cannot order against this build stay apart from rejected ones.
+		UnresolvedFixedVersions: unresolvedFixedVersions,
+		Description:             firstNonEmpty(v.Summary, v.Details),
 	}
 	if len(fixedVersions) > 0 {
 		out.FixedVersion = fixedVersions[0]
 		out.FixState = "fixed"
 	}
+	// Mark a match that rests only on a bound the matching contract cannot order, as the owned store does, so
+	// a reader can separate it from a supported match whichever source reported it.
+	out.MatchUnresolved = matchUnresolved(identity, matchedAffected)
 	// Pick a CVSS vector – prefer v3.x (scoreable) for the base score.
 	var v3vec string
 	for _, sev := range v.Severity {
@@ -521,9 +545,44 @@ func packagePURL(value string) string {
 	return value
 }
 
-func validatedFixedVersions(identity sbom.ComponentIdentity, affected []osvAffected) ([]string, []string) {
+// osvAdvisoryRanges converts one OSV affected block's ranges to the domain form. A "limit" caps the range:
+// without it a fix at or past the cap reads as still affected. The limit itself is a range bound, never a fix.
+func osvAdvisoryRanges(current osvAffected) []advisory.Range {
+	out := make([]advisory.Range, 0, len(current.Ranges))
+	for _, osvRange := range current.Ranges {
+		converted := advisory.Range{Type: strings.ToUpper(strings.TrimSpace(osvRange.Type))}
+		for _, event := range osvRange.Events {
+			converted.Events = append(converted.Events, advisory.Event{
+				Introduced: event["introduced"], Fixed: event["fixed"], LastAffected: event["last_affected"], Limit: event["limit"],
+			})
+		}
+		out = append(out, converted)
+	}
+	return out
+}
+
+// matchUnresolved reports whether the matched blocks include the installed version only through a bound
+// the matching contract cannot order (advisory.Advisory.MatchUnresolved).
+func matchUnresolved(identity sbom.ComponentIdentity, affected []osvAffected) bool {
+	if identity.Status != sbom.IdentityResolved || len(affected) == 0 {
+		return false
+	}
+	value := advisory.Advisory{}
+	for _, current := range affected {
+		value.Affected = append(value.Affected, advisory.AffectedPackage{
+			Ecosystem: identity.Ecosystem, Package: identity.Package,
+			Ranges: osvAdvisoryRanges(current), Versions: current.Versions,
+		})
+	}
+	return value.MatchUnresolved(identity.Ecosystem, identity.Package, identity.Version, "")
+}
+
+// validatedFixedVersions splits the published fixes into valid, rejected and unresolved ones. An unresolved
+// fix is one the matching contract cannot order against the installed build (advisory.FixRelation) or
+// against another affected range (advisory.RangesInclude).
+func validatedFixedVersions(identity sbom.ComponentIdentity, affected []osvAffected) ([]string, []string, []string) {
 	if identity.Status != sbom.IdentityResolved {
-		return nil, nil
+		return nil, nil, nil
 	}
 	ranges := make([]advisory.Range, 0)
 	candidates := make([]string, 0)
@@ -531,8 +590,10 @@ func validatedFixedVersions(identity sbom.ComponentIdentity, affected []osvAffec
 		for _, osvRange := range current.Ranges {
 			converted := advisory.Range{Type: strings.ToUpper(strings.TrimSpace(osvRange.Type))}
 			for _, event := range osvRange.Events {
+				// A "limit" caps the range: without it a fix at or past the cap reads as still affected and is
+				// rejected. The limit itself is a range bound, never a fix, so only "fixed" becomes a candidate.
 				converted.Events = append(converted.Events, advisory.Event{
-					Introduced: event["introduced"], Fixed: event["fixed"], LastAffected: event["last_affected"],
+					Introduced: event["introduced"], Fixed: event["fixed"], LastAffected: event["last_affected"], Limit: event["limit"],
 				})
 				candidates = append(candidates, event["fixed"])
 			}
@@ -541,18 +602,29 @@ func validatedFixedVersions(identity sbom.ComponentIdentity, affected []osvAffec
 	}
 	valid := map[string]bool{}
 	rejected := map[string]bool{}
+	unresolved := map[string]bool{}
 	for _, candidate := range candidates {
 		candidate = strings.TrimSpace(candidate)
-		comparison, comparable := advisory.CompareVersions(identity.Ecosystem, identity.Version, candidate)
-		if candidate == "" || !comparable || comparison >= 0 || advisory.Affected(identity.Ecosystem, candidate, ranges, nil) {
-			if candidate != "" {
-				rejected[candidate] = true
-			}
+		comparison, comparable, ordered := advisory.FixRelation(identity.Ecosystem, identity.Version, candidate)
+		if candidate != "" && comparable && !ordered {
+			unresolved[candidate] = true
+			continue
+		}
+		if candidate == "" {
+			continue
+		}
+		included, supported := advisory.RangesInclude(identity.Ecosystem, candidate, ranges)
+		if !comparable || comparison >= 0 || supported {
+			rejected[candidate] = true
+			continue
+		}
+		if included {
+			unresolved[candidate] = true
 			continue
 		}
 		valid[candidate] = true
 	}
-	return sortedKeys(valid), sortedKeys(rejected)
+	return sortedKeys(valid), sortedKeys(rejected), sortedKeys(unresolved)
 }
 
 func sortedKeys(values map[string]bool) []string {
@@ -591,18 +663,6 @@ func affectedSymbols(affected []osvAffected) []string {
 	return out
 }
 
-func preferCVE(id string, aliases []string) string {
-	if strings.HasPrefix(id, "CVE-") {
-		return id
-	}
-	for _, a := range aliases {
-		if strings.HasPrefix(a, "CVE-") {
-			return a
-		}
-	}
-	return id
-}
-
 func mapSeverityLabel(s string) shared.Severity {
 	return shared.SeverityFromLabel(s) // shared with the owned advisory parser so both agree on bands
 }
@@ -629,10 +689,13 @@ func dedupRaws(raws []vulnerability.RawFinding) []vulnerability.RawFinding {
 			// Union symbols across duplicates BEFORE picking the richer record, so a RustSec advisory's
 			// affected functions are not lost when a GHSA alias (which carries none) wins on severity/fix.
 			merged := unionSymbols(out[i].AffectedSymbols, v.AffectedSymbols)
+			// One record that supports the match is enough, whichever record is kept, as in correlation.
+			unresolved := out[i].MatchUnresolved && v.MatchUnresolved
 			if richerRaw(v, out[i]) {
 				out[i] = v
 			}
 			out[i].AffectedSymbols = merged
+			out[i].MatchUnresolved = unresolved
 			continue
 		}
 		idx[k] = len(out)
@@ -685,4 +748,30 @@ func sevRank(s shared.Severity) int {
 	default:
 		return 0
 	}
+}
+
+// queryPURL is the versioned PURL sent to OSV for a component. A Bundler platform build is inventoried as
+// pkg:gem/<name>@<version>-<platform> so each build keeps its own node and checksum, but OSV orders a gem
+// version with Gem::Version, which reads the platform as a pre-release: "1.16.5-x86_64-linux" sorts below
+// 1.16.5 and picks up advisories fixed in 1.16.5. The gem is queried by its release version instead, so a
+// platform build gets the same advisories as the plain version. Every other PURL is sent unchanged.
+func queryPURL(purl string) string {
+	const gemPrefix = "pkg:gem/"
+	if !strings.HasPrefix(purl, gemPrefix) {
+		return purl
+	}
+	at := strings.LastIndexByte(purl, '@')
+	if at < len(gemPrefix) {
+		return purl
+	}
+	end := len(purl)
+	if i := strings.IndexAny(purl[at:], "?#"); i >= 0 {
+		end = at + i
+	}
+	version := purl[at+1 : end]
+	release := advisory.RubyGemsReleaseVersion(version)
+	if release == version {
+		return purl
+	}
+	return purl[:at+1] + release + purl[end:]
 }

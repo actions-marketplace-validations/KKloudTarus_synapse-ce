@@ -12,8 +12,158 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/persistence/memory"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
+	scauc "github.com/KKloudTarus/synapse-ce/internal/usecase/sca"
 )
+
+func TestGetJobClassifiesStoredDataErrors(t *testing.T) {
+	ctx, pool := setupTestDB(t)
+	store := NewScanJobStore(pool)
+	const id = "imported-license-job"
+	if _, err := store.GetJob(ctx, id); !errors.Is(err, shared.ErrNotFound) || errors.Is(err, ports.ErrInvalidScanJobRecord) {
+		t.Fatalf("missing job: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO scan_jobs (id,engagement_id,target,kind,status,stage,started_at)
+		VALUES ($1,'assessment','catalog','imported-sbom','running','queued',now())`, id); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := store.GetJob(cancelled, id); !errors.Is(err, context.Canceled) || errors.Is(err, ports.ErrInvalidScanJobRecord) {
+		t.Fatalf("interrupted read: %v", err)
+	}
+	if _, err := store.GetJob(ctx, id); err != nil {
+		t.Fatalf("read after interruption: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE scan_jobs SET debug_events='[{"started_at":"invalid-stored-time"}]' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	_, err := store.GetJob(ctx, id)
+	var parseErr *time.ParseError
+	var internal interface{ InternalOnly() }
+	if !errors.Is(err, ports.ErrInvalidScanJobRecord) || !errors.As(err, &parseErr) || !errors.As(err, &internal) ||
+		strings.Contains(err.Error(), "invalid-stored-time") {
+		t.Fatalf("expected a private stored-record error retaining the timestamp cause, got %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE scan_jobs SET engine_outcomes='[{}]' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.GetJob(ctx, id)
+	if !errors.Is(err, ports.ErrInvalidScanJobRecord) || !errors.Is(err, shared.ErrValidation) || !errors.As(err, &internal) {
+		t.Fatalf("expected a private stored-record error retaining the validation cause, got %v", err)
+	}
+}
+
+func TestStaleScanSweepIsolatesInvalidStoredJobAfterDeadLetter(t *testing.T) {
+	fixture := newIdentityFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 8, 0, 0, 0, time.UTC)
+	ensureTestTenantAndEngagement(t, ctx, fixture.admin, "tenant-a", "old", "", "")
+	ensureTestTenantAndEngagement(t, ctx, fixture.admin, "tenant-b", "next", "", "")
+	if _, err := fixture.admin.Exec(ctx, `INSERT INTO scan_jobs(id,engagement_id,target,kind,status,stage,started_at,debug_events) VALUES
+		('broken','old','catalog','imported-sbom','running','queued',$1,'[{"started_at":"invalid-stored-time"}]'),
+		('healthy','next','catalog','imported-sbom','running','queued',$2,'[]')`, now.Add(-2*time.Hour), now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.admin.Exec(ctx, `INSERT INTO jobs(id,tenant_id,kind,status,payload)
+		VALUES ('delivery','tenant-a','sca','failed','{"job":{"id":"broken"}}')`); err != nil {
+		t.Fatal(err)
+	}
+
+	pool := fixture.runtime
+	jobs := NewScanJobStore(pool)
+	service := scauc.NewService(NewEngagementRepository(pool), nil, nil, nil, jobs, nil, nil, &notificationTestIDs{}, ports.Provenance{},
+		&notificationTestClock{at: now}, NewAuditLog(pool), shared.SeverityHigh, 0, nil, nil, nil, nil, nil, nil, nil)
+	service.SetRunLock(memory.NewRunLock())
+	for _, want := range []int{1, 0} {
+		reclaimed, err := service.SweepStaleScans(ctx, time.Minute)
+		if reclaimed != want || !errors.Is(err, ports.ErrInvalidScanJobRecord) || strings.Contains(err.Error(), "invalid-stored-time") {
+			t.Fatalf("sweep = %d, %v, want %d reclaimed and a private record error", reclaimed, err, want)
+		}
+	}
+	if got, err := jobs.GetJob(ctx, "healthy"); err != nil || got.Status != ports.ScanFailed || got.Stage != "swept" {
+		t.Fatalf("healthy candidate = %+v, %v, want swept", got, err)
+	}
+	var unchanged bool
+	if err := fixture.admin.QueryRow(ctx, `SELECT status='running' AND finished_at IS NULL AND debug_events='[{"started_at":"invalid-stored-time"}]'
+		FROM scan_jobs WHERE id='broken'`).Scan(&unchanged); err != nil || !unchanged {
+		t.Fatalf("invalid row preserved = %t, %v", unchanged, err)
+	}
+}
+
+func TestStaleScanSweepAdvancesPastUnreadablePage(t *testing.T) {
+	fixture := newIdentityFixture(t)
+	ctx := context.Background()
+	now := time.Date(2026, 10, 13, 8, 0, 0, 0, time.UTC)
+	ensureTestTenantAndEngagement(t, ctx, fixture.admin, "tenant-a", "old", "", "")
+	ensureTestTenantAndEngagement(t, ctx, fixture.admin, "tenant-b", "next", "", "")
+	// All jobs tie on start time, with the last job in a different tenant.
+	if _, err := fixture.admin.Exec(ctx, `INSERT INTO scan_jobs(id,engagement_id,target,kind,status,stage,started_at,debug_events)
+		SELECT 'broken-'||n,'old','catalog','ci-import','running','queued',$1::timestamptz,'[{"started_at":"invalid-stored-time"}]'::jsonb
+		FROM generate_series(1,100) AS n
+		UNION ALL SELECT 'healthy','next','catalog','imported-sbom','running','queued',$1,'[]'::jsonb`, now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	pool := fixture.runtime
+	jobs := NewScanJobStore(pool)
+	service := scauc.NewService(NewEngagementRepository(pool), nil, nil, nil, jobs, nil, nil, &notificationTestIDs{}, ports.Provenance{},
+		&notificationTestClock{at: now}, NewAuditLog(pool), shared.SeverityHigh, 0, nil, nil, nil, nil, nil, nil, nil)
+	service.SetRunLock(memory.NewRunLock())
+	if n, err := service.SweepStaleScans(ctx, time.Minute); n != 0 || !errors.Is(err, ports.ErrInvalidScanJobRecord) {
+		t.Fatalf("first page reclaimed %d, %v, want only unreadable rows", n, err)
+	}
+	if n, err := service.SweepStaleScans(ctx, time.Minute); n != 1 || err != nil {
+		t.Fatalf("second page reclaimed %d, %v, want the healthy job alone", n, err)
+	}
+	if got, err := jobs.GetJob(ctx, "healthy"); err != nil || got.Status != ports.ScanFailed || got.Stage != "swept" {
+		t.Fatalf("healthy candidate = %+v, %v, want swept", got, err)
+	}
+	if n, err := service.SweepStaleScans(ctx, time.Minute); n != 0 || !errors.Is(err, ports.ErrInvalidScanJobRecord) {
+		t.Fatalf("wrapped page reclaimed %d, %v, want the preserved unreadable rows", n, err)
+	}
+}
+
+func TestStaleScanPagesRespectCutoffsAndConcurrentReaders(t *testing.T) {
+	fixture := newIdentityFixture(t)
+	ctx := t.Context()
+	now := time.Date(2026, 10, 13, 8, 0, 0, 0, time.UTC)
+	ensureTestTenantAndEngagement(t, ctx, fixture.admin, "tenant-a", "old", "", "")
+	if _, err := fixture.admin.Exec(ctx, `INSERT INTO scan_jobs(id,engagement_id,target,kind,status,stage,started_at)
+		SELECT 'job-'||n,'old','catalog','ci-import','running','queued',$1::timestamptz + n * interval '1 hour'
+		FROM generate_series(1,3) AS n`, now); err != nil {
+		t.Fatal(err)
+	}
+	jobs := NewScanJobStore(fixture.runtime)
+	one := func(hours time.Duration) string {
+		page, err := jobs.ListStaleRunning(ctx, now.Add(hours*time.Hour), 1)
+		if err != nil || len(page) != 1 {
+			t.Errorf("cutoff +%dh: got %d jobs, %v", hours, len(page), err)
+			return ""
+		}
+		return page[0].Job.ID
+	}
+	if got := one(3); got != "job-1" {
+		t.Fatalf("oldest job = %q", got)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := jobs.ListStaleRunning(cancelled, now.Add(3*time.Hour), 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted page: %v", err)
+	}
+	if got, wrapped := one(4), one(4); got != "job-2" || wrapped != "job-1" {
+		t.Fatalf("old cutoff should finish before newly stale jobs join the next pass, got %q then %q", got, wrapped)
+	}
+	if got := one(2); got != "job-1" {
+		t.Fatalf("narrower cutoff must restart at the oldest eligible job, got %q", got)
+	}
+	other := make(chan string, 1)
+	go func() { other <- one(3) }()
+	a, b := one(3), <-other
+	if !(a == "job-1" && b == "job-2" || a == "job-2" && b == "job-1") {
+		t.Fatalf("concurrent pages = %q and %q, want one job each without overlap", a, b)
+	}
+}
 
 func TestScanJobStorePersistsDebugEvents(t *testing.T) {
 	dsn := os.Getenv("SYNAPSE_TEST_DB_DSN")
@@ -66,6 +216,86 @@ func TestScanJobStorePersistsDebugEvents(t *testing.T) {
 	}
 	if len(got.DebugEvents) != 1 || got.DebugEvents[0].Step != "osv" || got.DebugEvents[0].Counts["raw_findings"] != 2 {
 		t.Fatalf("debug events not round-tripped: %+v", got.DebugEvents)
+	}
+}
+
+func TestLatestHostScansQueueState(t *testing.T) {
+	ctx, pool := setupTestDB(t)
+	store := NewScanJobStore(pool)
+	const tenant = shared.ID("fleet")
+	ctx = shared.WithTenant(ctx, tenant)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO tenants (id,name) VALUES ('fleet','Fleet'), ('other','Other');
+		INSERT INTO fleet_assets (id,tenant_id,kind,"key",name) VALUES
+			('one','fleet','host','one','one'), ('two','fleet','host','two','two'), ('three','other','host','three','three');
+		INSERT INTO engagements (id,tenant_id,name,host_asset_id) VALUES
+			('a','fleet','a','one'), ('b','fleet','b',NULL), ('c','other','c','three');
+		INSERT INTO scan_jobs (id,engagement_id,target,kind,status,stage,started_at) VALUES
+			('old','a','one','imported-sbom','succeeded','done',now()-interval '1 day'),
+			('new','a','one','imported-sbom','running','queued',now()),
+			('inline','b','two','imported-sbom','running','matching',now()),
+			('foreign','c','three','imported-sbom','running','queued',now());
+		INSERT INTO jobs (id,tenant_id,kind,payload) VALUES
+			('wrong-tenant','other','sca','{"job":{"id":"inline"}}'),
+			('wrong-kind','fleet','other','{"job":{"id":"inline"}}'),
+			('legacy','fleet','sca','malformed'),
+			('invalid-utf8','fleet','sca',decode('ff','hex')),
+			('nul-byte','fleet','sca',decode('00','hex')),
+			('unreadable','fleet','sca',convert_to('{"job":{"id":"inline"},"note":"\u0000"}','UTF8')),
+			('delivery','fleet','sca',convert_to('{"tenant_id":"fleet","engagement_id":"a","actor":"opérateur","job":{"id":"new","engagement_id":"a"}}','UTF8'));
+		UPDATE jobs SET available_at=now()+interval '1 day' WHERE id<>'delivery';`); err != nil {
+		t.Fatal(err)
+	}
+	check := func(status ports.ScanStatus, stage, want string) {
+		t.Helper()
+		all, err := store.LatestHostScans(ctx, tenant, []shared.ID{"a", "b", "c"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(all) != 2 || all["b"] == nil || all["b"].QueueState != "unavailable" || all["c"] != nil {
+			t.Fatalf("unexpected host scans: %+v", all)
+		}
+		if got := all["a"]; got == nil || got.ID != "new" || got.Status != status || got.Stage != stage || got.QueueState != want {
+			t.Fatalf("latest scan = %+v, want %s/%s/%q", got, status, stage, want)
+		}
+	}
+	check(ports.ScanRunning, "queued", "queued")
+	q := NewJobQueue(pool, nil)
+	claim, err := q.Claim(ctx, time.Hour, "sca")
+	if err != nil || claim == nil || claim.ID != "delivery" {
+		t.Fatalf("claim delivery: %+v, %v", claim, err)
+	}
+	check(ports.ScanRunning, "queued", "claimed")
+	if _, err := pool.Exec(ctx, `UPDATE scan_jobs SET stage='matching' WHERE id='new'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Retry(ctx, claim.ID, claim.Fence, 0); err != nil {
+		t.Fatal(err)
+	}
+	check(ports.ScanRunning, "matching", "retry")
+	claim, err = q.Claim(ctx, time.Hour, "sca")
+	if err != nil || claim == nil || claim.ID != "delivery" {
+		t.Fatalf("reclaim delivery: %+v, %v", claim, err)
+	}
+	check(ports.ScanRunning, "matching", "reclaimed")
+	if _, err := pool.Exec(ctx, `UPDATE jobs SET claimed_until=now()-interval '1 minute' WHERE id='delivery'`); err != nil {
+		t.Fatal(err)
+	}
+	check(ports.ScanRunning, "matching", "retry")
+	if err := q.Fail(ctx, claim.ID, claim.Fence, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	check(ports.ScanRunning, "matching", "retry")
+	// A dead letter can reach its final state before the scan does.
+	if _, err := pool.Exec(ctx, `UPDATE jobs SET status='failed' WHERE id='delivery'`); err != nil {
+		t.Fatal(err)
+	}
+	check(ports.ScanRunning, "matching", "unavailable")
+	for _, status := range []ports.ScanStatus{ports.ScanFailed, ports.ScanSucceeded} {
+		if _, err := pool.Exec(ctx, `UPDATE scan_jobs SET status=$1, stage='done', finished_at=now() WHERE id='new'`, status); err != nil {
+			t.Fatal(err)
+		}
+		check(status, "done", "")
 	}
 }
 

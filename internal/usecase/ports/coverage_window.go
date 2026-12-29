@@ -60,9 +60,11 @@ func (q TelemetryBatchAccountingQuery) Valid() bool {
 	return !q.AgentID.IsZero() && !q.AssetID.IsZero() && !q.Since.IsZero() && !q.Until.IsZero() && q.Since.Before(q.Until)
 }
 
-// CoverageSensorStateReader returns the state effective at Since plus every
-// observation in [Since,Until), so a composer cannot mistake a mid-window gap
-// followed by recovery for complete coverage.
+// CoverageSensorStateReader returns complete observations containing the latest
+// state of each class before Since, plus every observation in [Since,Until).
+// Pre-window reports may overlap classes: the composer selects each class's
+// greatest (ObservedAt, ReportID) before conservatively scoring all in-window
+// states. Returning complete reports preserves their signed source provenance.
 type CoverageSensorStateReader interface {
 	ListCoverageSensorStates(ctx context.Context, q CoverageSensorStateQuery) ([]sensorstate.Observation, error)
 }
@@ -164,8 +166,27 @@ func (q CoverageGapQuery) Valid() bool {
 // CoverageWindowStore retains every materialized revision append-only. An
 // identical revision is a no-op and keeps the first server-owned CreatedAt.
 type CoverageWindowStore interface {
+	// WithCoverageHost serializes source reads and writes for one tenant and host.
+	// Revisions and carry progress commit together only when fn succeeds.
+	WithCoverageHost(ctx context.Context, hostID shared.ID, fn func(context.Context, CoverageComposition) error) error
 	AppendCoverageWindow(ctx context.Context, window sensorstate.CoverageWindow) (sensorstate.CoverageWindow, error)
 	ListCoverageWindows(ctx context.Context, q CoverageWindowQuery) ([]sensorstate.CoverageWindow, error)
+}
+
+// CoverageComposition is valid only inside WithCoverageHost. Successors are
+// distinct existing fixed windows in ascending order, strictly after the cursor.
+type CoverageComposition interface {
+	AppendCoverageWindow(ctx context.Context, window sensorstate.CoverageWindow) (sensorstate.CoverageWindow, error)
+	ListCoverageSuccessors(ctx context.Context, agentID, assetID shared.ID, after time.Time, interval time.Duration, limit int) ([]time.Time, error)
+	CoverageCarryProgress(ctx context.Context, reportID shared.ID, interval time.Duration) (CoverageCarryProgress, error)
+	SaveCoverageCarryProgress(ctx context.Context, reportID shared.ID, interval time.Duration, progress CoverageCarryProgress) error
+}
+
+// CoverageCarryProgress is needed only for reports that exceed one page.
+// A completed page chain also survives loss of the final acknowledgement.
+type CoverageCarryProgress struct {
+	Through  time.Time
+	Complete bool
 }
 
 // BoundedCoverageWindowReader is the receipt-only sentinel read. Its limit permits one row beyond the public list maximum.
@@ -177,14 +198,19 @@ type BoundedCoverageWindowReader interface {
 // half-open coverage windows must be recomposed after the source fact is durable.
 // Point facts use Since == Until.
 type CoverageReconcileRequest struct {
-	AgentID shared.ID
-	AssetID shared.ID
-	HostID  shared.ID
-	Since   time.Time
-	Until   time.Time
+	// SensorReportID enables successor repair only for a durable sensor point.
+	SensorReportID shared.ID
+	AgentID        shared.ID
+	AssetID        shared.ID
+	HostID         shared.ID
+	Since          time.Time
+	Until          time.Time
 }
 
 func (r CoverageReconcileRequest) Validate() error {
+	if !r.SensorReportID.IsZero() && !r.Since.Equal(r.Until) {
+		return fmt.Errorf("%w: sensor coverage reconciliation requires a point observation", shared.ErrValidation)
+	}
 	if r.AgentID.IsZero() || r.AssetID.IsZero() || r.HostID.IsZero() ||
 		r.Since.IsZero() || r.Until.IsZero() || r.Until.Before(r.Since) {
 		return fmt.Errorf("%w: coverage reconciliation requires identity and a valid closed source-time span", shared.ErrValidation)

@@ -88,8 +88,8 @@ func TestIndexerAckIsNotImplied(t *testing.T) {
 	}
 	sink := Sink{
 		ID: "sink-sentinel", TenantID: "tenant-a", Name: "Sentinel", Provider: ProviderMicrosoftSentinel,
-		Origin: "https://example.eastus-1.ingest.monitor.azure.com:8443",
-		Target: "dcr-0123456789abcdef0123456789abcdef/Custom-SynapseSIEM",
+		Origin:    "https://example.eastus-1.ingest.monitor.azure.com:8443",
+		Target:    "dcr-0123456789abcdef0123456789abcdef/Custom-SynapseSIEM",
 		DataClass: ClassSignal, AckMode: AckIngestionAcceptance, Enabled: true,
 		Generation: 1, SecretVersion: 1, Version: 1, Channel: "channel-1",
 	}
@@ -153,8 +153,8 @@ func TestSyslogTLSContract(t *testing.T) {
 func TestAuditHolesAreNotGapsAndBreaksStop(t *testing.T) {
 	at := time.UnixMicro(1_700_000_000_000_000).UTC()
 	meta := map[string]string{"severity": "high"}
-	firstHash := audit.ComputeHash("", "ada", "finding.created", "asset-1", meta, at)
-	secondHash := audit.ComputeHash(firstHash, "ada", "finding.updated", "asset-1", meta, at)
+	firstHash := audit.ComputeHash(audit.HashSchemeLegacy, "", "ada", "finding.created", "asset-1", meta, at)
+	secondHash := audit.ComputeHash(audit.HashSchemeLegacy, firstHash, "ada", "finding.updated", "asset-1", meta, at)
 	rows := []AuditFact{
 		{ID: 4, Actor: "ada", Action: "finding.created", Target: "asset-1", AtUnixMicro: at.UnixMicro(), Hash: firstHash, HashVersion: 2, Severity: "high"},
 		{ID: 9, Actor: "ada", Action: "finding.updated", Target: "asset-1", AtUnixMicro: at.UnixMicro(), Hash: secondHash, PreviousHash: firstHash, HashVersion: 2, Severity: "high"},

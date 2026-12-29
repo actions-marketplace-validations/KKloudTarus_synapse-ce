@@ -1,5 +1,5 @@
 import type { EvidenceItem, EvidenceLedger } from '../types'
-import { ApiError, blobDownload, req } from './client'
+import { ApiError, blobDownload, newIdempotencyKey, req } from './client'
 
 function mapEvidenceItem(r: any): EvidenceItem {
   return {
@@ -11,6 +11,7 @@ function mapEvidenceItem(r: any): EvidenceItem {
     storageRef: r.StorageRef ?? '',
     createdBy: r.CreatedBy ?? '',
     createdAt: r.CreatedAt ?? null,
+    imported: r.Imported === true,
   }
 }
 
@@ -51,23 +52,30 @@ export const evidenceApi = {
     const r = await req(`/engagements/${encodeURIComponent(engagementId)}/evidence`)
     return {
       items: (r.items ?? []).map(mapEvidenceItem),
-      intact: r.intact ?? true,
+      // Only an explicit boolean true is a verified chain. A missing, null or non-boolean verdict
+      // is never read as intact; intactReported tells "not reported" apart from "failed".
+      intact: r.intact === true,
+      intactReported: typeof r.intact === 'boolean',
       head: r.head ?? '',
       verified: r.verified ?? 0,
       error: r.error ?? '',
     }
   },
 
+  // idempotencyKey identifies one capture attempt. Reuse it only to retry the same engagement and
+  // data after a lost response; the server returns the original link instead of a second record.
   captureEvidence: async (
     engagementId: string,
     kind: string,
     filename: string,
     note: string,
     contentBase64: string,
+    idempotencyKey: string = newIdempotencyKey(),
   ): Promise<EvidenceItem> =>
     mapEvidenceItem(
       await req(`/engagements/${encodeURIComponent(engagementId)}/evidence`, {
         method: 'POST',
+        headers: { 'Idempotency-Key': idempotencyKey },
         body: JSON.stringify({ kind, filename, note, content_base64: contentBase64 }),
       }),
     ),
@@ -77,9 +85,12 @@ export const evidenceApi = {
     await blobDownload(`/api/v1/engagements/${id}/evidence/${encodeURIComponent(sha)}`, filename || `${sha.slice(0, 12)}.bin`)
   },
 
-  downloadExport: async (engagementId: string, format: 'sarif' | 'openvex' | 'spdx' | 'cyclonedx'): Promise<void> => {
+  downloadExport: async (engagementId: string, format: 'sarif' | 'openvex' | 'spdx' | 'spdx-2.3' | 'cyclonedx'): Promise<void> => {
     const id = encodeURIComponent(engagementId)
-    await blobDownload(`/api/v1/engagements/${id}/export/${format}`, `synapse-${engagementId}.${format}.json`)
+    const legacySPDX = format === 'spdx-2.3'
+    const endpoint = legacySPDX ? 'spdx?version=2.3' : format
+    const extension = legacySPDX ? 'spdx' : format
+    await blobDownload(`/api/v1/engagements/${id}/export/${endpoint}`, `synapse-${engagementId}.${extension}.json`)
   },
 
   downloadReport: async (engagementId: string): Promise<void> => {

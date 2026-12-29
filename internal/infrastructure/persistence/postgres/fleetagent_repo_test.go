@@ -87,6 +87,16 @@ func TestFleetAgentRepository(t *testing.T) {
 	if got.AgentVersion != "0.2.0" || len(got.Capabilities) != 2 {
 		t.Fatalf("heartbeat did not update: %+v", got)
 	}
+	if err := repo.Heartbeat(ctx, "ft", "ag1", "", "", "", nil, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err = repo.GetAgent(ctx, "ft", "ag1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.LastSeenAt.Equal(now.Add(time.Minute)) || !got.Audit.UpdatedAt.Equal(got.LastSeenAt) || got.AgentVersion != "0.2.0" || len(got.Capabilities) != 2 {
+		t.Fatalf("late contact changed freshness or metadata: %v %v %q %v", got.LastSeenAt, got.Audit.UpdatedAt, got.AgentVersion, got.Capabilities)
+	}
 	if err := repo.Revoke(ctx, "ft", "ag1", "op", "test", now.Add(2*time.Minute)); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
@@ -130,14 +140,8 @@ func TestFleetAgentRepository(t *testing.T) {
 
 // TestMigration0060 exercises the migration down and back up.
 func TestMigration0060(t *testing.T) {
-	dsn := os.Getenv("SYNAPSE_TEST_DB_DSN")
-	if dsn == "" {
-		t.Skip("set SYNAPSE_TEST_DB_DSN to run the postgres integration test")
-	}
+	dsn := isolatedMigrationAt(t, 60)
 	ctx := context.Background()
-	if err := MigrateLocked(ctx, dsn); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
 	db := openLockedGooseDB(t, dsn)
 	defer db.Close()
 	goose.SetBaseFS(migrations.FS)

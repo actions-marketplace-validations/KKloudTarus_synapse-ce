@@ -86,6 +86,41 @@ func setupJobQueue(t *testing.T) (*JobQueue, context.Context) {
 	return NewJobQueue(runtimePool, idgen.RandomID{}), shared.WithTenant(ctx, shared.DefaultTenant)
 }
 
+func TestPostgresJobQueueImportedLicenseStatus(t *testing.T) {
+	q, ctx := setupJobQueue(t)
+	const scanID = "license-import"
+	id, err := q.EnqueueImportedLicense(ctx, scanID, []byte("opaque"))
+	if err != nil || id != ports.ImportedLicenseQueueID(scanID) {
+		t.Fatalf("enqueue = %q, %v", id, err)
+	}
+	if _, err := q.JobStatus(shared.WithTenant(ctx, "other"), id); !errors.Is(err, shared.ErrNotFound) {
+		t.Fatalf("cross-tenant status: %v", err)
+	}
+	claimed, err := q.Claim(ctx, time.Minute, "sca")
+	if err != nil || claimed == nil || claimed.ID != id || string(claimed.Payload) != "opaque" {
+		t.Fatalf("claim = %+v, %v", claimed, err)
+	}
+	if _, err := q.EnqueueImportedLicense(ctx, scanID, nil); err == nil {
+		t.Fatal("duplicate replaced a live claim")
+	}
+	if err := q.Retry(ctx, id, claimed.Fence, 0); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := q.JobStatus(ctx, id); err != nil || !status.Active || status.Attempts != 0 {
+		t.Fatalf("refunded delivery = %+v, %v", status, err)
+	}
+	claimed, err = q.Claim(ctx, time.Minute, "sca")
+	if err != nil || claimed == nil {
+		t.Fatalf("reclaim = %+v, %v", claimed, err)
+	}
+	if err := q.Deadletter(ctx, id, claimed.Fence); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := q.JobStatus(ctx, id); err != nil || status.Active || !status.DeadLettered {
+		t.Fatalf("dead letter = %+v, %v", status, err)
+	}
+}
+
 func TestPostgresJobQueueConcurrentClaimSkipLocked(t *testing.T) {
 	q, ctx := setupJobQueue(t)
 	a, _ := q.Enqueue(ctx, "recon", []byte("1"))
@@ -275,5 +310,95 @@ func TestPostgresJobQueueAggregateJobQueueStatsAcrossTenants(t *testing.T) {
 	}
 	if stats.Queued != 2 {
 		t.Fatalf("aggregate queued = %d, want 2 (across tenant %s and %s)", stats.Queued, tenantA, otherTenant)
+	}
+}
+
+// TestPostgresJobQueueCompleteLeased (#1559 section 2): the acknowledgement a handler commits with its
+// terminal writes requires the current fence and an unexpired lease, and rolls back with the transaction
+// it joined.
+func TestPostgresJobQueueCompleteLeased(t *testing.T) {
+	q, ctx := setupJobQueue(t)
+	runner := NewTenantTransactionRunner(q.pool)
+
+	// An expired lease is refused even at the current fence.
+	id, err := q.Enqueue(ctx, "sca", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := q.Claim(ctx, time.Second)
+	if err != nil || expired == nil {
+		t.Fatalf("claim = %+v, %v", expired, err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if err := q.CompleteLeased(ctx, id, expired.Fence); !errors.Is(err, ports.ErrStaleLease) {
+		t.Fatalf("expired lease complete = %v, want ErrStaleLease", err)
+	}
+
+	// A reclaimed job refuses the older fence; a rolled-back transaction leaves the claim open.
+	current, err := q.Claim(ctx, time.Minute)
+	if err != nil || current == nil || current.Fence <= expired.Fence {
+		t.Fatalf("reclaim = %+v, %v", current, err)
+	}
+	if err := q.CompleteLeased(ctx, id, expired.Fence); !errors.Is(err, ports.ErrStaleLease) {
+		t.Fatalf("old fence complete = %v, want ErrStaleLease", err)
+	}
+	rollback := errors.New("terminal write failed")
+	if err := runner.Run(ctx, shared.DefaultTenant, func(txCtx context.Context) error {
+		if err := q.CompleteLeased(txCtx, id, current.Fence); err != nil {
+			return err
+		}
+		return rollback
+	}); !errors.Is(err, rollback) {
+		t.Fatalf("rolled back transaction = %v", err)
+	}
+	if err := q.Heartbeat(ctx, id, current.Fence, time.Minute); err != nil {
+		t.Fatalf("a rolled-back acknowledgement must leave the claim held: %v", err)
+	}
+
+	// Committed with the transaction, the job is done and no longer claimable.
+	if err := runner.Run(ctx, shared.DefaultTenant, func(txCtx context.Context) error {
+		return q.CompleteLeased(txCtx, id, current.Fence)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Heartbeat(ctx, id, current.Fence, time.Minute); !errors.Is(err, ports.ErrStaleLease) {
+		t.Fatalf("heartbeat after commit = %v, want ErrStaleLease", err)
+	}
+	if j, _ := q.Claim(ctx, time.Second); j != nil {
+		t.Fatalf("a completed job must not be claimable, got %+v", j)
+	}
+}
+
+// TestPostgresJobQueueVerifyClaim: the intermediate-write fence holds only for the current fence with an
+// unexpired lease, and does not complete the job.
+func TestPostgresJobQueueVerifyClaim(t *testing.T) {
+	q, ctx := setupJobQueue(t)
+	id, err := q.Enqueue(ctx, "recon", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := q.Claim(ctx, time.Second)
+	if err != nil || first == nil {
+		t.Fatalf("claim = %+v, %v", first, err)
+	}
+	if err := q.VerifyClaim(ctx, id, first.Fence); err != nil {
+		t.Fatalf("current claim: %v", err)
+	}
+	if err := q.VerifyClaim(ctx, id, first.Fence+1); !errors.Is(err, ports.ErrStaleLease) {
+		t.Fatalf("wrong fence = %v", err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	if err := q.VerifyClaim(ctx, id, first.Fence); !errors.Is(err, ports.ErrStaleLease) {
+		t.Fatalf("expired lease = %v", err)
+	}
+	second, err := q.Claim(ctx, time.Minute)
+	if err != nil || second == nil {
+		t.Fatalf("reclaim = %+v, %v", second, err)
+	}
+	if err := q.VerifyClaim(ctx, id, second.Fence); err != nil {
+		t.Fatalf("new owner: %v", err)
+	}
+	if err := q.Heartbeat(ctx, id, second.Fence, time.Minute); err != nil {
+		t.Fatalf("VerifyClaim must not complete the job: %v", err)
 	}
 }

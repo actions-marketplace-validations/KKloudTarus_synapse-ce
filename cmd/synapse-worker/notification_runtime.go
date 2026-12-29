@@ -22,7 +22,6 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/teamsbot"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/vault"
 	"github.com/KKloudTarus/synapse-ce/internal/platform/config"
-	alertinguc "github.com/KKloudTarus/synapse-ce/internal/usecase/alerting"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/inbox"
 	notificationuc "github.com/KKloudTarus/synapse-ce/internal/usecase/notification"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
@@ -35,11 +34,10 @@ import (
 )
 
 type notificationWorkerRuntime struct {
-	service         *notificationuc.Service
-	handlers        map[string]worker.Handler
-	maintenance     []func(context.Context)
-	metricsRegistry *prometheus.Registry
-	close           func()
+	service     *notificationuc.Service
+	handlers    map[string]worker.Handler
+	maintenance []func(context.Context)
+	close       func()
 }
 
 type workerMetricsServer struct {
@@ -82,12 +80,11 @@ func notificationWorkerVaultCipher(cfg config.Config) (*vault.Cipher, error) {
 }
 
 // configureNotificationWorkerRuntime owns the notification-only composition shared
-// by the all and notifications worker profiles. The caller keeps the returned close
-// function alive for the root lifetime; this helper must not defer it because the
-// registry is also used by optional SIEM metrics in the all profile.
+// by the all and notifications worker profiles. Delivery metrics register on the
+// worker process registry, which is nil when metrics are off. The caller keeps the
+// returned close function alive for the root lifetime.
 func configureNotificationWorkerRuntime(
-	ctx context.Context,
-	stop context.CancelFunc,
+	registry *prometheus.Registry,
 	cfg config.Config,
 	pool *pgxpool.Pool,
 	vaultCipher *vault.Cipher,
@@ -140,15 +137,11 @@ func configureNotificationWorkerRuntime(
 
 	runtime := notificationWorkerRuntime{service: notificationService, handlers: make(map[string]worker.Handler, len(notificationWorkerKinds())), close: func() {}}
 	if cfg.MetricsEnabled {
-		metrics := observability.NewWorkerNotificationMetrics(postgres.NewNotificationRepository(pool))
-		runtime.metricsRegistry = metrics.Registry()
-		notificationService.SetDeliveryObserver(metrics)
-		metricsServer, err := startWorkerMetrics(ctx, stop, cfg.MetricsAddr, runtime.metricsRegistry, log)
-		if err != nil {
-			return notificationWorkerRuntime{}, err
+		if registry == nil {
+			return notificationWorkerRuntime{}, errors.New("notification worker metrics need the worker metrics registry")
 		}
-		runtime.close = metricsServer.close
-		log.Info("private worker notification metrics enabled", "addr", cfg.MetricsAddr)
+		notificationService.SetDeliveryObserver(observability.NewWorkerNotificationMetrics(registry, postgres.NewNotificationRepository(pool)))
+		log.Info("private worker notification metrics enabled")
 	}
 
 	runtime.handlers[notificationuc.JobKind] = notificationJobHandler{svc: notificationService}
@@ -195,13 +188,13 @@ func configureNotificationWorkerRuntime(
 		return notificationWorkerRuntime{}, fmt.Errorf("notification worker handler set has %d kinds, want %d", len(runtime.handlers), len(notificationWorkerKinds()))
 	}
 
-	alertinguc.WarnLegacyWebhookDeprecated(log, cfg.AlertWebhookURL != "")
 	source := postgres.NewNotificationSource(pool, newNotificationRepository(pool), cfg.FleetAgentStaleAfter)
 	if err := source.SetSLABreachMaxReminders(cfg.NotificationSLABreachMaxReminders); err != nil {
 		runtime.close()
 		return notificationWorkerRuntime{}, fmt.Errorf("set notification SLA reminders: %w", err)
 	}
 	source.SetVulnerabilityEnabled(cfg.VulnerabilityNotificationsEnabled && !cfg.VulnerabilityDryRunEnabled)
+	// topology: id=loop:notification-source-poll
 	runtime.maintenance = append(runtime.maintenance, func(taskCtx context.Context) {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
@@ -245,6 +238,7 @@ func startWorkerMetrics(ctx context.Context, stop context.CancelFunc, address st
 			}
 		})
 	}
+	// topology: exempt=metrics listener; serves /metrics, owns no work
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
 			log.Error("worker metrics listener stopped", "err", err)

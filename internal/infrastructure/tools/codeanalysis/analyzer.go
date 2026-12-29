@@ -55,6 +55,13 @@ var skipDirs = map[string]bool{
 	".vscode": true, ".tox": true, ".hg": true, ".svn": true,
 }
 
+// SkipDir reports whether the analyzer skips a directory with this name below the analysis root, so a
+// preflight can tell which unreadable directories hide source the analyzer would read.
+func SkipDir(name string) bool { return skipDirs[name] }
+
+// SkipFile reports whether analysis excludes a vendored path before opening it.
+func SkipFile(rel string) bool { return enry.IsVendor(rel) }
+
 type Analyzer struct{ rules []rule }
 
 func New() *Analyzer { return &Analyzer{rules: builtinRules()} }
@@ -93,7 +100,14 @@ func (a *Analyzer) analyze(ctx context.Context, root string, limits scanLimits) 
 	var bytesRead int64
 	walkErr := fs.WalkDir(rootDir.FS(), ".", func(path string, d fs.DirEntry, walkEntryErr error) error {
 		if walkEntryErr != nil {
-			return fmt.Errorf("walk entry %q: %w", path, walkEntryErr)
+			if path == "." {
+				return fmt.Errorf("walk entry %q: %w", path, walkEntryErr)
+			}
+			// A directory below the root that cannot be listed is skipped and named, so the rest of the
+			// tree is still analyzed and the report says where it is a lower bound. Directories the analyzer
+			// skips by name never get here, since WalkDir asks before it reads them.
+			report.Unreadable.Add(path)
+			return nil
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -113,11 +127,15 @@ func (a *Analyzer) analyze(ctx context.Context, root string, limits scanLimits) 
 		}
 
 		// enry.IsVendor check before expensive open/read.
-		if enry.IsVendor(path) {
+		if SkipFile(path) {
 			return nil
 		}
 
 		walkInfo, infoErr := d.Info()
+		if errors.Is(infoErr, fs.ErrPermission) {
+			report.Unreadable.Add(path)
+			return nil
+		}
 		if infoErr != nil {
 			return fmt.Errorf("stat walk entry %q: %w", path, infoErr)
 		}
@@ -125,6 +143,10 @@ func (a *Analyzer) analyze(ctx context.Context, root string, limits scanLimits) 
 			return nil
 		}
 		f, openedInfo, openErr := openRegularBeneath(rootDir, path, walkInfo)
+		if errors.Is(openErr, fs.ErrPermission) {
+			report.Unreadable.Add(path)
+			return nil
+		}
 		if openErr != nil {
 			return fmt.Errorf("open %q: %w", path, openErr)
 		}

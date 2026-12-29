@@ -17,6 +17,7 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/persistence/memory"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/persistence/postgres"
+	"github.com/KKloudTarus/synapse-ce/internal/testutil/pgtestdb"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 	uc "github.com/KKloudTarus/synapse-ce/internal/usecase/scanrun"
 )
@@ -348,7 +349,6 @@ func TestService_PostgresAuditFailureRollsBackCreate(t *testing.T) {
 	}
 }
 
-
 // isolatedScanRunServiceDSN keeps sealed provenance test data out of the
 // shared integration database. This preserves migration rollback tests when
 // packages run concurrently under go test ./....
@@ -366,7 +366,7 @@ func isolatedScanRunServiceDSN(t *testing.T) string {
 	databaseName := fmt.Sprintf("synapse_scanrun_service_%d", time.Now().UnixNano())
 	databaseIdent := pgx.Identifier{databaseName}.Sanitize()
 	ctx := context.Background()
-	admin, err := postgres.Connect(ctx, sharedDSN)
+	admin, err := postgres.Connect(ctx, pgtestdb.MaintenanceDSN(t, sharedDSN))
 	if err != nil {
 		t.Fatalf("connect scan-run database admin: %v", err)
 	}

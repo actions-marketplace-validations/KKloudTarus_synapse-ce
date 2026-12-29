@@ -10,10 +10,15 @@ import (
 	"log/slog"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/sourcestore"
+
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/aftercommit"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/engagement"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/finding"
@@ -28,6 +33,7 @@ import (
 	hotspotsuc "github.com/KKloudTarus/synapse-ce/internal/usecase/hotspots"
 	issuesuc "github.com/KKloudTarus/synapse-ce/internal/usecase/issues"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports/projectlist"
 	qualitygatesuc "github.com/KKloudTarus/synapse-ce/internal/usecase/qualitygates"
 	qualityprofilesuc "github.com/KKloudTarus/synapse-ce/internal/usecase/qualityprofiles"
 	scauc "github.com/KKloudTarus/synapse-ce/internal/usecase/sca"
@@ -43,11 +49,13 @@ type Service struct {
 	jobs                             ports.ScanJobStore
 	archives                         ports.ProjectArchiveStore
 	sourceArtifacts                  ports.ProjectSourceArtifactStore
+	sourceReaders                    sourcestore.Readers
 	analyses                         ports.ProjectAnalysisStore
 	hotspots                         ports.ProjectHotspotStore
 	issues                           ports.ProjectIssueStore
 	ruleCatalog                      ports.RuleCatalog
 	findings                         ports.FindingRepository
+	evidence                         ports.EvidenceStore
 	gates                            *qualitygatesuc.Service
 	gateMutator                      ports.QualityGateMutator
 	profiles                         *qualityprofilesuc.Service
@@ -73,10 +81,34 @@ func (s *Service) SetBitbucketCommitResolver(resolver ports.BitbucketCommitResol
 // status and its job history show the CI run the same way they show a server run.
 func (s *Service) SetScanJobs(jobs ports.ScanJobStore)             { s.jobs = jobs }
 func (s *Service) SetArchiveStore(store ports.ProjectArchiveStore) { s.archives = store }
+
+// SetSourceArtifactStore sets the store new captures are written to, and registers it as the reader of
+// its backend.
 func (s *Service) SetSourceArtifactStore(store ports.ProjectSourceArtifactStore) {
 	s.sourceArtifacts = store
+	s.AddSourceArtifactReader(store)
+}
+
+// AddSourceArtifactReader registers a store that serves captures already held in its backend, so source
+// written before a writer moved to another backend stays readable (#1559 section 3).
+func (s *Service) AddSourceArtifactReader(store ports.ProjectSourceArtifactStore) {
+	if s.sourceReaders == nil {
+		s.sourceReaders = sourcestore.Readers{}
+	}
+	s.sourceReaders.Add(store)
+}
+
+// sourceReader returns the store that holds an analysis's source: the backend the analysis records, with
+// no fallback to another one, since bytes absent from the recorded backend are not elsewhere by design.
+func (s *Service) sourceReader(analysis projectanalysis.Analysis) ports.ProjectSourceArtifactStore {
+	return s.sourceReaders.For(analysis)
 }
 func (s *Service) SetAnalysisStore(store ports.ProjectAnalysisStore) { s.analyses = store }
+
+// SetEvidenceStore supplies the read the overview uses to tell an operator, before they click
+// Delete, that this project cannot be deleted. Optional: without it the overview reports nothing
+// and the delete still refuses with the same reason, just later.
+func (s *Service) SetEvidenceStore(store ports.EvidenceStore) { s.evidence = store }
 func (s *Service) SetProjectAnalysisCompletionTimeout(timeout time.Duration) {
 	if timeout > 0 {
 		s.projectAnalysisCompletionTimeout = timeout
@@ -140,14 +172,14 @@ func (s *Service) CreateFromArchive(ctx context.Context, in CreateInput, filenam
 		return nil, fmt.Errorf("%w: project archive uploads are not configured", shared.ErrValidation)
 	}
 	id := s.ids.NewID()
-	path, err := s.archives.Save(ctx, id, filename, src)
+	path, err := s.archives.Save(ctx, in.TenantID, id, filename, src)
 	if err != nil {
 		return nil, err
 	}
 	in.SourceBinding = project.SourceBinding{Kind: project.SourceArchive, Value: path}
 	p, err := s.create(ctx, in, id)
 	if err != nil {
-		_ = s.archives.Delete(ctx, id)
+		_ = s.archives.Delete(ctx, in.TenantID, id)
 	}
 	return p, err
 }
@@ -162,7 +194,32 @@ type CreateInput struct {
 	GateID               string
 }
 
+// ownArchive refuses an archive binding that does not name this project's own upload. The archive
+// store writes <dir>/<projectID><ext>; the acquisition floor confines the directory. Before #1701,
+// Create accepted any archive path, so a binding stored then may name another project's upload, and
+// only its file name tells the two apart.
+func ownArchive(p *project.Project) error {
+	if p.SourceBinding.Kind != project.SourceArchive {
+		return nil
+	}
+	base := filepath.Base(p.SourceBinding.Value)
+	for _, ext := range []string{".zip", ".tgz", ".tar.gz"} {
+		if base == p.ID.String()+ext {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: this project's archive source does not name its own upload; upload the archive again", shared.ErrValidation)
+}
+
+// Create registers a project from a caller-supplied source binding. An archive binding is refused:
+// its value is a path on the server's disk, and the only archives the server may acquire are the ones
+// it stored itself through CreateFromArchive. Accepting one here let a tenant point a project at any
+// readable file on the host, including another tenant's uploaded archive (#1701).
 func (s *Service) Create(ctx context.Context, in CreateInput) (*project.Project, error) {
+	// project.New trims the kind, so compare the trimmed value: " archive" is stored as "archive".
+	if strings.TrimSpace(in.SourceBinding.Kind) == project.SourceArchive {
+		return nil, fmt.Errorf("%w: archive project sources are created by uploading the archive, not by naming a path", shared.ErrValidation)
+	}
 	return s.create(ctx, in, s.ids.NewID())
 }
 
@@ -173,6 +230,7 @@ func (s *Service) create(ctx context.Context, in CreateInput, id shared.ID) (*pr
 	if s.engagements == nil {
 		return nil, fmt.Errorf("%w: project analysis context repository is required", shared.ErrValidation)
 	}
+	in.SourceBinding.Kind = strings.TrimSpace(in.SourceBinding.Kind)
 	if in.SourceBinding.Kind == project.SourceLocal && !s.allowLocalSource {
 		return nil, fmt.Errorf("%w: local project sources are only available in development", shared.ErrValidation)
 	}
@@ -229,7 +287,25 @@ func (s *Service) List(ctx context.Context, tenantID shared.ID) ([]*project.Proj
 type ProjectSummary struct {
 	Project        *project.Project
 	LatestAnalysis *projectanalysis.Analysis
-	LatestJob      *ports.ScanJob
+	// IssueTypes counts the stored issues of LatestAnalysis by type. It is nil when they are not all stored,
+	// such as for an analysis older than issue tracking.
+	IssueTypes map[rule.Type]int
+	LatestJob  *ports.ScanJob
+}
+
+// completeIssueTypes returns the counts when they cover every issue of the analysis, and nil otherwise.
+func completeIssueTypes(types map[rule.Type]int, total int) map[rule.Type]int {
+	stored := 0
+	for _, n := range types {
+		stored += n
+	}
+	if stored != total {
+		return nil
+	}
+	if types == nil {
+		return map[rule.Type]int{}
+	}
+	return types
 }
 
 // ListSummaries serves the unpaginated Project portfolio without browser-side N+1 requests.
@@ -245,9 +321,20 @@ func (s *Service) ListSummaries(ctx context.Context, tenantID shared.ID) ([]Proj
 	}
 	latest := map[shared.ID]projectanalysis.Analysis{}
 	if s.analyses != nil {
-		latest, err = s.analyses.LatestForProjects(ctx, tenantID, projectIDs)
+		read := s.analyses.LatestForProjects
+		if summaries, ok := s.analyses.(projectlist.Summaries); ok {
+			read = summaries.LatestProjectSummaries
+		}
+		latest, err = read(ctx, tenantID, projectIDs)
 		if err != nil {
 			return nil, fmt.Errorf("list latest project analyses: %w", err)
+		}
+	}
+	issueTypes := map[shared.ID]map[rule.Type]int{}
+	if s.issues != nil {
+		issueTypes, err = s.issues.CountIssuesByType(ctx, tenantID, latest)
+		if err != nil {
+			return nil, fmt.Errorf("count latest project issues: %w", err)
 		}
 	}
 	contexts := map[shared.ID]*engagement.Engagement{}
@@ -273,6 +360,9 @@ func (s *Service) ListSummaries(ctx context.Context, tenantID shared.ID) ([]Proj
 		out[i].Project = p
 		if analysis, ok := latest[p.ID]; ok {
 			out[i].LatestAnalysis = &analysis
+			if s.issues != nil {
+				out[i].IssueTypes = completeIssueTypes(issueTypes[p.ID], analysis.Issues.Total)
+			}
 		}
 		if context := contexts[p.ID]; context != nil {
 			if job, ok := jobs[context.ID]; ok {
@@ -561,6 +651,9 @@ func (s *Service) StartWebhookAnalysis(ctx context.Context, actor string, tenant
 }
 
 func (s *Service) projectAcquireRequest(ctx context.Context, p *project.Project) (ports.AcquireRequest, error) {
+	if err := ownArchive(p); err != nil {
+		return ports.AcquireRequest{}, err
+	}
 	request := ports.AcquireRequest{Kind: p.SourceBinding.Kind, Value: p.SourceBinding.Value, Ref: p.SourceBinding.Ref}
 	if p.SourceBinding.Kind != project.SourceGit || p.SourceBinding.BaseRef != "" {
 		request.BaseRef = p.SourceBinding.BaseRef
@@ -571,12 +664,12 @@ func (s *Service) projectAcquireRequest(ctx context.Context, p *project.Project)
 	}
 	// Diff against the previous analysis on the SAME branch. result.SourceRef, which becomes the
 	// stored branch, is this request's Ref, so the branch we key on here is p.SourceBinding.Ref.
-	previous, _, err := s.analyses.List(ctx, p.TenantID, p.ID, p.SourceBinding.Ref, 1, time.Time{}, "")
-	if err != nil {
-		return ports.AcquireRequest{}, fmt.Errorf("list comparison baseline: %w", err)
+	previous, err := s.analyses.Latest(ctx, p.TenantID, p.ID, p.SourceBinding.Ref)
+	if err != nil && !errors.Is(err, shared.ErrNotFound) {
+		return ports.AcquireRequest{}, fmt.Errorf("read comparison baseline: %w", err)
 	}
-	if len(previous) > 0 && previous[0].SourceRevision.Kind == projectanalysis.ScanKindGit && previous[0].SourceCommit != "" {
-		request.BaseRef, request.BaseCommit = p.SourceBinding.Ref, previous[0].SourceCommit
+	if err == nil && previous.SourceRevision.Kind == projectanalysis.ScanKindGit && previous.SourceCommit != "" {
+		request.BaseRef, request.BaseCommit = p.SourceBinding.Ref, previous.SourceCommit
 	}
 	return request, nil
 }
@@ -736,6 +829,10 @@ func (s *Service) ImportAnalysis(ctx context.Context, tenantID shared.ID, key st
 	if s.analyses == nil {
 		return projectanalysis.Analysis{}, fmt.Errorf("%w: project analysis is not configured", shared.ErrValidation)
 	}
+	// Match the engine-outcome limit enforced when scan results are sealed.
+	if len(in.Result.EngineOutcomes) > 64 {
+		return projectanalysis.Analysis{}, fmt.Errorf("%w: too many engine outcomes", shared.ErrValidation)
+	}
 	ci, err := in.CI.Normalize()
 	if err != nil {
 		return projectanalysis.Analysis{}, fmt.Errorf("%w: %v", shared.ErrValidation, err)
@@ -746,6 +843,9 @@ func (s *Service) ImportAnalysis(ctx context.Context, tenantID shared.ID, key st
 	}
 
 	result := *in.Result
+	// Source reaches a CI analysis only through PublishSource, which captures it server-side. A capture
+	// claimed in the payload (capabilities, manifest, backend) is the server's metadata, not the pipeline's.
+	result.SourceCapture = nil
 	// The pipeline's branch and commit stand in for what the server would have resolved from its
 	// own clone. They are claims, and the analysis says so through its origin.
 	if result.SourceRef == "" {
@@ -835,8 +935,8 @@ func (s *Service) ImportAnalysis(ctx context.Context, tenantID shared.ID, key st
 // what it adds relative to the branch it will merge into, so its baseline is the merge target branch,
 // not the PR head's own history. Any other analysis diffs against its own recording branch.
 func baselineBranchForRecording(recordingBranch string, ci *projectanalysis.CIContext) string {
-	if ci != nil && strings.TrimSpace(ci.PullRequest) != "" && strings.TrimSpace(ci.TargetBranch) != "" {
-		return strings.TrimSpace(ci.TargetBranch)
+	if target := ci.PullRequestTarget(); target != "" {
+		return target
 	}
 	return recordingBranch
 }
@@ -861,8 +961,10 @@ func (s *Service) recordProjectAnalysis(ctx context.Context, engagementID shared
 	if err != nil {
 		return fmt.Errorf("get project for analysis: %w", err)
 	}
-	defer func() {
-		if recordErr == nil || s.sourceArtifacts == nil {
+	// Captured source is deleted when no analysis references it. Inside a caller's transaction that
+	// decision waits for the rollback, run outside the transaction; otherwise it runs on this error.
+	compensate := func(ctx context.Context) {
+		if s.sourceArtifacts == nil {
 			return
 		}
 		// WithoutCancel, not Background: the compensation must survive the request being canceled
@@ -873,17 +975,24 @@ func (s *Service) recordProjectAnalysis(ctx context.Context, engagementID shared
 			return
 		}
 		_ = s.sourceArtifacts.DeleteAnalysis(cleanupCtx, p.TenantID, p.ID, jobID)
-	}()
+	}
+	if !aftercommit.OnRollback(ctx, compensate) {
+		defer func() {
+			if recordErr != nil {
+				compensate(ctx)
+			}
+		}()
+	}
 	// The New-Code baseline is the previous analysis on the SAME branch as the one being recorded,
 	// so a feature branch diffs against its own history, not whichever branch scanned last.
 	recordingBranch := projectanalysis.Analysis{SourceRef: result.SourceRef, CI: ci}.Branch()
-	previous, _, err := s.analyses.List(ctx, p.TenantID, p.ID, baselineBranchForRecording(recordingBranch, ci), 1, time.Time{}, "")
-	if err != nil {
-		return fmt.Errorf("list project analyses: %w", err)
-	}
 	var baseline *projectanalysis.Analysis
-	if len(previous) > 0 {
-		baseline = &previous[0]
+	previous, err := s.analyses.Latest(ctx, p.TenantID, p.ID, baselineBranchForRecording(recordingBranch, ci))
+	switch {
+	case err == nil:
+		baseline = &previous
+	case !errors.Is(err, shared.ErrNotFound):
+		return fmt.Errorf("read baseline analysis: %w", err)
 	}
 	// Complexity trend has a stricter baseline policy than the existing new-code counters: an empty
 	// branch is a wildcard in the store and must never accidentally compare two unrelated branches.
@@ -945,26 +1054,19 @@ func (s *Service) recordProjectAnalysis(ctx context.Context, engagementID shared
 	}
 
 	// Compute Hotspot Summaries
-	var existingHotspots []hotspot.Hotspot
-	if s.hotspots != nil {
-		var beforeID shared.ID
-		var beforeLastSeenAt time.Time
-		for {
-			page, err := s.hotspots.ListHotspots(ctx, p.TenantID, p.ID, hotspot.ListFilter{Limit: 1000, BeforeID: beforeID, BeforeLastSeenAt: beforeLastSeenAt})
-			if err != nil {
-				break
-			}
-			existingHotspots = append(existingHotspots, page.Items...)
-			if page.Next == nil {
-				break
-			}
-			beforeID = page.Next.BeforeID
-			beforeLastSeenAt = page.Next.BeforeLastSeenAt
+	existingMap := map[string]hotspot.Hotspot{}
+	if s.hotspots != nil && len(candidates) > 0 {
+		keys := make([]string, 0, len(candidates))
+		for _, c := range candidates {
+			keys = append(keys, c.Key)
 		}
-	}
-	existingMap := make(map[string]hotspot.Hotspot, len(existingHotspots))
-	for _, h := range existingHotspots {
-		existingMap[h.Key] = h
+		// Only the hotspots this analysis touches: paging the Project's whole hotspot history was
+		// quadratic in it and ran inside the completion transaction (#1559 section 2).
+		found, err := s.hotspots.HotspotsByKeys(ctx, p.TenantID, p.ID, keys)
+		if err != nil {
+			return fmt.Errorf("read project hotspots: %w", err)
+		}
+		existingMap = found
 	}
 
 	hsTotal := len(candidates)
@@ -972,9 +1074,10 @@ func (s *Service) recordProjectAnalysis(ctx context.Context, engagementID shared
 	newHsTotal := 0
 	newHsReviewed := 0
 
+	introduced := projectanalysis.Introduced(baseline, ci, result.FileChanges)
 	for _, c := range candidates {
 		ex, found := existingMap[c.Key]
-		isNew := !found || baseline == nil || ex.FirstSeenAt.After(baseline.CreatedAt)
+		isNew := (!found || baseline == nil || ex.FirstSeenAt.After(baseline.CreatedAt)) && introduced(c.SourceLocation, c.FindingIdentity)
 
 		if isNew {
 			newHsTotal++
@@ -1033,7 +1136,15 @@ func (s *Service) recordProjectAnalysis(ctx context.Context, engagementID shared
 	}
 
 	var issueInputs []measure.IssueInput
+	// A full scan lists each code-quality finding twice: in result.Findings and in the code-quality report.
+	// Keep the first per identity, as the issue summary does.
+	counted := make(map[string]bool, len(issues))
 	for _, f := range issues {
+		key := finding.Identity(f)
+		if counted[key] {
+			continue
+		}
+		counted[key] = true
 		if !f.Kind.IsRuleBased() {
 			continue
 		}
@@ -1115,8 +1226,7 @@ func (s *Service) recordProjectAnalysis(ctx context.Context, engagementID shared
 	if err != nil {
 		return fmt.Errorf("build measure snapshot: %w", err)
 	}
-	analysisTruncated := result.CodeQuality != nil && result.CodeQuality.Truncated ||
-		compPtr != nil && compPtr.Truncated || dupPtr != nil && dupPtr.Truncated
+	analysisTruncated, _ := codeQualityTruncated(result)
 	analysisCoverage := cloneCoverageReport(result.LineCoverage)
 	if analysisCoverage != nil {
 		allowed := make(map[string]struct{})
@@ -1128,15 +1238,32 @@ func (s *Service) recordProjectAnalysis(ctx context.Context, engagementID shared
 		analysisCoverage.NormalizeLines(allowed)
 	}
 
+	// The result of a pipeline did not pass through the comparison of this server.
+	measured := measuredFiles(snapshot)
+	result.FileChanges = slices.Clone(result.FileChanges)
+	for i, change := range result.FileChanges {
+		if origin != projectanalysis.OriginServer || !result.LiteralDiffPaths {
+			change.BaseMeasured = false
+			result.FileChanges[i].BaseMeasured = false
+		}
+		if !projectanalysis.ChangeShown(change, measured) {
+			result.FileChanges[i] = change.WithoutText()
+		}
+	}
 	capabilities := projectanalysis.SourceCapabilities{
 		Source: projectanalysis.Capability{Reason: projectanalysis.UnavailableNotRetained}, Comparison: projectanalysis.Capability{Reason: projectanalysis.UnavailableNotRetained},
 		UnifiedDiff: projectanalysis.Capability{Reason: projectanalysis.UnavailableNotRetained}, SplitDiff: projectanalysis.Capability{Reason: projectanalysis.UnavailableNotRetained}, Highlighting: projectanalysis.Capability{Reason: projectanalysis.UnavailableNotRetained},
 	}
 	manifest := projectanalysis.SourceManifest{}
+	sourceBackend := ""
 	if result.SourceCapture != nil {
 		capabilities, manifest = result.SourceCapture.Capabilities, result.SourceCapture.Manifest
+		sourceBackend = result.SourceCapture.Backend
 	}
 	capabilities, manifest = reconcileSourceCapture(snapshot, capabilities, manifest)
+	if !capabilities.Source.Available {
+		sourceBackend = ""
+	}
 	comparison := result.Comparison
 	if comparison.Available && comparison.Validate() == nil && capabilities.Source.Available {
 		capabilities.Comparison = projectanalysis.Capability{Available: true}
@@ -1152,26 +1279,34 @@ func (s *Service) recordProjectAnalysis(ctx context.Context, engagementID shared
 		capabilities.UnifiedDiff = projectanalysis.Capability{Reason: reason}
 		capabilities.SplitDiff = projectanalysis.Capability{Reason: reason}
 	}
-	annotations := buildAnnotationsWithCatalog(ctx, detection, baseline, s.ruleCatalog)
+	annotations := buildAnnotationsWithCatalog(ctx, detection, baseline, introduced, s.ruleCatalog)
 	analysis, err := projectanalysis.Build(projectanalysis.Input{
 		ID: jobID, TenantID: p.TenantID, ProjectID: p.ID, ProjectKey: p.Key, CreatedAt: completedAt,
 		Origin: origin, CI: ci,
 		SourceRef: result.SourceRef, SourceCommit: result.SourceCommit,
 		SourceRevision: projectanalysis.SourceRevision{Kind: projectScanKind(p.SourceBinding.Kind), Head: result.SourceCommit, Base: comparison.BaseCommit, MergeBase: comparison.MergeBase, AnalysisID: jobID},
-		Capabilities:   capabilities, SourceManifest: manifest, Comparison: comparison, FileChanges: result.FileChanges, Annotations: annotations,
+		Capabilities:   capabilities, SourceManifest: manifest, SourceBackend: sourceBackend, Comparison: comparison, FileChanges: result.FileChanges, Annotations: annotations,
 		Findings: issues, Gate: gate, GateSource: gateSource, GateExempt: exempt, LinesOfCode: loc,
 		Coverage: analysisCoverage, Duplication: dupPtr, Coupling: couplingPtr, BehavioralHotspots: behavioralPtr, AnalysisTruncated: analysisTruncated, Previous: baseline,
 		ComplexityBaseline: complexityBaseline, ComplexityBaselineReason: complexityBaselineReason,
 		Hotspots: overallHsSummary, NewHotspots: newHsSummary, Snapshot: snapshot,
+		RatingGaps: analysisRatingGaps(result, origin),
 	})
 	if err != nil {
 		return fmt.Errorf("build project analysis: %w", err)
 	}
+	analysis.LiteralDiffPaths = origin == projectanalysis.OriginServer && result.LiteralDiffPaths
 	data, err := json.Marshal(result)
 	if err != nil {
 		return fmt.Errorf("marshal project analysis result: %w", err)
 	}
-	if projectionStore, ok := s.analyses.(ports.ProjectIssueProjectionStore); ok {
+	if analysis.ChangedLinesOnly() {
+		// The issue and hotspot lists describe the Project. Projecting a change into them would also mark its
+		// issues as seen before, so the next full analysis would not list them as new.
+		if err := s.analyses.SaveWithResult(ctx, analysis, data); err != nil {
+			return fmt.Errorf("save project analysis: %w", err)
+		}
+	} else if projectionStore, ok := s.analyses.(ports.ProjectIssueProjectionStore); ok {
 		if err := projectionStore.SaveWithResultAndProjections(ctx, analysis, data, candidates, issueCandidates); err != nil {
 			return fmt.Errorf("save project analysis and projections: %w", err)
 		}
@@ -1189,9 +1324,12 @@ func (s *Service) recordProjectAnalysis(ctx context.Context, engagementID shared
 	} else if err := s.analyses.SaveWithResult(ctx, analysis, data); err != nil {
 		return fmt.Errorf("save project analysis: %w", err)
 	}
-	s.pruneShortLivedBranch(ctx, p, recordingBranch)
+	// Retention pruning is best effort and decoration writes to the forge. Inside a completion
+	// transaction a failed best-effort write would abort the transaction and a network call would hold
+	// it open, so both run after commit when the caller collects them (#1559 section 2).
+	aftercommit.Do(ctx, func(ctx context.Context) { s.pruneShortLivedBranch(ctx, p, recordingBranch) })
 	if !result.WebhookFork {
-		s.decorateProjectAnalysis(ctx, analysis)
+		aftercommit.Do(ctx, func(ctx context.Context) { s.decorateProjectAnalysis(ctx, analysis) })
 	}
 	return nil
 }
@@ -1321,14 +1459,19 @@ func (s *Service) HotspotHistory(ctx context.Context, tenantID shared.ID, key st
 }
 
 // ListIssues returns the tenant- and Project-scoped code-quality issues for the
-// faceted explorer. Cross-tenant/unknown projects resolve to not-found via Get.
-func (s *Service) ListIssues(ctx context.Context, tenantID shared.ID, key string, filter issue.ListFilter) (issue.Page, error) {
+// faceted explorer. Cross-tenant/unknown projects resolve to not-found via Get. An empty branch lists
+// every issue the Project has recorded; a non-empty branch lists the issues in that branch's latest
+// analysis.
+func (s *Service) ListIssues(ctx context.Context, tenantID shared.ID, key, branch string, filter issue.ListFilter) (issue.Page, error) {
 	if s.issues == nil {
 		return issue.Page{}, shared.ErrNotFound
 	}
 	p, err := s.Get(ctx, tenantID, key)
 	if err != nil {
 		return issue.Page{}, err
+	}
+	if branch != "" {
+		return s.listBranchIssues(ctx, p, branch, filter)
 	}
 	return s.issues.ListIssues(ctx, p.TenantID, p.ID, filter)
 }
@@ -1414,10 +1557,10 @@ func (s *Service) resolveManagedGate(ctx context.Context, tenantID shared.ID, ke
 }
 
 func buildAnnotations(findings []finding.Finding, baseline *projectanalysis.Analysis) []projectanalysis.Annotation {
-	return buildAnnotationsWithCatalog(context.Background(), findings, baseline, nil)
+	return buildAnnotationsWithCatalog(context.Background(), findings, baseline, projectanalysis.Introduced(baseline, nil, nil), nil)
 }
 
-func buildAnnotationsWithCatalog(ctx context.Context, findings []finding.Finding, baseline *projectanalysis.Analysis, catalog ports.RuleCatalog) []projectanalysis.Annotation {
+func buildAnnotationsWithCatalog(ctx context.Context, findings []finding.Finding, baseline *projectanalysis.Analysis, introduced func(*finding.SourceLocation, string) bool, catalog ports.RuleCatalog) []projectanalysis.Annotation {
 	metadata := make(map[string]rule.Rule)
 	for _, item := range findings {
 		key := strings.TrimSpace(item.RuleKey)
@@ -1460,7 +1603,7 @@ func buildAnnotationsWithCatalog(ctx context.Context, findings []finding.Finding
 		resolved := metadata[item.RuleKey]
 		out = append(out, projectanalysis.Annotation{
 			FindingKey: key, RuleKey: item.RuleKey, RuleName: resolved.Name, RuleType: resolved.Type, Message: item.Description,
-			Kind: item.Kind, Severity: item.Severity, Status: item.Status, Location: *location, New: baseline == nil,
+			Kind: item.Kind, Severity: item.Severity, Status: item.Status, Location: *location, New: baseline == nil && introduced(location, key),
 		})
 		if _, existed := previous[key]; !existed && baseline != nil {
 			out[len(out)-1].New = true
@@ -1513,10 +1656,20 @@ func (s *Service) Delete(ctx context.Context, actor string, tenantID shared.ID, 
 			return fmt.Errorf("get project analysis context: %w", err)
 		}
 	}
-	if s.sourceArtifacts != nil {
-		if err := s.sourceArtifacts.DeleteProject(ctx, p.TenantID, p.ID); err != nil {
-			return fmt.Errorf("delete project source artifacts: %w", err)
+	// Every backend is attempted, so one unreachable store does not leave the others' captures behind.
+	var sourceErrs []error
+	for _, store := range s.sourceReaders {
+		if err := store.DeleteProject(ctx, p.TenantID, p.ID); err != nil {
+			sourceErrs = append(sourceErrs, fmt.Errorf("%s: %w", store.Backend(), err))
 		}
+	}
+	if p.SourceBinding.Kind == project.SourceArchive && s.archives != nil {
+		if err := s.archives.Delete(ctx, p.TenantID, p.ID); err != nil {
+			sourceErrs = append(sourceErrs, fmt.Errorf("uploaded archive: %w", err))
+		}
+	}
+	if err := errors.Join(sourceErrs...); err != nil {
+		return fmt.Errorf("delete project source artifacts: %w", err)
 	}
 	if err := s.repo.DeleteByKey(ctx, tenantID, p.Key); err != nil {
 		return fmt.Errorf("delete project: %w", err)

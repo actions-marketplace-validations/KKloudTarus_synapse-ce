@@ -2,6 +2,9 @@
 package sbom
 
 import (
+	"fmt"
+	"path"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -68,12 +71,112 @@ type SBOM struct {
 	Components       []Component
 	Dependencies     []Dependency // edges of the dependency graph (by component identity)
 
+	// A subject without a package identity stays outside the inventory.
+	DeclaredSubject *Component     `json:",omitempty"`
+	DeclaredTools   []EvidenceTool `json:",omitempty"`
+	// DeclaredToolRefs binds identity evidence to existing graph nodes.
+	DeclaredToolRefs map[string]string `json:",omitempty"`
+
+	// DependencyResolver identifies the import rules used to resolve document-local references.
+	DependencyResolver string `json:",omitempty"`
+
+	// GoModuleGraph records the result for the root go.mod, including successful graphs with no internal edges.
+	GoModuleGraph string `json:",omitempty"`
+	// BunPeers records dependency coverage separately from component inventory.
+	BunPeers *BunPeerCoverage `json:",omitempty"`
+
 	// Raw is the generator's original SBOM document (e.g. CycloneDX JSON from Syft),
 	// kept so a downstream detector (Grype) consumes the EXACT SBOM rather than a
 	// lossy reconstruction. Not persisted or serialized (json:"-").
 	Raw []byte `json:"-"`
 
+	// Warnings are what the producer could not resolve, or resolved only conditionally, in THIS generation:
+	// a Maven version range with no repository metadata, a profile whose activation depends on the build
+	// machine. They belong to the scan that generated the document, so they are never persisted or cached
+	// with it (json:"-"); the scan copies them into its source warnings.
+	Warnings []string `json:"-"`
+
+	// Unreadable names what the producer would have read below the target in THIS generation and could not: a
+	// directory it could not list, or a manifest it could not open. The producer keeps every component it
+	// did read, so a non-zero UnreadableTotal makes the inventory a lower bound. Unreadable holds a bounded,
+	// display-safe prefix of the paths, relative to the target; UnreadableTotal counts all of them. Like
+	// Warnings, both belong to one generation and are never persisted or cached (json:"-").
+	Unreadable      []string `json:"-"`
+	UnreadableTotal int      `json:"-"`
+
+	// UnresolvedRequiredSelection records that the producer recognized a package that a lock requires and
+	// the inventory does not hold, in THIS generation: a selection without a snapshot, or a package from
+	// a remote tarball, git or a path that the scan does not read. A pnpm lock whose layout the parser does
+	// not know counts too. The
+	// component the lock would have selected cannot be inventoried, so resolution is a lower bound even
+	// when every component it did read is pinned. The structured bit, not the warning text, is what the
+	// resolution decision reads, so rewording a warning cannot change coverage. Like Warnings, it belongs
+	// to one generation and is never persisted or cached (json:"-").
+	UnresolvedRequiredSelection bool `json:"-"`
+
+	// BunArchiveOmissions counts the dependency requests a bun.lock's workspaces declared as required
+	// (dependencies/devDependencies) against a direct HTTP(S) archive, in THIS generation. Such a locator
+	// identifies an artifact, not a version, so the parser keeps the lock's pinned components but cannot
+	// represent the archive as one. A non-zero count means dependency resolution covered a subset of what
+	// the lock requires, even when every retained component is pinned and the graph is clean. Like
+	// Warnings it belongs to one generation and is never persisted or cached (json:"-").
+	BunArchiveOmissions int `json:"-"`
+
+	// UnkeyedInput records that the producer opened a file that its cache identity does not cover, in THIS
+	// generation, such as a workspace member behind a symlink or below vendor. Another tree with the same
+	// identity can hold a different file there, so the document must not be cached.
+	UnkeyedInput bool `json:"-"`
+
 	Audit shared.Audit
+}
+
+// BunPeerCoverage counts peer declarations across the scanned Bun locks, once per installed copy. A peer is
+// missing when the slot it resolves to is absent or holds no compatible version.
+type BunPeerCoverage struct {
+	MissingRequired int
+	MissingOptional int
+	Workspace       int
+}
+
+// HasMissingRequired reports whether required Bun peers could not be resolved.
+func (c *BunPeerCoverage) HasMissingRequired() bool {
+	return c != nil && c.MissingRequired > 0
+}
+
+// Diagnostic summarizes peer evidence without exposing package names or paths.
+func (c *BunPeerCoverage) Diagnostic() string {
+	if c == nil || *c == (BunPeerCoverage{}) {
+		return ""
+	}
+	return fmt.Sprintf("Bun peer dependencies: %d required and %d optional without a compatible package, %d supplied by a local workspace", c.MissingRequired, c.MissingOptional, c.Workspace)
+}
+
+const (
+	GoGraphManifestOnly = "manifest-only"
+	GoGraphComplete     = "complete"
+	GoGraphIncomplete   = "incomplete"
+	GoGraphUnavailable  = "unavailable"
+	GoGraphDisabled     = "disabled"
+)
+
+// GoModule separates a go.mod requirement from membership in the selected module list.
+// Selection alone does not establish that any package was compiled.
+type GoModule struct {
+	Requirement string `json:",omitempty"` // original minimum, empty for a selection without a root declaration
+	Indirect    bool   `json:",omitempty"` // the require directive has a // indirect comment
+	Selected    bool
+	// ContentH1 is the h1: module content checksum that the go.sum beside the manifest records for the
+	// component's own path and version, or for the ContentModule coordinate when a versioned replace
+	// supplied a different module. It is a recorded declaration: nothing fetched or hashed the module. It
+	// covers the module's file tree, so it is not a digest of the module zip, an executable or a single file,
+	// and a "/go.mod" checksum never fills it. Empty when go.sum records no content line for this version,
+	// when the line is malformed or contradicted, when a local or unresolved replacement supplies the module, or
+	// when nested modules without a root requirement disagree about its source or checksum.
+	ContentH1 string `json:",omitempty"`
+	// ContentModule is the effective "<path>@<version>" that ContentH1 hashes when a versioned
+	// replace directive supplied the module from a different path or version. Empty when ContentH1
+	// is empty or applies directly to the component's own path and version.
+	ContentModule string `json:",omitempty"`
 }
 
 // Component is a single dependency / package.
@@ -83,6 +186,7 @@ type Component struct {
 	PURL     string // package URL (purl spec)
 	CPE      string `json:",omitempty"` // authoritative CPE 2.3 identifier from the SBOM producer
 	Licenses []License
+	GoModule *GoModule `json:",omitempty"`
 
 	// Supplier is the entity that supplies the component (a Maven groupId, an npm scope, a GitHub org, a
 	// package registry) – the NTIA "supplier name" minimum SBOM element. Captured from the producer/imported
@@ -95,6 +199,17 @@ type Component struct {
 	// one (mirrors LicenseSource/LicenseConfidence). Empty when Supplier is empty.
 	SupplierSource string `json:",omitempty"`
 
+	// Imported declarations remain independent of license normalization and scope classification.
+	DeclaredGroup   string `json:",omitempty"`
+	DeclaredType    string `json:",omitempty"`
+	MetadataSubject bool   `json:",omitempty"`
+	// DependencyRef disambiguates graph nodes that share a package identity.
+	DependencyRef    string          `json:",omitempty"`
+	DeclaredLicenses []LicenseChoice `json:",omitempty"`
+	DeclaredScope    string          `json:",omitempty"`
+	// DeclaredImage names the container image an imported SBOM describes. Only its subject carries it.
+	DeclaredImage *DeclaredImage `json:",omitempty"`
+
 	// License provenance: where the license data came from and, when it
 	// is still unknown, why – so coverage is explainable + audit-ready.
 	LicenseSource     string // "sbom" | "registry" | "local-file" | "" (unknown)
@@ -102,7 +217,11 @@ type Component struct {
 	// LicenseConfidencePct is the license-text match coverage (0..100) when the license was
 	// recovered by classifying a LICENSE file (source=local-file); 0 for other sources.
 	LicenseConfidencePct float64
-	UnknownReason        string // UnknownReason* when no license resolved
+	// LicenseEvidence retains the original, package-bound sources independently of policy normalization.
+	LicenseEvidence []LicenseEvidence `json:",omitempty"`
+	// NPMInstallPaths binds local package.json and notices to the exact locked copies.
+	NPMInstallPaths []string `json:",omitempty"`
+	UnknownReason   string   // UnknownReason* when no license resolved
 
 	// Provenance classification: is this the project's own module
 	// (first-party) vs an external dependency (third-party). First-party modules
@@ -117,6 +236,8 @@ type Component struct {
 	Scope     string
 	Location  string
 	Locations []string
+	// GoBinaryOccurrences binds each embedded module observation to its executable.
+	GoBinaryOccurrences []GoBinaryOccurrence `json:",omitempty"`
 
 	// LayerID is the container-image layer (its uncompressed diff_id digest, e.g.
 	// "sha256:…") that introduced this component, recovered from Syft's
@@ -148,6 +269,77 @@ type Component struct {
 	// alongside SHA1 (which is a single legacy hex form); empty when the source records none. Emitted as
 	// SPDX package checksums on export.
 	Checksums []Checksum `json:",omitempty"`
+
+	// DeclaredEvidence is supplied by the importing client. It does not establish a local path or verify artifact bytes.
+	DeclaredEvidence *DeclaredEvidence `json:",omitempty"`
+}
+
+// DeclaredImage is the identity of a container image as the importing client states it.
+type DeclaredImage struct {
+	Platform      string `json:",omitempty"`
+	Digest        string `json:",omitempty"`
+	IndexDigest   string `json:",omitempty"`
+	IndexPlatform string `json:",omitempty"`
+}
+
+var (
+	declaredDigestRE   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	declaredPlatformRE = regexp.MustCompile(`^[A-Za-z0-9._+-]{1,64}(/[A-Za-z0-9._+-]{1,64}){1,2}$`)
+)
+
+// Valid returns the image without the values that are not a digest or a platform name. They come from a client.
+func (i DeclaredImage) Valid() DeclaredImage {
+	keep := func(value string, valid *regexp.Regexp) string {
+		if valid.MatchString(value) {
+			return value
+		}
+		return ""
+	}
+	return DeclaredImage{
+		Platform: keep(i.Platform, declaredPlatformRE), Digest: keep(i.Digest, declaredDigestRE),
+		IndexDigest: keep(i.IndexDigest, declaredDigestRE), IndexPlatform: keep(i.IndexPlatform, declaredPlatformRE),
+	}
+}
+
+// GoBinaryOccurrence keeps the Go module sum separate from the digest of the file containing it.
+type GoBinaryOccurrence struct {
+	Location         string `json:"location"`
+	LayerID          string `json:"layerDiffID,omitempty"`
+	ExecutableSHA256 string `json:"executableSHA256,omitempty"`
+	ModuleH1         string `json:"moduleH1,omitempty"`
+}
+
+// DeclaredEvidence keeps the author's component assertions separate from local observations.
+type DeclaredEvidence struct {
+	Hashes    []Checksum         `json:"hashes,omitempty"`
+	Locations []string           `json:"locations,omitempty"`
+	Identity  []IdentityEvidence `json:"identity,omitempty"`
+}
+
+// EvidenceTool identifies a tool the author credits for component identification.
+type EvidenceTool struct {
+	Ref     string `json:"bom-ref"`
+	Type    string `json:"type,omitempty"` // Empty for a service.
+	Group   string `json:"group,omitempty"`
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+	PURL    string `json:"purl,omitempty"`
+}
+
+// IdentityEvidence attributes the methods and their conclusions to one component field.
+type IdentityEvidence struct {
+	Field          string           `json:"field"`
+	Confidence     *float64         `json:"confidence,omitempty"`
+	ConcludedValue *string          `json:"concludedValue,omitempty"`
+	Methods        []IdentityMethod `json:"methods,omitempty"`
+	Tools          []string         `json:"tools,omitempty"`
+}
+
+// IdentityMethod records a technique's own confidence, including an explicit zero.
+type IdentityMethod struct {
+	Technique  string   `json:"technique"`
+	Confidence *float64 `json:"confidence"`
+	Value      *string  `json:"value,omitempty"`
 }
 
 // Checksum is one integrity digest of a component artifact. Algorithm is an SPDX-style name (SHA1, SHA256,
@@ -187,12 +379,21 @@ func IsBackgroundScope(s string) bool {
 	return false
 }
 
-// ClassifyScope derives a component's scope from its manifest location path +
-// CycloneDX scope (npm dev deps -> "excluded"). Directory heuristics win, since a
-// vulnerable package under examples/ is background regardless of how it's declared.
-func ClassifyScope(location, cdxScope string) string {
-	l := strings.ToLower(location)
-	segs := strings.FieldsFunc(l, func(r rune) bool { return r == '/' || r == '\\' })
+// ClassifyScope derives a component's or finding's scope from its location path + CycloneDX scope (npm dev
+// deps -> "excluded"). Directory heuristics win, since a vulnerable package under examples/ is background
+// regardless of how it's declared.
+//
+// root is the scan root location is measured from. Only the part of location below root is classified (see
+// RootRelative): a scan of /home/runner/work/demo/app is a production project, and its root package.json must
+// not read as an example because a directory above the checkout is called demo. A location outside root, or
+// an absolute location with no root, keeps only its file name, so the directory heuristics never see a
+// segment from outside the project. Pass root = "" only for a location that is already project-relative.
+func ClassifyScope(root, location, cdxScope string) string {
+	rel, inside := RootRelative(root, location)
+	if !inside {
+		rel = path.Base(cleanSlashPath(location))
+	}
+	segs := strings.FieldsFunc(strings.ToLower(rel), func(r rune) bool { return r == '/' })
 	for _, s := range segs {
 		switch s {
 		// Vendored third-party code copied into the tree. A weakness there is somebody else's
@@ -310,6 +511,11 @@ const (
 	ReasonFirstPartyModule    = "first_party_module" // the project's own module
 	ReasonNoVersion           = "no_version"         // version unresolvable (UNKNOWN)
 	ReasonLocalComponent      = "local_component"    // no PURL (local dir / CI action)
+	// ReasonLicenseOnlyInSubfolder: a notice covers only a subfolder; the rest of the package has none.
+	ReasonLicenseOnlyInSubfolder = "license_only_in_subfolder"
+	// ReasonLicenseFileUnrecognized: a license file of the package matched no known license, was too large
+	// or was not read. It also applies to a package that has other, recognized licenses.
+	ReasonLicenseFileUnrecognized = "license_file_unrecognized"
 )
 
 // LicenseCoverage summarizes how much of the SBOM has a resolved license.
@@ -318,6 +524,11 @@ type LicenseCoverage struct {
 	Detected int     `json:"detected"`
 	Unknown  int     `json:"unknown"`
 	Pct      float64 `json:"pct"`
+}
+
+// LicenseResolved reports whether every license file seen for the component is accounted for by a license.
+func (c Component) LicenseResolved() bool {
+	return len(c.Licenses) > 0 && c.UnknownReason != ReasonLicenseFileUnrecognized
 }
 
 // ComputeLicenseCoverage tallies resolved vs unknown licenses across THIRD-PARTY
@@ -330,7 +541,7 @@ func ComputeLicenseCoverage(comps []Component) LicenseCoverage {
 			continue
 		}
 		c.Total++
-		if len(comp.Licenses) > 0 {
+		if comp.LicenseResolved() {
 			c.Detected++
 		} else {
 			c.Unknown++
@@ -338,7 +549,8 @@ func ComputeLicenseCoverage(comps []Component) LicenseCoverage {
 	}
 	if c.Total > 0 {
 		c.Pct = float64(c.Detected) / float64(c.Total) * 100
-	} else {
+	} else if len(comps) > 0 {
+		// Only first-party components were found. An empty inventory proves no coverage.
 		c.Pct = 100
 	}
 	return c
@@ -356,8 +568,10 @@ func ComputeLicenseCoverage(comps []Component) LicenseCoverage {
 type Dependency struct {
 	Ref       string
 	DependsOn []string
-	Scope     string `json:",omitempty"`
-	Optional  bool   `json:",omitempty"`
+	// ProjectRoot marks only a manifest's synthetic parent. Unknown refs cannot establish ownership.
+	ProjectRoot bool   `json:",omitempty"`
+	Scope       string `json:",omitempty"`
+	Optional    bool   `json:",omitempty"`
 	// RequestedRanges records, per DependsOn target (keyed by the same identity string used in DependsOn),
 	// the version constraint the parent DECLARED for it (e.g. "^1.2.0", ">=1.4,<2", "~> 5.0"), alongside the
 	// resolved version the target's component carries (D3.8). It contextualizes remediation: a direct-bump
@@ -366,6 +580,22 @@ type Dependency struct {
 	// resolved versions (e.g. a CycloneDX SBOM) leaves it absent rather than inventing one. omitempty keeps
 	// it out of existing stored graphs.
 	RequestedRanges map[string]string `json:",omitempty"`
+	// Declarations lists each manifest declaration behind this row's targets. Several declarations can
+	// select one target: an alias beside the package's own name, or a runtime entry beside a development
+	// entry. RequestedRanges holds one string per target, so it is set only when those declarations agree;
+	// Declarations keeps every one. omitempty keeps it out of existing stored graphs.
+	Declarations []DependencyDeclaration `json:",omitempty"`
+}
+
+// DependencyDeclaration is one manifest declaration of a dependency: the name it was declared under, the
+// manifest group that holds it (dependencies, devDependencies, optionalDependencies), the target it
+// resolved to (an identity in DependsOn), and the literal version request. Request is empty when the
+// format does not record it, or when the declaration names a local path or a URL rather than a version.
+type DependencyDeclaration struct {
+	Name    string
+	Group   string `json:",omitempty"`
+	Target  string
+	Request string `json:",omitempty"`
 }
 
 // PathToRoot returns the dependency path from a top-level dependency (a node that
@@ -374,75 +604,14 @@ type Dependency struct {
 // single-element path means target is itself a direct/top-level dependency;
 // nil means target is not in the graph. Cycle-safe via a visited set.
 func PathToRoot(deps []Dependency, target string) []string {
-	dependents := map[string][]string{} // who depends on X
-	hasDependent := map[string]bool{}
-	inGraph := map[string]bool{}
-	for _, d := range deps {
-		inGraph[d.Ref] = true
-		for _, on := range d.DependsOn {
-			dependents[on] = append(dependents[on], d.Ref)
-			hasDependent[on] = true
-			inGraph[on] = true
-		}
-	}
-	if !inGraph[target] {
-		return nil
-	}
-	if !hasDependent[target] {
-		return []string{target} // already a root (direct dependency)
-	}
-	visited := map[string]bool{target: true}
-	type node struct {
-		id   string
-		path []string
-	}
-	queue := []node{{target, []string{target}}}
-	for len(queue) > 0 {
-		n := queue[0]
-		queue = queue[1:]
-		for _, p := range dependents[n.id] {
-			if visited[p] {
-				continue
-			}
-			visited[p] = true
-			np := append([]string{p}, n.path...)
-			if !hasDependent[p] {
-				return np // reached a root
-			}
-			queue = append(queue, node{p, np})
-		}
-	}
-	return []string{target} // only reachable via a cycle; report the package itself
+	return NewDependencyIndex(deps).PathToRoot(target)
 }
 
-// IsDirect reports whether target is a DIRECT (top-level) dependency: it is present in the dependency graph
-// and no real COMPONENT depends on it. componentIDs is the set of emitted component ids (ComponentID of each
-// SBOM component); a dependent that is NOT a component is a synthetic project-root node (the metadata
-// component of an imported CycloneDX SBOM, say), and it does not make target transitive.
-//
-// This single rule is correct for both graph shapes the scanner produces: the native lockfile parsers emit
-// NO synthetic root node, so a direct dependency is a graph root (nothing depends on it); an imported SBOM
-// carries a project-root node, so a direct dependency's only dependent is that root. A naive "path length
-// <= 2" rule mislabels a depth-1 transitive (a dependency of a direct dependency) as direct in the rootless
-// case; a naive "no dependents" rule mislabels an imported direct dependency (child of the project root) as
-// transitive. Checking "no COMPONENT dependent" handles both. A target absent from the graph is not direct.
+// IsDirect honors an explicit declaration even when another component also needs
+// the target. Otherwise retain the legacy rule for rootless and imported graphs:
+// the target must appear in the graph with no component depending on it.
 func IsDirect(deps []Dependency, componentIDs map[string]bool, target string) bool {
-	inGraph := false
-	hasComponentDependent := false
-	for _, d := range deps {
-		if d.Ref == target {
-			inGraph = true
-		}
-		for _, on := range d.DependsOn {
-			if on == target {
-				inGraph = true
-				if componentIDs[d.Ref] {
-					hasComponentDependent = true
-				}
-			}
-		}
-	}
-	return inGraph && !hasComponentDependent
+	return NewDependencyIndex(deps).IsDirect(componentIDs, target)
 }
 
 // IntroducedBy returns the COMPLETE set of direct (top-level) dependencies through which target is reachable
@@ -454,50 +623,7 @@ func IsDirect(deps []Dependency, componentIDs map[string]bool, target string) bo
 // above it); returns [target] when target is itself a direct/top-level dependency. Cycle-safe via a visited
 // set.
 func IntroducedBy(deps []Dependency, target string) []string {
-	dependents := map[string][]string{} // who depends on X
-	hasDependent := map[string]bool{}
-	inGraph := map[string]bool{}
-	for _, d := range deps {
-		inGraph[d.Ref] = true
-		for _, on := range d.DependsOn {
-			dependents[on] = append(dependents[on], d.Ref)
-			hasDependent[on] = true
-			inGraph[on] = true
-		}
-	}
-	if !inGraph[target] {
-		return nil
-	}
-	if !hasDependent[target] {
-		return []string{target} // already a root (direct dependency)
-	}
-	roots := map[string]bool{}
-	visited := map[string]bool{target: true}
-	queue := []string{target}
-	for len(queue) > 0 {
-		n := queue[0]
-		queue = queue[1:]
-		for _, p := range dependents[n] {
-			if visited[p] {
-				continue
-			}
-			visited[p] = true
-			if hasDependent[p] {
-				queue = append(queue, p) // keep walking up toward the roots
-			} else {
-				roots[p] = true // a top-level dependency that introduces target
-			}
-		}
-	}
-	if len(roots) == 0 {
-		return nil // reachable only via a cycle: no clean introducer
-	}
-	out := make([]string, 0, len(roots))
-	for r := range roots {
-		out = append(out, r)
-	}
-	sort.Strings(out)
-	return out
+	return NewDependencyIndex(deps).IntroducedBy(target)
 }
 
 // Dependency-scope risk ranks. A path's effective scope is the MOST restrictive scope on it (Maven scope
@@ -630,6 +756,20 @@ func ProductionReachable(deps []Dependency) map[string]bool {
 	return out
 }
 
+// DependencyID returns the graph node for this component, including older stored records.
+func (c *Component) DependencyID() string {
+	if c.DependencyRef != "" {
+		return c.DependencyRef
+	}
+	return ComponentID(c.Name, c.Version, c.PURL)
+}
+
+// PnpmWorkspaceRefPrefix marks inventory-relative pnpm workspace references.
+const PnpmWorkspaceRefPrefix = "synapse:pnpm-workspace:"
+
+// PnpmSnapshotRefPrefix marks opaque references for distinct pnpm snapshots.
+const PnpmSnapshotRefPrefix = "synapse:pnpm-snapshot:"
+
 // ComponentID is the stable identity of a component for the dependency graph and
 // cross-referencing: its PURL, or name@version when it has no PURL.
 func ComponentID(name, version, purl string) string {
@@ -640,6 +780,27 @@ func ComponentID(name, version, purl string) string {
 		return name + "@" + version
 	}
 	return name
+}
+
+// LicenseEvidence locates a license statement relative to the inventory root.
+type LicenseEvidence struct {
+	Value      string
+	Source     string
+	Path       string
+	Confidence float64 `json:",omitempty"`
+	Scope      string  `json:",omitempty"`
+	Expression string  `json:",omitempty"`
+	StartLine  int     `json:",omitempty"`
+	EndLine    int     `json:",omitempty"`
+	Ambiguous  bool    `json:",omitempty"`
+}
+
+// LicenseChoice is one declared expression or a license identified by ID or name, with an optional URL.
+type LicenseChoice struct {
+	SPDXID     string `json:",omitempty"`
+	Name       string `json:",omitempty"`
+	URL        string `json:",omitempty"`
+	Expression string `json:",omitempty"`
 }
 
 // License describes a detected license and its policy risk category.

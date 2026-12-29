@@ -113,6 +113,16 @@ type SourceLocation struct {
 	EndLine     int    `json:"end_line"`
 	StartColumn *int   `json:"start_column,omitempty"`
 	EndColumn   *int   `json:"end_column,omitempty"`
+	// Origin qualifies source attribution for rendered configuration findings.
+	Origin string `json:"origin,omitempty"`
+}
+
+// EqualSourceLocation compares both the range and its attribution.
+func EqualSourceLocation(left, right *SourceLocation) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return sameSourceLocation(*left, *right) && left.Origin == right.Origin
 }
 
 // Validate rejects ambiguous, unsafe, and non-canonical source ranges.
@@ -187,6 +197,7 @@ type Finding struct {
 	// routing. A legacy free-text label may have no resolvable user.
 	AssigneeUserID shared.ID `json:"assignee_user_id,omitempty"`
 	Version        int
+	PagerEpisode   int64 `json:"-"`
 
 	// Risk priority (CISA KEV -> EPSS x CVSS), copied from the source vuln so
 	// findings can be ordered by real risk. KEV findings rank above all.
@@ -366,3 +377,6 @@ func (f Finding) ValidateRuleKey() error {
 
 	return nil
 }
+
+// PagerTerminal identifies statuses that end a pager occurrence.
+func (s Status) PagerTerminal() bool { return s == StatusRemediated || s == StatusFalsePos }

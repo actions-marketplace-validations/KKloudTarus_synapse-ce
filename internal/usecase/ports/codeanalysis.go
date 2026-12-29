@@ -17,13 +17,24 @@ type CodeAnalysisRawFinding struct {
 	Description string
 	File        string // path relative to the scanned root
 	Line        int    // 1-based
+	// EndLine, StartColumn and EndColumn narrow the location to the exact source text when the analyzer
+	// knows it. Columns are UTF-8 byte offsets within their line, zero-based and end-exclusive, as in
+	// finding.SourceLocation. They are zero and nil for a line-only finding.
+	EndLine     int
+	StartColumn *int
+	EndColumn   *int
 }
 
 // CodeAnalysisReport is deterministic source-analysis output. Truncated means an analyzer cap stopped the
 // scan, so Findings are incomplete and must not be used to claim a clean result.
 type CodeAnalysisReport struct {
-	Findings  []CodeAnalysisRawFinding
-	Truncated bool
+	// Unavailable distinguishes a missing optional backend from a successful empty result.
+	Unavailable bool
+	Findings    []CodeAnalysisRawFinding
+	Truncated   bool
+	// Unreadable names the directories and files below the root the analyzer would have read but could not.
+	// Findings there are missing, so a non-zero total makes the report a lower bound.
+	Unreadable UnreadablePaths
 }
 
 // CodeAnalyzer runs deterministic maintainability/reliability rules over a local source tree. It reads the

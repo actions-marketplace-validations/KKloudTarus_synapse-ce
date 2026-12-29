@@ -66,7 +66,7 @@ dataplane-e2e: ## Run the Phase-A data-plane e2e + failure-matrix + soak harness
 vet: ## Run go vet
 	$(GO) vet ./...
 
-lint: ## Run golangci-lint (install separately)
+lint: ## Run golangci-lint v2.16.0, the CI version (install separately; it must support the go.mod Go version)
 	golangci-lint run
 
 format: ## Format Go code
@@ -98,6 +98,7 @@ ai-triage-verify: ## Reproducibly verify AI-triage eval + shadow gate offline (n
 	$(GO) build ./cmd/synapse-fptriage-eval ./cmd/synapse-fptriage-compare ./cmd/synapse-fptriage-drift ./cmd/synapse-fptriage-release ./cmd/synapse-fptriage-curate
 	$(GO) test -count=1 ./internal/usecase/sca/ -run 'AIEvaluation|FPTriage|AITriage|GoldenDataset|GatePolicy'
 	$(GO) test -count=1 ./internal/usecase/fptriage/...
+	$(GO) run ./cmd/synapse-fptriage-eval -replay internal/usecase/sca/testdata/fptriage-replay-panel-v1.json -output - > /dev/null
 
 sca-accuracy-run: ## Run the fixed trusted SCA benchmark cycle
 	@test -n "$(SCA_BENCHMARK_CORPUS_ROOT)" && test -n "$(SCA_BENCHMARK_TRUSTED_INPUT_ROOT)" && test -n "$(SCA_BENCHMARK_OUTPUT_ROOT)" && test -n "$(SCA_BENCHMARK_RAW_RETENTION_ROOT)" && test -n "$(SCA_BENCHMARK_IMPLEMENTATION_COMMIT)" && test -n "$(SCA_BENCHMARK_RUN_KEY)"
@@ -144,7 +145,7 @@ rulepack-gate: ## Evaluate attested RulePack release evidence for pre-canary, ca
 docker-build: ## Build the API container image
 	docker build -t $(IMAGE) -f deploy/Dockerfile .
 
-docker-up: ## Start dev dependencies (Postgres + MinIO)
+docker-up: ## Start dev dependencies (Postgres + S3 via versitygw)
 	docker compose -f deploy/docker-compose.yml up -d
 
 docker-down: ## Stop dev dependencies

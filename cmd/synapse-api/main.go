@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -22,6 +23,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/sourcestore"
+
 	// The tenant settings API validates IANA time zones (#1359). Embedding the database keeps that
 	// independent of whether the runtime image ships /usr/share/zoneinfo.
 	_ "time/tzdata"
@@ -32,26 +36,30 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/adapter/httpapi"
 	"github.com/KKloudTarus/synapse-ce/internal/adapter/notificationbuiltin"
 	"github.com/KKloudTarus/synapse-ce/internal/adapter/observability"
+	"github.com/KKloudTarus/synapse-ce/internal/composition/detectioncompose"
+	"github.com/KKloudTarus/synapse-ce/internal/composition/identitycompose"
+	"github.com/KKloudTarus/synapse-ce/internal/composition/packagenames"
+	"github.com/KKloudTarus/synapse-ce/internal/composition/projectcompose"
+	"github.com/KKloudTarus/synapse-ce/internal/composition/promotioncompose"
+	"github.com/KKloudTarus/synapse-ce/internal/composition/responsecompose"
 	"github.com/KKloudTarus/synapse-ce/internal/composition/scacompose"
 	"github.com/KKloudTarus/synapse-ce/internal/composition/ticketruntime"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/agent"
-	"github.com/KKloudTarus/synapse-ce/internal/domain/alerting"
 	ap "github.com/KKloudTarus/synapse-ce/internal/domain/attackpath"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/cloudposture"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/consolelink"
-	"github.com/KKloudTarus/synapse-ce/internal/domain/correlation"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/evidence"
 	integrationdom "github.com/KKloudTarus/synapse-ce/internal/domain/integration"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/judgment"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/offensivepolicy"
-	"github.com/KKloudTarus/synapse-ce/internal/domain/riskassessment"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/siem"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/symbolcanon"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/taint"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/vulnerabilityreconcile"
-	alertwebhook "github.com/KKloudTarus/synapse-ce/internal/infrastructure/alertsink/webhook"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/acquire"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/blob"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/dastactive"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/dastchecks"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/dastengine"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/ebpf"
@@ -76,10 +84,10 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/persistence/file"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/persistence/memory"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/persistence/postgres"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/projectarchive"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/reachcache"
 	recontools "github.com/KKloudTarus/synapse-ce/internal/infrastructure/recon"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/report"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/responsefleet"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/responsekey"
 	responseobserverinfra "github.com/KKloudTarus/synapse-ce/internal/infrastructure/responseobserver"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/rulecatalog"
@@ -94,27 +102,23 @@ import (
 	syslogtls "github.com/KKloudTarus/synapse-ce/internal/infrastructure/siem/syslog"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/signing"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/slackapi"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/sourceartifact"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/sourceupload"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/teamsbot"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/timestamp"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/toolrunner"
 	asttool "github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/ast"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/codeanalysis"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/codeinventory"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/coupling"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/dotnetreach"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/duplication"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/enry"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/gitdiff"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/githistory"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/gobinreach"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/govulncheck"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/jsimports"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/jsresolve"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/license"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/licensemeta"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/lockdeps"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/ownsbom"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/pkgmentions"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/pyimports"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/risk"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/srcimports"
@@ -133,7 +137,6 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/platform/worksign"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/agenttools"
 	aitriagereviewuc "github.com/KKloudTarus/synapse-ce/internal/usecase/aitriagereviewuc"
-	alertinguc "github.com/KKloudTarus/synapse-ce/internal/usecase/alerting"
 	analysisuc "github.com/KKloudTarus/synapse-ce/internal/usecase/analysis"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/approval"
 	comparisonuc "github.com/KKloudTarus/synapse-ce/internal/usecase/assessmentcomparison"
@@ -148,7 +151,6 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/businessassetuc"
 	capabilitiesuc "github.com/KKloudTarus/synapse-ce/internal/usecase/capabilities"
 	chainrehearsaluc "github.com/KKloudTarus/synapse-ce/internal/usecase/chainrehearsal"
-	"github.com/KKloudTarus/synapse-ce/internal/usecase/codequality"
 	credentialsuc "github.com/KKloudTarus/synapse-ce/internal/usecase/credentials"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/crosscheckjudge"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/cspm"
@@ -168,8 +170,6 @@ import (
 	exportuc "github.com/KKloudTarus/synapse-ce/internal/usecase/export"
 	lineageuc "github.com/KKloudTarus/synapse-ce/internal/usecase/findinglineage"
 	findingsuc "github.com/KKloudTarus/synapse-ce/internal/usecase/findings"
-	baselineuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/baselineuc"
-	behaviorbaseline "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/behaviorbaseline"
 	clusterinventoryuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/clusterinventory"
 	correlationuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/correlationuc"
 	coverageuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/coverage"
@@ -177,22 +177,18 @@ import (
 	desired "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/desired"
 	detectledger "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/detectledger"
 	endpointstate "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/endpointstate"
-	exposurereader "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/exposurereader"
-	exposureuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/exposureuc"
 	fleetaudit "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/fleetaudit"
 	hostinventoryuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/hostinventory"
 	hostvulnuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/hostvuln"
 	incidenttriage "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/incidenttriage"
 	incidentuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/incidentuc"
 	keyregistry "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/keyregistry"
-	legalholduc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/legalholduc"
 	privacyexport "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/privacyexport"
 	privacypolicy "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/privacypolicy"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/processreport"
 	responseobserveruc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/responseobserver"
 	responseverificationingest "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/responseverificationingest"
 	retrohunt "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/retrohunt"
-	riskscorebridge "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/riskscorebridge"
 	riskscoreuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/riskscoreuc"
 	runtimeevidenceuc "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/runtimeevidence"
 	telemetryingest "github.com/KKloudTarus/synapse-ce/internal/usecase/fleet/telemetryingest"
@@ -208,6 +204,7 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/llmverifier"
 	notificationuc "github.com/KKloudTarus/synapse-ce/internal/usecase/notification"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/nugetreach"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/observationbindinguc"
 	offensivepolicyuc "github.com/KKloudTarus/synapse-ce/internal/usecase/offensivepolicy"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/orchestrator"
 	ownershipuc "github.com/KKloudTarus/synapse-ce/internal/usecase/ownership"
@@ -262,6 +259,11 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/worker"
 	writeupdraftuc "github.com/KKloudTarus/synapse-ce/internal/usecase/writeupdraftuc"
 )
+
+// evidenceCaptureLease is the claim TTL of a keyed evidence capture reservation. The holder
+// renews it while the capture runs; after a crash a retry with the same key waits at most this
+// long before it can claim the key.
+const evidenceCaptureLease = 2 * time.Minute
 
 // requireJudgmentsOrSkip decides whether a judgment-minting analyzer that now defaults ON (reachability,
 // cross-check, SBOM cross-check) may wire. With the judgment service present it wires. With judgments off it
@@ -354,21 +356,29 @@ func (b telemetryBindingReader) ListCurrentBindings(ctx context.Context, _ share
 
 func main() {
 	cfg := config.Load()
-	if cfg.CSPMEnabled && !cfg.FleetAssetsEnabled {
-		fmt.Fprintln(os.Stderr, "SYNAPSE_CSPM_ENABLED requires SYNAPSE_FLEET_ASSETS_ENABLED=true")
-		os.Exit(1)
-	}
-	if cfg.CSPMEnabled && len(cfg.CSPMProviders) == 0 {
-		fmt.Fprintln(os.Stderr, "SYNAPSE_CSPM_ENABLED requires SYNAPSE_CSPM_PROVIDERS")
-		os.Exit(1)
-	}
 	log := logging.New(cfg.LogLevel)
+	if err := startupSettingsError(cfg); err != nil {
+		if errors.Is(err, config.ErrMalformedSetting) {
+			log.Error("invalid setting", "err", err)
+		} else {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		os.Exit(1)
+	}
+	if err := cfg.ValidateRemovedSettings(); err != nil {
+		log.Error("removed setting is still configured", "err", err)
+		os.Exit(1)
+	}
 	toolExecution, err := cfg.ResolveToolExecution(config.ProcessRoleAPI)
 	if err != nil {
 		log.Error("tool execution posture invalid", "err", err)
 		os.Exit(1)
 	}
-	log.Info("starting synapse-api", "env", cfg.Environment, "single_tenant", cfg.SingleTenant, "tool_execution", toolExecution)
+	if err := cfg.ValidateSingletonOwner(config.ProcessRoleAPI); err != nil {
+		log.Error("singleton owner invalid", "err", err)
+		os.Exit(1)
+	}
+	log.Info("starting synapse-api", "env", cfg.Environment, "single_tenant", cfg.SingleTenant, "tool_execution", toolExecution, "singleton_owner", cfg.SingletonOwner)
 	if toolExecution == config.ToolExecutionInProcess {
 		if err := cfg.ValidateSandboxPosture(); err != nil {
 			log.Error("sandbox posture invalid", "err", err)
@@ -592,6 +602,7 @@ func main() {
 	var vulnerabilityActions ports.VulnerabilityActionStore
 	var vulnerabilityReconcileRuns ports.VulnerabilityReconcileRunStore
 	var vulnerabilityTransactions ports.TenantTransactionRunner
+	var correlationTransactions ports.TenantTransactionRunner
 	var integrationStore ports.IntegrationStore
 	var integrationMatcher ports.IntegrationAnalysisMatcher
 	var assessmentCycleStore interface {
@@ -612,6 +623,7 @@ func main() {
 	var vulnerabilityWorker *worker.Worker
 	var reconRunLock ports.RunLocker              // recon run lease (Postgres only); row-lease, no pinned conn
 	var agentRunLock ports.RunLocker              // agent SESSION lock (advisory; cannot expire mid-LLM-loop)
+	var evidenceCaptureLock ports.RunLocker       // keyed evidence capture reservation (row lease, Postgres only)
 	var agentSessionStore ports.AgentSessionStore // agent sessions + transcript
 	var approvalStore ports.ApprovalStore         // durable HITL approval queue
 	var planStore ports.PlanStore                 // agent execution-plan DAG
@@ -839,6 +851,7 @@ func main() {
 		vulnerabilityActions = postgres.NewVulnerabilityActionStore(pool)
 		vulnerabilityReconcileRuns = postgres.NewVulnerabilityReconcileRunStore(pool, ids)
 		vulnerabilityTransactions = postgres.NewTenantTransactionRunner(pool)
+		correlationTransactions = vulnerabilityTransactions
 		scanRunTransactions = vulnerabilityTransactions
 		slaStore = postgres.NewSLAStore(pool)
 		// Shared by recon AND the in-process SCA worker, so the base lease TTL must cover the
@@ -846,6 +859,9 @@ func main() {
 		// be shorter than a max-length scan). row-lease: no pinned conn.
 		reconRunLock = postgres.NewLeaseRunLock(pool, ids.NewID().String(), max(cfg.ReconTimeout, cfg.ScanTimeout)+time.Minute)
 		agentRunLock = postgres.NewRunLock(pool) // advisory: held for the agent run, cannot expire mid-loop
+		// row-lease: the capture reads and writes through stores on this same pool, so its
+		// reservation must not pin a connection for the length of the capture.
+		evidenceCaptureLock = postgres.NewLeaseRunLock(pool, ids.NewID().String(), evidenceCaptureLease)
 		agentSessionStore = postgres.NewAgentSessionStore(pool)
 		approvalStore = postgres.NewApprovalStore(pool)
 		planStore = postgres.NewAgentPlanStore(pool)
@@ -867,7 +883,6 @@ func main() {
 
 		responseVerificationStore = memoryResponseVerifications
 		responseObserverBindingStore = memoryResponseObserverBindings
-		fleetAgentStore = memory.NewFleetAgentStore()
 		agentSigningKeyStore = memory.NewAgentSigningKeyStore()
 		memoryTelemetryTransport := memory.NewTelemetryTransportStore()
 		telemetryTransportStore = memoryTelemetryTransport
@@ -895,9 +910,10 @@ func main() {
 		memoryInventory := memory.NewComponentInventoryStore()
 		scanRepo = memory.NewScanRepository(memoryInventory)
 		vulnerabilityInventory = memoryInventory
-		scanResultStore = memory.NewScanResultStore()
+		memoryImports := memory.NewImportedSBOMStore()
+		importedSBOMStore = memoryImports
+		scanResultStore = memory.NewScanResultStoreWithImports(memoryImports)
 		aiTriageReviewStore = memory.NewAITriageReviewStore()
-		importedSBOMStore = memory.NewImportedSBOMStore()
 		importedFindingStore = memory.NewImportedFindingStore()
 		vexStatementStore = memory.NewVEXStatementStore()
 		memoryDetectionRecords := memory.NewDetectionRecordStore()
@@ -912,6 +928,7 @@ func main() {
 		memoryCorrelation := memory.NewCorrelationStateStore()
 		incidentEventStore = memoryIncidents
 		correlationStateStore = memoryCorrelation
+		correlationTransactions = memory.NewCorrelationTransactionRunner(memoryCorrelation, memoryIncidents)
 
 		memoryFindings, ok := findingRepo.(*memory.FindingRepository)
 		if !ok {
@@ -958,6 +975,7 @@ func main() {
 		aupStore = file.NewAUPStore(cfg.AUPFile)
 		fileAudit := file.NewAuditLog(cfg.AuditFile)
 		auditLog, auditReader = fileAudit, fileAudit
+		fleetAgentStore = memory.NewFleetAgentStoreWithAudit(auditLog)
 		qualityGateMutator = memory.NewQualityGateMutator(qualityGateStore.(*memory.QualityGateStore), projectRepo.(*memory.ProjectRepository), auditLog)
 		timestampStore = memory.NewTimestampStore()
 		credVault = vault.NewMemoryVault(vaultCipher, nil)
@@ -965,9 +983,7 @@ func main() {
 		vulnerabilityQueue = memory.NewJobQueue(ids, clock.Now)
 		integrationStore = memory.NewIntegrationStore(vulnerabilityQueue, vaultCipher, clock, auditLog)
 		integrationMatcher = memory.MissingIntegrationAnalysisMatcher{}
-		vulnerabilitySourceStore = memory.NewVulnerabilitySourceStore()
-		vulnerabilityRunStore = memory.NewSyncRunStore(ids, clock.Now, vulnerabilityQueue)
-		vulnerabilityMaterializer = memory.NewAdvisoryMaterializer()
+		vulnerabilitySourceStore, vulnerabilityRunStore, vulnerabilityMaterializer = memory.NewVulnerabilitySyncStores(ids, clock.Now, vulnerabilityQueue)
 		vulnerabilityAdvisoryStore = vulnerabilityMaterializer.(ports.AdvisoryStore)
 		vulnerabilityOccurrences = memory.NewVulnerabilityOccurrenceStore()
 		vulnerabilityAssessments = memory.NewVulnerabilityRiskAssessmentStore()
@@ -1051,53 +1067,41 @@ func main() {
 	if cfg.DBDSN == "" {
 		integrationService.SetRunLock(memory.NewRunLock())
 	}
-	projectService.SetArchiveStore(file.NewProjectArchiveStore(cfg.ProjectUploadDir, cfg.MaxWorkspaceBytes))
-	projectService.SetAnalysisStore(projectAnalysisStore)
-	// A pipeline-imported analysis leaves a scan-job record, so the project's status and job history
-	// show the CI run exactly as they show a server run.
-	projectService.SetScanJobs(scanJobStore)
-	if issueStore, ok := projectAnalysisStore.(ports.ProjectIssueStore); ok {
-		projectService.SetIssueStore(issueStore)
-	} else {
-		log.Error("project issue store is not configured")
-		os.Exit(1)
-	}
-	if hotspotStore, ok := projectAnalysisStore.(ports.ProjectHotspotStore); ok {
-		projectService.SetHotspotStore(hotspotStore)
-	} else {
-		log.Error("project hotspot store is not configured")
-		os.Exit(1)
-	}
-	projectService.SetFindingRepository(findingRepo)
 	qualityGateService := qualitygatesuc.NewService(qualityGateStore, auditLog, clock)
 	qualityGateService.SetMutator(qualityGateMutator)
-	projectService.SetQualityGates(qualityGateService)
-	projectService.SetQualityGateMutator(qualityGateMutator)
 	ruleCatalog, catalogErr := rulecatalog.Default()
 	if catalogErr != nil {
 		log.Error("rule catalog init failed", "err", catalogErr)
 		os.Exit(1)
 	}
-	projectService.SetRuleCatalog(ruleCatalog)
 	qualityProfileService := qualityprofilesuc.NewService(qualityProfileStore, ruleCatalog, projectRepo, auditLog, clock)
-	projectService.SetQualityProfiles(qualityProfileService)
 	// PR decoration writes the quality-gate result back to the forge for a project that opted in
 	// (project.DecoratePullRequests). One multiplexing decorator serves all forges, resolving the
 	// write credential from the tenant-scoped SCM connector store per call. It stays off for every
 	// project by default, so composing it here performs no outward write until a project opts in.
 	// A project hosted on GHES or self-managed GitLab is decorated through its connector's API base,
 	// only while that host stays on the operator's integration host allowlist.
+	var prDecorator ports.PRDecorator
 	if scmConnectorStore != nil {
 		if decorator, decErr := scmdecoration.NewMultiplexDecorator(scmConnectorStore, scmdecoration.WithSelfHostedRules(integrationRules)); decErr != nil {
 			log.Warn("pr decoration disabled: multiplex decorator not constructed", "error", decErr.Error())
 		} else {
-			projectService.SetPRDecorator(decorator)
+			prDecorator = decorator
 		}
 	}
+	// The recorder is configured by the same function the worker uses, so an analysis the API records
+	// (a CI import, or a scan without a durable queue) is built exactly as a worker-recorded one.
 	// Retention: after a new analysis lands on a short-lived (feature/PR) branch, keep only the newest
-	// N and prune the rest, so transient branch history does not accumulate. Long-lived branches are
-	// retained in full. A value < 1 disables pruning.
-	projectService.SetShortLivedBranchKeep(cfg.ProjectAnalysisShortLivedKeep)
+	// N and prune the rest. A value < 1 disables pruning.
+	if err := projectcompose.ConfigureAnalysisRecording(projectService, projectcompose.AnalysisRecording{
+		Analyses: projectAnalysisStore, Evidence: evidenceStore, ScanJobs: scanJobStore, Findings: findingRepo,
+		QualityGates: qualityGateService, QualityGateMutator: qualityGateMutator, RuleCatalog: ruleCatalog,
+		QualityProfiles: qualityProfileService, Decorator: prDecorator,
+		ShortLivedBranchKeep: cfg.ProjectAnalysisShortLivedKeep, CompletionTimeout: cfg.ProjectAnalysisCompletionTimeout,
+	}); err != nil {
+		log.Error("project analysis recording init failed", "err", err)
+		os.Exit(1)
+	}
 	// Measures API cursor signing: an HMAC-SHA256 key that prevents pagination token tampering.
 	// Production MUST supply at least 32 bytes via SYNAPSE_MEASURE_CURSOR_SECRET; dev gets an
 	// ephemeral random key (cursors won't survive a restart, which is acceptable for dev).
@@ -1159,6 +1163,15 @@ func main() {
 	}
 	uploadedSources := sourceupload.NewStoreWithRepository(sourceObjects, engagementSourceRepo, 0)
 	engService.SetSourceStore(uploadedSources)
+	// Uploaded Project archives are copied to object storage when it is configured, so a worker on
+	// another host can read them without mounting SYNAPSE_PROJECT_UPLOAD_DIR.
+	projectArchiveObjects := scacompose.ProjectArchiveObjects(cfg, objectStore)
+	projectArchives, err := projectarchive.NewStore(file.NewProjectArchiveStore(cfg.ProjectUploadDir, cfg.MaxWorkspaceBytes), projectArchiveObjects)
+	if err != nil {
+		log.Error("project archive store init failed", "err", err)
+		os.Exit(1)
+	}
+	projectService.SetArchiveStore(projectArchives)
 	// Evidence vault: the one tamper-evident chain + verify-on-read path per engagement.
 	evidenceService, err := evidenceuc.NewService(evidenceStore, blobStore, auditLog, clock, ids)
 	if err != nil {
@@ -1166,6 +1179,10 @@ func main() {
 		os.Exit(1)
 	}
 	evidenceService.SetLogger(log) // surface dropped tamper alerts (not silent)
+	if evidenceCaptureLock != nil {
+		// Reserve a keyed capture across API replicas before its bytes are stored.
+		evidenceService.SetCaptureLock(evidenceCaptureLock)
+	}
 	// Chain-head attestation (audit anchor): one ed25519 signer attests verified
 	// evidence AND audit heads, so both custody chains prove origin, not just integrity.
 	// A configured seed gives a stable key id; an empty seed yields an ephemeral key
@@ -1225,7 +1242,7 @@ func main() {
 		detectionSources = []ports.DetectionSource{dispatchOnly}
 		log.Info("SCA execution adapters omitted from dispatch-only API")
 	} else {
-		execution, eerr := scacompose.BuildExecution(cfg, log, advisoryStore, scmConnectorStore)
+		execution, eerr := scacompose.BuildExecution(context.Background(), cfg, log, advisoryStore, scmConnectorStore)
 		if eerr != nil {
 			log.Error(eerr.Error())
 			os.Exit(1)
@@ -1236,7 +1253,18 @@ func main() {
 		sbomGen = execution.SBOMGen
 		detectionSources = execution.Sources
 	}
-	acquirer = sourceupload.NewAcquirer(acquirer, uploadedSources)
+	// The floor goes in front of the whole chain. The engagement scope is written by the tenant it
+	// contains; this is the operator's limit under it on local paths and archives (#1701).
+	targetFloor, err := scacompose.TargetFloor(cfg)
+	if err != nil {
+		log.Error(err.Error())
+		os.Exit(1)
+	}
+	acquirer, err = projectarchive.NewAcquirer(acquire.GuardPaths(sourceupload.NewAcquirer(acquirer, uploadedSources), targetFloor), projectArchiveObjects, cfg.ProjectUploadDir, cfg.MaxWorkspaceBytes)
+	if err != nil {
+		log.Error("project archive acquirer init failed", "err", err)
+		os.Exit(1)
+	}
 	scaService := scauc.NewService(repo, findingRepo, scanRepo, scanResultStore, scanJobStore, scanRunStore, evidenceService, ids, prov, clock, auditLog, shared.Severity(cfg.FindingMinSeverity), cfg.ScanTimeout, acquirer,
 		enry.New(), sbomGen,
 		detectionSources,
@@ -1246,6 +1274,7 @@ func main() {
 		log.Error("scan-run provenance dependencies are not configured")
 		os.Exit(1)
 	}
+	scaService.SetScanAdmissionTransactions(scanRunTransactions)
 	if cfg.AssessmentSnapshotEnabled {
 		scaService.SetScanRunProvenance(provenanceStore, assessmentCycleTransactions)
 		scaService.SetAssessmentCycleMembership(assessmentCycleStore, assessmentSnapshotStore)
@@ -1309,6 +1338,21 @@ func main() {
 	}
 	reportRenderer := report.NewRenderer()
 	reportService := reportuc.NewService(repo, findingRepo, retestRepo, evidenceService, reportRenderer, scaService, clock, buildinfo.App())
+	// Findings, reports and SARIF hold stored DAST confirmations to the current proof checks, also
+	// when the judgment routes are off.
+	dastProofReviewer, err := dastworkflowuc.NewProofReviewer(evidenceService, dastchecks.NewEvaluator(), dastactive.Verifier{})
+	if err != nil {
+		log.Error("dast proof reviewer init failed", "err", err)
+		os.Exit(1)
+	}
+	dastFindings, err := dastworkflowuc.NewFindingPresenter(judgmentStore, dastProofReviewer)
+	if err != nil {
+		log.Error("dast finding presenter init failed", "err", err)
+		os.Exit(1)
+	}
+	reportService.SetDASTProofs(dastFindings)
+	exportService.SetDASTProofs(dastFindings)
+	shownFindings := dastFindings.Reviewed(findingRepo)
 
 	// Report builder formats: deterministic HTML/DOCX renderers consume the
 	// same assembled document; PDF keeps its own typed maroto path.
@@ -1321,12 +1365,21 @@ func main() {
 		log.Error("transfer service init failed", "err", err)
 		os.Exit(1)
 	}
+	if vulnerabilityTransactions != nil {
+		// An import writes an engagement, findings, comments, an append-only evidence chain and an audit
+		// entry. One transaction keeps a failure anywhere from leaving an engagement without its record.
+		transferService.SetTransactionRunner(vulnerabilityTransactions)
+	}
 
 	// VEX consume: apply client OpenVEX statements to findings (CRA-aligned).
 	vexService, err := vexuc.NewService(repo, findingRepo, auditLog, clock)
 	if err != nil {
 		log.Error("vex service init failed", "err", err)
 		os.Exit(1)
+	}
+	if aliasStore, ok := advisoryStore.(ports.AdvisoryAliasStore); ok {
+		// A statement naming a CVE matches the finding reported under the GHSA whose record aliases it.
+		vexService.SetAliasStore(aliasStore)
 	}
 	if vulnerabilityTransactions != nil {
 		// One VEX document retires many findings. Without a transaction each retirement commits
@@ -1356,6 +1409,7 @@ func main() {
 		os.Exit(1)
 	}
 	var privateAuthorityHandler http.Handler
+	var dastGrantAuthorityConfigured bool
 	if cfg.EgressGrantAuthorityAddr != "" {
 		seed, serr := signing.DecodeSeed(cfg.EgressGrantSigningSeed)
 		if serr != nil {
@@ -1377,6 +1431,40 @@ func main() {
 			log.Error("egress grant service init failed", "err", serr)
 			os.Exit(1)
 		}
+		if cfg.CSPMEnabled {
+			reader, ok := cloudRunStore.(ports.CloudRunAuthorizationReader)
+			if !ok {
+				log.Error("CSPM grant authority requires persisted execution metadata")
+				os.Exit(1)
+			}
+			hosts := make(map[cloudposture.Provider][]string, len(cfg.CSPMProviders))
+			for _, name := range cfg.CSPMProviders {
+				hosts[cloudposture.Provider(strings.ToLower(strings.TrimSpace(name)))] = nil
+			}
+			for _, entry := range cfg.CSPMEgressHosts {
+				name, host, valid := strings.Cut(entry, "=")
+				provider := cloudposture.Provider(strings.ToLower(strings.TrimSpace(name)))
+				if _, enabled := hosts[provider]; valid && enabled {
+					hosts[provider] = append(hosts[provider], strings.TrimSpace(host))
+				}
+			}
+			if serr = grantService.SetCSPM(reader, hosts); serr != nil {
+				log.Error("CSPM grant authority init failed", "err", serr)
+				os.Exit(1)
+			}
+		}
+		if cfg.JudgmentsEnabled && cfg.DBDSN != "" {
+			reader, ok := dastRunStore.(ports.DASTRunAuthority)
+			if !ok {
+				log.Error("DAST grant authority requires persisted run and approval custody")
+				os.Exit(1)
+			}
+			if serr = grantService.SetDAST(reader); serr != nil {
+				log.Error("DAST grant authority init failed", "err", serr)
+				os.Exit(1)
+			}
+			dastGrantAuthorityConfigured = true
+		}
 		egressGrantHandler, serr := httpapi.NewEgressGrantHandler(cfg.EgressGrantIssuerToken, grantService)
 		if serr != nil {
 			log.Error("egress grant HTTP handler init failed", "err", serr)
@@ -1390,6 +1478,12 @@ func main() {
 	var reconRunner ports.ToolRunner
 	var reconDispatcher reconuc.Dispatcher
 	egressLive := false // set when the sandbox can kernel-enforce scope egress
+	// Readiness the capability catalog cannot infer from switches: what this process saw
+	// while wiring a subsystem. A key left out keeps the catalog default.
+	capabilityObservations := map[string]capabilitiesuc.Observation{}
+	observeCapability := func(key string, state capabilitiesuc.ReadinessState, reason string) {
+		capabilityObservations[key] = capabilitiesuc.Observation{State: state, Reason: reason, ObservedAt: clock.Now()}
+	}
 	if toolExecution == config.ToolExecutionDispatchOnly {
 		dispatchOnly := executionmode.DispatchOnly{}
 		reconRunner = dispatchOnly
@@ -1409,6 +1503,7 @@ func main() {
 				log.Error("SYNAPSE_SANDBOX_ENABLED but the sandbox is unavailable – install bubblewrap or disable it", "err", serr)
 				os.Exit(1)
 			}
+			observeCapability("sandbox", capabilitiesuc.ReadinessAvailable, "The sandbox runner passed its startup self-check in this API process.")
 			reconRunner = sb
 			sb.SetVault(credVault)                                      // resolve {{secret:NAME}} into the child env at exec time
 			sb.SetBinaryRegistry(binregistry.New(cfg.ToolHashes, true)) // refuse a replaced recon tool binary (TOFU)
@@ -1442,6 +1537,10 @@ func main() {
 		log.Error("recon service init failed", "err", err)
 		os.Exit(1)
 	}
+	// A refusal names the settings that fix it. This API only refuses a capability-sensitive
+	// tool when it would run the tool itself; dispatch-only and queued runs are checked by the
+	// worker that executes them.
+	reconService.SetCapabilityRemediation("run recon on synapse-worker with SYNAPSE_TOOL_EXECUTION_MODE=dispatch-only (or SYNAPSE_RECON_VIA_WORKER=true), or give this API SYNAPSE_SANDBOX_ENABLED=true with CAP_NET_ADMIN and CAP_SYS_ADMIN so its sandbox can enforce scoped egress")
 	if egressLive {
 		// with kernel egress enforcement available, recon runs sandboxed-live –
 		// capability-sensitive tools are permitted (contained) and each run carries a
@@ -1472,6 +1571,7 @@ func main() {
 			scaWorker = worker.New(reconQueue, map[string]worker.Handler{
 				scauc.ScanJobKind: scaJobHandler{svc: scaService},
 			}, worker.Config{Visibility: cfg.ScanTimeout + time.Minute, MaxAttempts: 3}, log)
+			enableAtomicSCACompletion(scaService, databasePool, reconQueue, log)
 			log.Info("legacy durable execution enabled: recon via synapse-worker, SCA via in-process worker")
 		} else {
 			log.Warn("SYNAPSE_RECON_VIA_WORKER set but no Postgres queue (set SYNAPSE_DB_DSN) – running in-process")
@@ -1542,6 +1642,7 @@ func main() {
 		os.Exit(1)
 	}
 	router := httpapi.NewRouter(log, auth, engService, scaService, aupService, findingsService, exportService, reportService, evidenceService, reconService, logBroker, transferService, auditService, vexService, usersService, credentialsService)
+	router.SetDASTProofs(dastFindings)
 	if cfg.InboundWebhooksEnabled {
 		if databasePool == nil || reconQueue == nil || cfg.VaultMasterKey == "" {
 			log.Error("inbound webhooks require PostgreSQL and SYNAPSE_VAULT_MASTER_KEY")
@@ -1560,6 +1661,7 @@ func main() {
 			scaWorker = worker.New(reconQueue, map[string]worker.Handler{
 				scauc.ScanJobKind: scaJobHandler{svc: scaService},
 			}, worker.Config{Visibility: cfg.ScanTimeout + time.Minute, MaxAttempts: 3}, log)
+			enableAtomicSCACompletion(scaService, databasePool, reconQueue, log)
 		}
 		webhookRepository := postgres.NewInboundWebhookRepository(databasePool)
 		githubWebhookReceiver := scmwebhookuc.NewService(integrationService, projectService)
@@ -1614,6 +1716,7 @@ func main() {
 			os.Exit(1)
 		}
 		ownershipService.SetRunStarter(ownershipWorker)
+		ownershipService.SetDASTProofs(dastFindings)
 		var ownershipReader ports.ToolRunner
 		if scaSandbox != nil {
 			ownershipReader = scaSandbox
@@ -1667,6 +1770,7 @@ func main() {
 		}
 		workflow.SetPublicBaseURL(cfg.EffectivePublicBaseURL())
 		workflow.SetProjects(projectRepo)
+		workflow.SetDASTProofs(dastFindings)
 		workflow.SetAutoPushSourceAvailable(databasePool != nil && cfg.NotificationEnabled)
 		workflow.SetSLAStore(slaStore)
 		router.SetTicketing(workflow)
@@ -1826,6 +1930,11 @@ func main() {
 		router.SetFindingSummaries(summaries)
 	}
 	router.SetScanJobs(scanJobStore)
+	if toolExecution == config.ToolExecutionDispatchOnly || scaWorker != nil {
+		if reader, ok := scanJobStore.(ports.HostScanReader); ok {
+			router.SetQueuedScans(reader)
+		}
+	}
 	observerAwareBindings, err := responseobserverinfra.NewBindingResolver(telemetryTransportStore, responseObserverBindingStore, clock)
 	if err != nil {
 		log.Error("response-observer telemetry binding resolver init failed", "err", err)
@@ -1890,76 +1999,48 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	responseVerifier, err := responseuc.NewTelemetryEffectVerifier(
-		"control-plane:response-verifier", responseVerificationStore, responseVerificationStore, endpointTimelineStore, coverageWindowStore, evidenceService,
-	)
-	if err != nil {
-		log.Error("response telemetry verifier init failed", "err", err)
-		os.Exit(1)
+	// The control worker builds the same graph from responsecompose (#1559 section 4).
+	responseDeps := responsecompose.Deps{
+		Gate: safetyGate, Store: responseStore, Verifications: responseVerificationStore, Timeline: endpointTimelineStore,
+		Coverage: coverageWindowStore, Evidence: evidenceService, EvidencePublicKey: evidencePublicKey, SigningKeys: agentSigningKeyStore,
+		Approvals: approvalSvc, Audit: auditLog, Clock: clock, VerificationTimeout: cfg.ResponseCommandTTL, HaltWriter: haltWriter,
+		Fleet: responsecompose.Fleet{
+			Agents: fleetAgentStore, Bindings: telemetryTransportStore, Observers: responseObserverBindingStore, AgentStaleAfter: cfg.FleetAgentStaleAfter,
+		},
 	}
-	var responseExecutor responseuc.Executor = responseuc.SimulationExecutor{}
 	if cfg.ResponseExecutionEnabled {
 		commandSigner, signerErr := responsekey.LoadSignerFile(cfg.ResponseCommandSigningKeyFile)
 		if signerErr != nil {
 			log.Error("response command signer init failed", "err", signerErr)
 			os.Exit(1)
 		}
-		responseExecutor, err = responsefleet.New(workSvc, fleetAgentStore, telemetryTransportStore, commandSigner, clock, responsefleet.Config{
-			CommandTTL: cfg.ResponseCommandTTL, PollInterval: cfg.ResponseExecutionPollInterval, AgentStaleAfter: cfg.FleetAgentStaleAfter,
-		})
-		if err != nil {
-			log.Error("fleet response executor init failed", "err", err)
-			os.Exit(1)
+		responseDeps.Live = &responsecompose.Live{
+			Work: workSvc, Signer: commandSigner, CommandTTL: cfg.ResponseCommandTTL, PollInterval: cfg.ResponseExecutionPollInterval,
 		}
-		observerDispatcher, observerErr := responsefleet.NewObserverDispatcher(
-			workSvc, fleetAgentStore, responseObserverBindingStore, clock, cfg.ResponseCommandTTL, cfg.FleetAgentStaleAfter,
-		)
-		if observerErr != nil {
-			log.Error("fleet response observer dispatcher init failed", "err", observerErr)
-			os.Exit(1)
-		}
-		receiptBuilder, receiptErr := responsefleet.NewTargetEvidenceReceiptBuilder(telemetryTransportStore, endpointTimelineStore, coverageWindowStore, responseVerificationStore, clock)
-		if receiptErr != nil {
-			log.Error("response target evidence receipt builder init failed", "err", receiptErr)
-			os.Exit(1)
-		}
-		observerDispatcher.SetTargetEvidenceReceiptBuilder(receiptBuilder)
-		responseVerifier.SetObservationDispatcher(observerDispatcher)
 		log.Warn("live fleet response execution ENABLED", "signing_key_id", commandSigner.PublicKey().KeyID)
 	}
-	responseService, err := responseuc.NewService(
-		safetyGate, responseExecutor, responseStore, auditLog, clock,
-		responseVerifier, evidenceService, evidencePublicKey, responseVerificationStore, responseVerificationStore, agentSigningKeyStore,
-	)
+	if cfg.NotificationEnabled {
+		responseDeps.Notifications = &responsecompose.Notifications{
+			Transactions: postgres.NewTenantTransactionRunner(databasePool), Outbox: postgres.NewNotificationOutbox(databasePool),
+			Facts: postgres.NewNotificationLifecycleFactsReader(databasePool),
+		}
+	}
+	responseService, err := responsecompose.New(responseDeps)
 	if err != nil {
 		log.Error("governed response service init failed", "err", err)
 		os.Exit(1)
 	}
-	if err := responseService.SetHaltWriter(haltWriter); err != nil {
-		log.Error("governed response halt writer init failed", "err", err)
-		os.Exit(1)
-	}
-	if err := responseService.SetVerificationTimeout(cfg.ResponseCommandTTL); err != nil {
-		log.Error("governed response verification timeout invalid", "err", err)
-		os.Exit(1)
-	}
-	responseService.SetApprovalDecider(approvalSvc)
-	if cfg.NotificationEnabled {
-		if err := responseService.SetNotifications(postgres.NewTenantTransactionRunner(databasePool), postgres.NewNotificationOutbox(databasePool), postgres.NewNotificationLifecycleFactsReader(databasePool)); err != nil {
-			log.Error("response notification producers init failed", "err", err)
-			os.Exit(1)
-		}
-	}
+	// The control worker logs the same key id; a mismatch means the two derive different keys from
+	// SYNAPSE_EVIDENCE_SIGNING_SEED and the worker rejects verification evidence this API attested.
+	log.Info("governed response trusts evidence attestation key", "evidence_key_id", responsecompose.EvidenceKeyID(evidencePublicKey))
 	var incidentResponseCoordinator *responseuc.IncidentCoordinator
 	// Hoisted so the agent catalog can read incidents too; the read service itself stays the same instance
 	// the operator surface uses, so the agent sees exactly what a human analyst sees.
 	var agentIncidentSvc *incidentuc.Service
 	var responseRunner *responseuc.ReconciliationRunner
-	// In Postgres mode all three repositories embed one *FleetAuditRepository over the
-	// single fleet_audit_intents table, so registering all three would sweep the same
-	// rows three times. In memory mode each store owns a private map and must be swept
+	// In Postgres mode the fleet repositories share one fleet_audit_intents table. In memory mode each store owns a private map and must be swept
 	// on its own.
-	fleetAuditStores := []ports.FleetAuditIntentStore{privacyPolicyStore, telemetryTransportStore, sensorStateStore, responseVerificationStore, responseObserverBindingStore}
+	fleetAuditStores := []ports.FleetAuditIntentStore{privacyPolicyStore, telemetryTransportStore, sensorStateStore, responseVerificationStore, responseObserverBindingStore, detectionProvenanceStore}
 	if cfg.DBDSN != "" {
 		fleetAuditStores = []ports.FleetAuditIntentStore{privacyPolicyStore}
 	}
@@ -1973,45 +2054,14 @@ func main() {
 		log.Error("fleet audit reconciliation runner init failed", "err", err)
 		os.Exit(1)
 	}
-	// Optional-subsystem catalog for GET /api/v1/capabilities: every field is one resolved
-	// SYNAPSE_* switch, so a client can tell a disabled subsystem from a broken one.
-	capabilitySvc, err := capabilitiesuc.NewService(capabilitiesuc.Flags{
-		Fleet:                cfg.FleetEnabled,
-		FleetAssets:          cfg.FleetAssetsEnabled,
-		FleetHostIngest:      cfg.FleetHostIngestEnabled,
-		FleetClusterIngest:   cfg.FleetClusterIngestEnabled,
-		FleetTelemetryIngest: cfg.FleetTelemetryIngestEnabled,
-		FleetDetectionIngest: cfg.FleetDetectionIngestEnabled,
-		CSPM:                 cfg.CSPMEnabled,
-		Agent:                cfg.AgentEnabled,
-		FPTriage:             cfg.FPTriageEnabled,
-		SLA:                  cfg.SLAEnabled,
-		Judgments:            cfg.JudgmentsEnabled,
-		Sandbox:              cfg.SandboxEnabled,
-		WriteupDrafts:        cfg.WriteupDraftsEnabled,
-		Taint:                cfg.TaintEnabled,
-		JSReachability:       cfg.JSReachabilityEnabled,
-		SingleTenant:         cfg.SingleTenant,
-		OIDC:                 cfg.OIDCEnabled,
-		Ownership:            cfg.OwnershipMode != "off" && databasePool != nil,
-		InboundWebhooks:      cfg.InboundWebhooksEnabled,
-		Notifications:        cfg.NotificationEnabled,
-		Ticketing:            cfg.TicketingEnabled,
-		// Document publishing has no feature switch. Its routes are wired below only after a
-		// durable PostgreSQL pool exists and all constructors succeed, so advertise the same
-		// composition condition rather than telling operators to set a nonexistent boolean.
-		DocumentPublishing: databasePool != nil,
-		// Read from the driver registry, so a newly registered driver is advertised without a
-		// catalog edit; the kill switch then removes the types the operator turned off.
-		NotificationChannelTypes:      channelTypeNames(notificationSender.ChannelTypes()),
-		NotificationProvidersDisabled: cfg.NotificationProvidersDisabled,
-		LegacyAlertWebhook:            cfg.AlertWebhookURL != "",
-	})
-	if err != nil {
-		log.Error("capability catalog init failed", "err", err)
-		os.Exit(1)
+	// DAST route registration below and the catalog's DAST operations read the same conditions,
+	// so the console never offers a DAST action whose route this process did not register.
+	dastWiring := capabilitiesuc.DASTWiring{
+		Judgments:       cfg.JudgmentsEnabled,
+		EgressEnforced:  egressLive,
+		DispatchOnly:    toolExecution == config.ToolExecutionDispatchOnly,
+		DurableVerifier: reconQueue != nil && dastGrantAuthorityConfigured,
 	}
-	router.SetCapabilities(capabilitySvc)
 	router.SetCoverageWindowReader(coverageWindowStore)
 	router.SetPrivacyPolicyService(privacyPolicySvc)
 	if cfg.OIDCEnabled {
@@ -2286,7 +2336,9 @@ func main() {
 		LookupCanonical: vulnerabilityMaterializer.GetCanonical,
 		CurrentRecords:  vulnerabilityMaterializer.CurrentSourceRecordIDs,
 		ResolveSecret: func(ctx context.Context, reference string) ([]byte, error) {
-			return credVault.Resolve(ctx, shared.DefaultTenant, reference)
+			// Feed provider keys live under the default tenant's operator namespace (engagement id
+			// "default"); a feed sync runs outside any tenant request, so it binds that tenant here.
+			return credVault.Resolve(shared.WithTenant(ctx, shared.DefaultTenant), shared.DefaultTenant, reference)
 		},
 	}); err != nil {
 		log.Error("vulnerability provider registry init failed", "err", err)
@@ -2462,17 +2514,32 @@ func main() {
 	scaService.SetProjectAnalysisCompletionTimeout(cfg.ProjectAnalysisCompletionTimeout)
 	projectService.SetProjectAnalysisCompletionTimeout(cfg.ProjectAnalysisCompletionTimeout)
 	scaService.SetLogger(log)
-	sourceArtifacts := sourceartifact.New(cfg.ProjectSourceArtifactDir, cfg.ProjectSourceMaxFileBytes, cfg.ProjectSourceMaxFiles, cfg.ProjectSourceMaxBytes)
-	sourceArtifacts.SetRetention(cfg.ProjectSourceRetention)
-	projectService.SetSourceArtifactStore(sourceArtifacts)
-	scaService.SetProjectSourceArtifactStore(sourceArtifacts)
+	// Captured source is written where SYNAPSE_PROJECT_SOURCE_STORE says and read from whichever backend
+	// each analysis records, so captures stay readable across a move (#1559 section 3).
+	sourceStores, sourceErr := projectcompose.NewSourceStores(cfg, sourceObjects, true)
+	if sourceErr != nil {
+		log.Error("project source store init failed", "err", sourceErr)
+		os.Exit(1)
+	}
+	projectService.SetSourceArtifactStore(sourceStores.Writer)
+	for _, reader := range sourceStores.Readers {
+		projectService.AddSourceArtifactReader(reader)
+	}
+	scaService.SetProjectSourceArtifactStore(sourceStores.Writer)
 	scaService.SetProjectComparisonSource(&gitdiff.ComparisonSource{})
 	if cfg.ProjectSourceRetention > 0 {
-		if err := sourceArtifacts.CleanupExpired(context.Background(), time.Now().Add(-cfg.ProjectSourceRetention)); err != nil {
-			log.Warn("source artifact retention cleanup failed", "err", err)
+		// The object sweep lists every capture, so startup does not wait for it.
+		for _, reader := range sourceStores.Readers {
+			reader := reader
+			// topology: exempt=one-shot startup retention sweep of captured source; no loop
+			go func() {
+				if err := reader.CleanupExpired(context.Background(), time.Now().Add(-cfg.ProjectSourceRetention)); err != nil {
+					log.Warn("source artifact retention cleanup failed", "backend", reader.Backend(), "err", err)
+				}
+			}()
 		}
 	}
-	log.Info("immutable project source capture ENABLED", "retention", cfg.ProjectSourceRetention)
+	log.Info("immutable project source capture ENABLED", "store", sourceStores.Writer.Backend(), "retention", cfg.ProjectSourceRetention)
 	router.SetProjects(projectService)
 	// Source-control connectors: tenant-scoped git-host + PAT bindings so a server-initiated scan can
 	// clone a PRIVATE repository. The same store is the acquirer's clone-time credential resolver.
@@ -2489,6 +2556,9 @@ func main() {
 		log.Info("source-control connectors ENABLED (manage at /api/v1/connectors; private-repo clone auth)")
 	}
 	router.SetQualityGates(qualityGateService)
+	router.SetLocalTargetCheck(targetFloor.CheckLocal)
+	engService.SetLocalScopeCheck(targetFloor.CheckLocalScope)
+	transferService.SetLocalScopeCheck(targetFloor.CheckLocalScope)
 	router.SetQualityProfiles(qualityProfileService)
 	if memoryAssets, ok := assetStore.(*memory.AssetStore); ok {
 		memoryAssets.SetEngagementRepository(repo)
@@ -2498,7 +2568,7 @@ func main() {
 		log.Error("asset repository does not support business Asset Management")
 		os.Exit(1)
 	}
-	businessAssetService, err := businessassetuc.NewService(businessAssetStore, findingRepo, importedFindingStore, judgmentStore, retestRepo, auditLog, clock, ids)
+	businessAssetService, err := businessassetuc.NewService(businessAssetStore, shownFindings, importedFindingStore, judgmentStore, retestRepo, auditLog, clock, ids)
 	if err != nil {
 		log.Error("business asset service init failed", "err", err)
 		os.Exit(1)
@@ -2568,26 +2638,7 @@ func main() {
 	// Read-only code-quality dashboard. The API remains a pure-Go binary: complexity is delegated to the
 	// synapse-ast sidecar and Git history to git, and both are enabled only through the confined runner.
 	// Their absence leaves behavioral hotspots explicitly unavailable without changing findings or gates.
-	codeQualityOptions := []codequality.Option{
-		codequality.WithDuplication(duplication.New(0)),
-		codequality.WithInventory(codeinventory.New()),
-		codequality.WithCoupling(coupling.New(jsimports.New())),
-	}
-	if scaSandbox != nil {
-		codeQualityOptions = append(codeQualityOptions,
-			codequality.WithComplexityMetricsOnly(asttool.New(cfg.ASTBin).WithRunner(scaSandbox)),
-			codequality.WithGitHistory(githistory.New().WithRunner(scaSandbox), cfg.ProjectGitComparisonDepth),
-		)
-	} else {
-		codeQualityOptions = append(codeQualityOptions,
-			codequality.WithBehavioralHotspotsUnavailable("confined_tool_runner_unavailable"),
-		)
-		log.Warn("behavioral hotspots disabled: confined AST and Git runners are not configured")
-	}
-	codeQualityService := codequality.New(
-		codeanalysis.New(),
-		codeQualityOptions...,
-	)
+	codeQualityService := scacompose.CodeQuality(cfg, scaSandbox, log)
 	scaService.SetCodeQuality(codeQualityService)
 	if rulesSvc, rerr := rules.NewService(ruleCatalog); rerr != nil {
 		log.Error("rules service init failed", "err", rerr)
@@ -2602,55 +2653,29 @@ func main() {
 		router.SetThreatModel(tmSvc)
 	}
 	var judgmentSvc *analysisuc.Service                   // shared by the HTTP verify/accept routes + the agent propose tool
-	var promotionEval *promotionuc.Evaluator              // optional source-signal reevaluator; proposes only
 	var promotionRunner *promotionuc.ReconciliationRunner // server-only promotion recovery
 	if cfg.JudgmentsEnabled {                             // AI judgment lifecycle (verify/accept/list); on by default
-		svc, aerr := analysisuc.NewService(judgmentStore, evidenceService, auditLog, clock, ids)
-		if aerr != nil {
-			log.Error("analysis (judgment) service init failed", "err", aerr)
-			os.Exit(1)
-		}
-		judgmentSvc = svc
-		judgmentSvc.SetThreatRecorder(findingsService) // a ratified threat auto-emits a Kind=threat finding
-		judgmentSvc.SetSASTRecorder(findingsService)   // a confirmed CapSAST (taint) judgment auto-emits a Kind=sast finding
-		judgmentSvc.SetDASTRecorder(findingsService)   // a RUNTIME-confirmed CapSAST judgment auto-emits a Kind=dast finding (via VerifyRuntime)
-		promotionRecorder, perr := promotionuc.NewConfirmedRecorder(evidenceService, promotionStore, findingRepo, repo, auditLog, clock)
-		if perr != nil {
-			log.Error("promotion recorder init failed", "err", perr)
-			os.Exit(1)
-		}
-		judgmentSvc.SetPromotionRecorder(promotionRecorder)
-		promotionReconciler, perr := promotionuc.NewReconciler(judgmentStore, promotionStore, promotionRecorder, auditLog, clock)
-		if perr != nil {
-			log.Error("promotion reconciler init failed", "err", perr)
-			os.Exit(1)
-		}
-		promotionEval, perr = promotionuc.NewEvaluator(judgmentSvc, findingRepo, judgmentStore, attackPathStore, assetStore, detectionRecordStore, repo, promotionStore, clock, auditLog)
-		if perr != nil {
-			log.Error("promotion evaluator init failed", "err", perr)
-			os.Exit(1)
-		}
 		promotionScopes, ok := repo.(ports.PromotionReconciliationScopeReader)
 		if !ok {
 			log.Error("promotion reconciliation scope reader is not configured")
 			os.Exit(1)
 		}
-		promotionRunner, perr = promotionuc.NewReconciliationRunner(promotionScopes, promotionEval, promotionReconciler, log)
+		probeApprovals, ok := approvalStore.(ports.DASTProbeApprovalReader)
+		if !ok && cfg.DBDSN != "" {
+			log.Error("DAST finding recovery requires persisted probe approvals")
+			os.Exit(1)
+		}
+		// The control worker composes the same graph when it owns the periodic reconciliation (#1559).
+		promotionGraph, perr := promotioncompose.New(promotioncompose.Deps{
+			Judgments: judgmentStore, Evidence: evidenceService, DASTProofs: dastProofReviewer, ProbeApprovals: probeApprovals, Findings: findingsService, Promotions: promotionStore,
+			FindingRepo: findingRepo, Engagements: repo, Scopes: promotionScopes, AttackPaths: attackPathStore,
+			Assets: assetStore, Detections: detectionRecordStore, Audit: auditLog, Clock: clock, IDs: ids, Log: log,
+		})
 		if perr != nil {
-			log.Error("promotion reconciliation runner init failed", "err", perr)
+			log.Error("judgment and promotion init failed", "err", perr)
 			os.Exit(1)
 		}
-		judgmentAuditStore, ok := judgmentStore.(ports.JudgmentAuditStore)
-		if !ok {
-			log.Error("judgment audit outbox is not configured")
-			os.Exit(1)
-		}
-		governanceReconciler, gerr := analysisuc.NewGovernanceReconciler(judgmentAuditStore, auditLog)
-		if gerr != nil {
-			log.Error("judgment governance reconciler init failed", "err", gerr)
-			os.Exit(1)
-		}
-		promotionRunner.SetGovernanceReconciler(governanceReconciler)
+		judgmentSvc, promotionRunner = promotionGraph.Judgments, promotionGraph.Runner
 		router.SetJudgments(judgmentSvc)
 		// Automated LLM judgment-verifier: when SYNAPSE_VERIFIER_MODEL names a model DIFFERENT from the
 		// agent's model, a distinct verifier independently scores each proposed gated judgment and seals a
@@ -2674,11 +2699,11 @@ func main() {
 			os.Exit(1)
 		} else {
 			router.SetRuntimeVerifier(runtimeVerifierSvc)
-			if egressLive {
+			if dastWiring.VerificationRoutes() {
 				// DAST actively probes a URL. Unlike typed runtime-verifier result ingestion,
 				// the workflow must never run on the plain ExecRunner because ExecRunner ignores
-				// ToolSpec.EgressPolicy. Serve the propose/approve/run routes only when the
-				// sandbox can kernel-enforce egress confinement.
+				// ToolSpec.EgressPolicy. Dispatch-only exposes these routes only with the
+				// durable queue and independent verifier grant authority; its runner refuses execution.
 				dastRunnerSvc, derr := dastrunneruc.NewService(reconRunner, evidenceService, runtimeVerifierSvc, "curl", 10*time.Second, cfg.ReconMaxOutput)
 				if derr != nil {
 					log.Error("DAST safe verifier runner init failed", "err", derr)
@@ -2687,6 +2712,16 @@ func main() {
 				dastWorkflowSvc, werr := dastworkflowuc.NewService(safetyGate, approvalSvc, approvalStore, dastRunnerSvc, evidenceService, clock, ids)
 				if werr != nil {
 					log.Error("DAST verifier workflow init failed", "err", werr)
+					os.Exit(1)
+				}
+				// The approval consumption and its receipt commit as one unit, so the in-memory stores
+				// get the in-memory transaction runner when there is no Postgres one.
+				dastTransactions := vulnerabilityTransactions
+				if dastTransactions == nil {
+					dastTransactions = memory.NewTenantTransactionRunner()
+				}
+				if err := dastWorkflowSvc.SetTransactionRunner(dastTransactions); err != nil {
+					log.Error("DAST custody transaction init failed", "err", err)
 					os.Exit(1)
 				}
 				router.SetDASTWorkflow(dastWorkflowSvc)
@@ -2701,29 +2736,52 @@ func main() {
 						log.Error("DAST durable run service init failed", "err", drerr)
 						os.Exit(1)
 					}
+					dastRunSvc.SetCustodyReader(evidenceService)
+					if owners, ok := approvalStore.(ports.DASTApprovalOwnershipReader); ok {
+						dastRunSvc.SetApprovalOwnershipReader(owners)
+					}
 					router.SetDASTRunner(dastRunSvc)
 					log.Info("DAST verification runs execute on the worker (durable)", "route", "POST .../runtime-verification/proposals/{aid}/run")
 				}
-				engine, eerr := dastengine.New(reconRunner, cfg.DASTHelperBin, cfg.DASTMaxWallClock, cfg.ReconMaxOutput)
-				if eerr != nil {
-					log.Error("authenticated DAST engine init failed", "err", eerr)
-					os.Exit(1)
+				if dastWiring.ScanRoutes() {
+					engine, eerr := dastengine.New(reconRunner, cfg.DASTHelperBin, cfg.DASTMaxWallClock, cfg.ReconMaxOutput)
+					if eerr != nil {
+						log.Error("authenticated DAST engine init failed", "err", eerr)
+						os.Exit(1)
+					}
+					sessionSvc, serr := dastsessionuc.NewService(engine, reconGuard, evidenceService)
+					if serr != nil {
+						log.Error("authenticated DAST session init failed", "err", serr)
+						os.Exit(1)
+					}
+					ceilings := dastworkflowuc.DefaultScanCeilings()
+					ceilings.MaxReauth, ceilings.RatePerSec, ceilings.Concurrency = cfg.DASTMaxReauth, cfg.DASTRatePerSec, cfg.DASTConcurrency
+					ceilings.Limits.Depth, ceilings.Limits.Pages, ceilings.Limits.Requests, ceilings.Limits.WallClock = cfg.DASTMaxDepth, cfg.DASTMaxPages, cfg.DASTMaxRequests, cfg.DASTMaxWallClock
+					if err := dastWorkflowSvc.SetScan(sessionSvc, cfg.DASTHelperBin, evidenceService, dastchecks.NewEvaluator(), dastchecks.NewEvaluator(), judgmentSvc, runtimeVerifierSvc, ceilings); err != nil {
+						log.Error("authenticated DAST scan workflow init failed", "err", err)
+						os.Exit(1)
+					}
+					// Active checks send payloads. ADR 0008 keeps DAST execution out of production until it
+					// has an authoritative issuer branch, so production composition never enables them.
+					if cfg.DASTActiveChecksAllowed() {
+						if err := dastWorkflowSvc.SetActiveChecks(sessionSvc, dastactive.Verifier{}); err != nil {
+							log.Error("active DAST check suite init failed", "err", err)
+							os.Exit(1)
+						}
+						log.Info("active DAST checks ENABLED (non-production; every scan needs human approval)")
+					} else {
+						log.Info("active DAST checks DISABLED: they need SYNAPSE_DAST_ACTIVE_ENABLED=true outside production (ADR 0008)")
+					}
+					router.SetDASTScan(dastWorkflowSvc)
+					observeCapability("dast", capabilitiesuc.ReadinessAvailable, "DAST routes are wired with egress-enforced sandboxing in this API process.")
+					log.Info("DAST verifier and authenticated scan workflows ENABLED (sandbox egress-enforced)")
+				} else {
+					// Routes are wired, but every probe runs on synapse-worker: the catalog default
+					// (unknown, no worker record) is the honest answer, so no observation is recorded.
+					log.Info("durable DAST verifier ENABLED; authenticated scanner remains unavailable")
 				}
-				sessionSvc, serr := dastsessionuc.NewService(engine, reconGuard, evidenceService)
-				if serr != nil {
-					log.Error("authenticated DAST session init failed", "err", serr)
-					os.Exit(1)
-				}
-				ceilings := dastworkflowuc.DefaultScanCeilings()
-				ceilings.MaxReauth, ceilings.RatePerSec, ceilings.Concurrency = cfg.DASTMaxReauth, cfg.DASTRatePerSec, cfg.DASTConcurrency
-				ceilings.Limits.Depth, ceilings.Limits.Pages, ceilings.Limits.Requests, ceilings.Limits.WallClock = cfg.DASTMaxDepth, cfg.DASTMaxPages, cfg.DASTMaxRequests, cfg.DASTMaxWallClock
-				if err := dastWorkflowSvc.SetScan(sessionSvc, cfg.DASTHelperBin, evidenceService, dastchecks.NewEvaluator(), dastchecks.NewEvaluator(), judgmentSvc, runtimeVerifierSvc, ceilings); err != nil {
-					log.Error("authenticated DAST scan workflow init failed", "err", err)
-					os.Exit(1)
-				}
-				router.SetDASTScan(dastWorkflowSvc)
-				log.Info("DAST verifier and authenticated scan workflows ENABLED (sandbox egress-enforced)")
 			} else {
+				observeCapability("dast", capabilitiesuc.ReadinessUnavailable, "DAST routes are not wired: this process has neither enforced sandbox egress nor a durable verifier.")
 				log.Warn("DAST execution workflows DISABLED: authoritative signed DAST grants are unavailable in this process posture")
 			}
 		}
@@ -2781,29 +2839,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Operator alerting (#822): a signed webhook that receives every incident correlation opens, plus the
-	// correlator handle detection ingest uses so an incident exists as soon as its detections are sealed.
-	// Deprecated (#1347): tenant notification rules for incident.created are delivered by the worker's
-	// notification framework whether or not this webhook is set, so both paths deliver while it is
-	// configured. It stays as a compatibility path until alertinguc.LegacyWebhookRemovalRelease.
-	var alertSvc *alertinguc.Service
-	if cfg.AlertWebhookURL != "" {
-		alertinguc.WarnLegacyWebhookDeprecated(log, true)
-		rule := alerting.Rule{MinSeverity: shared.Severity(strings.ToLower(strings.TrimSpace(cfg.AlertMinSeverity)))}
-		sink, aerr := alertwebhook.New(cfg.AlertWebhookURL, cfg.AlertWebhookSecret, 10*time.Second, cfg.AlertWebhookAllowPrivate, cfg.AlertWebhookAllowUnsigned)
-		if aerr != nil {
-			log.Error("alert webhook init failed (SYNAPSE_ALERT_WEBHOOK_URL / SYNAPSE_ALERT_WEBHOOK_SECRET)", "err", aerr)
-			os.Exit(1)
-		}
-		var aerr2 error
-		alertSvc, aerr2 = alertinguc.NewService([]ports.AlertSink{sink}, rule, auditLog, clock, ids)
-		if aerr2 != nil {
-			log.Error("alerting init failed (SYNAPSE_ALERT_MIN_SEVERITY)", "err", aerr2)
-			os.Exit(1)
-		}
-		router.SetAlerts(alertSvc)
-		log.Info("operator alerting ENABLED (signed webhook; POST /api/v1/alerts/test sends a test alert)", "min_severity", rule.MinSeverity)
-	}
+	// The correlator handle detection ingest uses so an incident exists as soon as its detections are
+	// sealed. Incident alerts reach tenants through incident.created notification rules (#1347, #1792).
 	var incidentCorrelator *correlationuc.Service
 	if cfg.FleetAssetsEnabled {
 		svc, derr := assetuc.NewService(assetStore, auditLog, clock, ids)
@@ -2829,7 +2866,7 @@ func main() {
 			log.Error("judgment store does not support attack-path reads")
 			os.Exit(1)
 		}
-		attackPathSvc, aerr := attackpathuc.NewService(assetStore, attackPathStore, findingRepo, importedFindingStore, judgments, repo, ap.Limits{
+		attackPathSvc, aerr := attackpathuc.NewService(assetStore, attackPathStore, shownFindings, importedFindingStore, judgments, repo, ap.Limits{
 			MaxLength: cfg.AttackPathMaxLen, MaxPaths: cfg.AttackPathMaxPaths, MaxDuration: cfg.AttackPathWallClock,
 		})
 		if aerr != nil {
@@ -2864,7 +2901,7 @@ func main() {
 					cerr = aerr
 				} else {
 					cspmSvc.SetAttributor(attributor)
-					expectationSource, eerr := cspm.NewExpectationSource(repo, projectAnalysisStore, sourceArtifacts)
+					expectationSource, eerr := cspm.NewExpectationSource(repo, projectAnalysisStore, sourcestore.New(sourceStores.Readers...))
 					if eerr != nil {
 						cerr = eerr
 					} else {
@@ -2917,8 +2954,35 @@ func main() {
 			log.Error("sarif ingest init failed", "err", serr)
 			os.Exit(1)
 		}
+		// Durable import receipts (#1183). The receipt and the rows it counts commit together, which is
+		// what makes a finalized receipt trustworthy, and that holds only where the transaction is real.
+		// PostgreSQL gives it: every adapter underneath joins the transaction bound to the context. The
+		// in-memory stores register no compensation, so a rollback there would leave rows behind a
+		// pending receipt; the ledger is left unwired in that mode and ingestion behaves as before.
+		if databasePool != nil {
+			if lerr := sarifSvc.SetRunLedger(postgres.NewImportReceiptRepository(databasePool), postgres.NewTenantTransactionRunner(databasePool)); lerr != nil {
+				log.Error("sarif import receipt ledger init failed", "err", lerr)
+				os.Exit(1)
+			}
+			log.Info("sarif import run ledger ENABLED (durable receipts; run id in X-Synapse-Import-Run-Id)")
+		} else {
+			log.Info("sarif import run ledger DISABLED (no database: the in-memory stores cannot roll back with the receipt)")
+		}
 		router.SetSARIFIngest(sarifSvc)
 		router.SetImportedFindings(importedFindingStore)
+		// Approved observation-to-finding bindings (#1184). Without this the imported-finding read reports
+		// every deduplicator match as the candidate it is, which is the honest answer when no decision
+		// record exists. The store is only durable on PostgreSQL, so that is where it is wired.
+		if databasePool != nil {
+			bindingSvc, berr := observationbindinguc.NewService(
+				postgres.NewObservationBindingRepository(databasePool), importedFindingStore, findingRepo, repo, auditLog, clock, ids)
+			if berr != nil {
+				log.Error("observation binding service init failed", "err", berr)
+				os.Exit(1)
+			}
+			router.SetObservationBindings(bindingSvc)
+			log.Info("approved observation-to-finding bindings ENABLED (a deduplicator match stays a candidate until adopted)")
+		}
 		// #423 detection ledger READ routes. The read surface needs only the record store, so it is wired
 		// here (inside the asset-model gate) independently of the agent transport plane. The WRITE/ingest
 		// path (detectledger.NewService → SealOnce into the evidence chain) is wired under FleetEnabled below
@@ -2946,7 +3010,7 @@ func main() {
 		if accuracyRunStore != nil {
 			router.SetAccuracyReader(accuracyRunStore)
 		}
-		if riskStorySvc, rserr := riskstoryuc.NewService(assetStore, findingRepo, attackPathStore, judgmentStore, detectionRecordStore, cfg.FleetCoverageFreshnessTarget, clock.Now); rserr != nil {
+		if riskStorySvc, rserr := riskstoryuc.NewService(assetStore, shownFindings, attackPathStore, judgmentStore, detectionRecordStore, cfg.FleetCoverageFreshnessTarget, clock.Now); rserr != nil {
 			log.Error("risk story assembler init failed", "err", rserr)
 			os.Exit(1)
 		} else {
@@ -2999,14 +3063,9 @@ func main() {
 		}
 		router.SetIncidents(incidentSvc)
 		agentIncidentSvc = incidentSvc
-		incidentResponseCoordinator, ierr = responseuc.NewIncidentCoordinator(responseService, incidentSvc, clock)
+		incidentResponseCoordinator, responseRunner, ierr = responsecompose.NewRunner(responseService, incidentSvc, tenantLister, clock, log)
 		if ierr != nil {
-			log.Error("incident response coordinator init failed", "err", ierr)
-			os.Exit(1)
-		}
-		responseRunner, ierr = responseuc.NewReconciliationRunner(tenantLister, responseService, log, incidentResponseCoordinator)
-		if ierr != nil {
-			log.Error("response reconciliation runner incident-link init failed", "err", ierr)
+			log.Error("response reconciliation init failed", "err", ierr)
 			os.Exit(1)
 		}
 		triageSvc, terr := incidenttriage.NewService(incidentSvc, auditLog, func() time.Time { return clock.Now().UTC() })
@@ -3024,22 +3083,13 @@ func main() {
 		// Behavioral baseline (#594 D): learn each asset's normal running-process profile at report time and
 		// score the current profile read-only at risk-assessment time (the assembler's Behavior factor). It
 		// is the ONLY place a behavior anomaly becomes a risk factor, and stays a factor (never sets Risk).
-		baselineSvc, blErr := baselineuc.NewService(baselineStore, auditLog, func() time.Time { return clock.Now().UTC() }, baselineuc.DefaultPolicy())
-		if blErr != nil {
-			log.Error("behavioral baseline service init failed", "err", blErr)
-			os.Exit(1)
-		}
 		// Fold the host's recent per-class detection rate into the behavior baseline (#822): the detection
 		// ledger already stores each detection with its asset and telemetry class, so the network,
 		// privilege and file features the process snapshot cannot carry are read from it. Optional: a
 		// detection store that does not implement the reader (or none) leaves those features at 0.
-		var detRates behaviorbaseline.DetectionRates
-		if dr, ok := detectionRecordStore.(behaviorbaseline.DetectionRates); ok {
-			detRates = dr
-		}
-		behaviorSvc, bhErr := behaviorbaseline.NewService(baselineSvc, endpointProcessStore, detRates, func() time.Time { return clock.Now().UTC() }, 0)
+		behaviorSvc, bhErr := detectioncompose.Behavior(baselineStore, endpointProcessStore, detectionRecordStore, auditLog, clock)
 		if bhErr != nil {
-			log.Error("behavior-baseline producer init failed", "err", bhErr)
+			log.Error("behavioral baseline init failed", "err", bhErr)
 			os.Exit(1)
 		}
 		router.SetEndpointProcesses(endpointProcessStore) // #594 B5: running-process report/read + Exposure running-vs-installed
@@ -3107,41 +3157,12 @@ func main() {
 			// Exposure is the real X5 producer; Behavior/Coverage abstain honestly until their producers
 			// (baselineuc / coveragewindow) are wired — an abstaining factor contributes 0 and records its
 			// reason in the CoverageVector, never fabricating risk. incidentSvc satisfies the IncidentStore.
-			scorer, serr := riskassessment.NewScorer(riskassessment.DefaultPolicy())
-			if serr != nil {
-				log.Error("tri-score scorer init failed", "err", serr)
-				os.Exit(1)
-			}
-			// Exposure (X5, #634): the real producer over the SCA stores. When the component inventory
-			// exposes ListCurrentComponentsByEngagement, wire the RUNNING-vs-installed reader (B5): it marks
-			// which vulnerable components are actually running (endpointProcessStore) so exposure reflects
-			// runtime reachability, not just installed presence. Otherwise fall back to installed-only, which
-			// records that running-vs-installed precision is limited (an honest coverage note, never a Risk
-			// discount).
-			var exposureReader *exposurereader.Reader
-			var xrerr error
-			if componentLister, ok := vulnerabilityInventory.(exposurereader.ComponentLister); ok {
-				exposureReader, xrerr = exposurereader.NewReaderWithRuntime(businessAssetStore, repo, vulnerabilityOccurrences, vulnerabilityAssessments, endpointProcessStore, componentLister)
-				log.Info("exposure: running-vs-installed ENABLED (B5 process store + component inventory)")
-			} else {
-				exposureReader, xrerr = exposurereader.NewReader(businessAssetStore, repo, vulnerabilityOccurrences, vulnerabilityAssessments)
-			}
-			if xrerr != nil {
-				log.Error("exposure reader init failed", "err", xrerr)
-				os.Exit(1)
-			}
-			exposureSvc, xerr := exposureuc.NewService(exposureReader)
-			if xerr != nil {
-				log.Error("exposure service init failed", "err", xerr)
-				os.Exit(1)
-			}
-			assembler, aerr := riskscoreuc.NewService(
-				incidentSvc,
-				riskscorebridge.NewExposure(exposureSvc),
-				riskscorebridge.NewBehavior(behaviorSvc),
-				riskscorebridge.NewCoverage(coverageWindowStore),
-				scorer, auditLog, ids, func() time.Time { return clock.Now().UTC() },
-			)
+			assembler, aerr := detectioncompose.TriScore(detectioncompose.TriScoreDeps{
+				Incidents: incidentSvc, Behavior: behaviorSvc, Coverage: coverageWindowStore,
+				Memberships: businessAssetStore, Contexts: repo, Occurrences: vulnerabilityOccurrences,
+				Risk: vulnerabilityAssessments, Processes: endpointProcessStore, Components: vulnerabilityInventory,
+				Audit: auditLog, IDs: ids, Clock: clock, Log: log,
+			})
 			if aerr != nil {
 				log.Error("tri-score assembler init failed", "err", aerr)
 				os.Exit(1)
@@ -3154,24 +3175,18 @@ func main() {
 			// Correlation orchestration (#594 C2/C3): fold an engagement's sealed detections into incidents,
 			// and — when tri-score is enabled — auto-score each freshly created incident. This is the caller
 			// that turns detection ingest → incident → risk into a running pipeline.
-			var reassessor correlationuc.RiskReassessor
-			if triScore != nil {
-				reassessor = triScore
-			}
-			corr, cerr := correlationuc.NewService(detectionRecordStore, detectionProvenanceStore, endpointTimelineStore, correlationStateStore, incidentSvc, reassessor, correlation.Config{Window: cfg.FleetCorrelationWindow, AllowedLateness: cfg.FleetCorrelationAllowedLateness, MaxPerIncident: cfg.FleetCorrelationMaxPerIncident, PageSize: cfg.FleetCorrelationPageSize, MaxActiveSessions: cfg.FleetCorrelationMaxActiveSessions, MaxTimelineRefsPerDetection: cfg.FleetCorrelationMaxTimelineRefsPerDetection, MaxTimelineRefsPerPage: cfg.FleetCorrelationMaxTimelineRefsPerPage}, auditLog, func() time.Time { return clock.Now().UTC() })
+			corr, cerr := detectioncompose.NewCorrelator(cfg, detectioncompose.CorrelatorDeps{
+				Detections: detectionRecordStore, Provenance: detectionProvenanceStore, Timeline: endpointTimelineStore,
+				State: correlationStateStore, Incidents: incidentSvc, Reassessor: triScore,
+				Transactions: correlationTransactions, Audit: auditLog, Clock: clock, Log: log,
+			})
 			if cerr != nil {
 				log.Error("correlation service init failed", "err", cerr)
 				os.Exit(1)
 			}
-			if alertSvc != nil {
-				corr.SetNotifier(alertSvc)
-			}
-			if vulnerabilityTransactions != nil {
-				corr.SetTransactionRunner(vulnerabilityTransactions)
-			}
 			incidentCorrelator = corr
 			router.SetIncidentCorrelator(corr)
-			log.Warn("fleet correlation ENABLED (detections -> incidents on every sealed batch; auto-reassess=" + strconv.FormatBool(triScore != nil) + "; alerting=" + strconv.FormatBool(alertSvc != nil) + ") - POST /api/v1/fleet/engagements/{id}/correlate")
+			log.Warn("fleet correlation ENABLED (detections -> incidents on every sealed batch; auto-reassess=" + strconv.FormatBool(triScore != nil) + ") - POST /api/v1/fleet/engagements/{id}/correlate")
 		}
 	}
 
@@ -3321,6 +3336,11 @@ func main() {
 			if summaries, ok := findingRepo.(ports.FindingSummaryReader); ok {
 				hvSvc.SetFindingSummaries(summaries)
 			}
+			if toolExecution == config.ToolExecutionDispatchOnly || scaWorker != nil {
+				if reader, ok := scanJobStore.(ports.HostScanReader); ok {
+					hvSvc.SetQueuedScans(reader)
+				}
+			}
 			hiSvc.SetVulnerabilityRecorder(hvSvc)
 			router.SetHostVulnerabilities(hvSvc)
 			router.SetFleetHostInventory(hiSvc)
@@ -3396,6 +3416,8 @@ func main() {
 				log.Error("fleet key registration init failed", "err", kerr)
 				os.Exit(1)
 			}
+			// Operator list and revoke name an agent of the caller's tenant, or answer not-found (#1702).
+			keyRegSvc.SetAgentDirectory(fleetAgentStore)
 			router.SetFleetKeyRegistration(keyRegSvc)
 			router.SetFleetKeyAdmin(keyRegSvc)
 			log.Info("fleet signing-key registration ENABLED (proof-of-possession required; operator list/revoke)")
@@ -3409,56 +3431,40 @@ func main() {
 		// the first link, never a second); VerifyChainError translates evidence.Verify's Intact=false into an
 		// ErrChainBroken-wrapping error. Gated by its own flag; requires the A0.2 key registry above.
 		if cfg.FleetDetectionIngestEnabled {
-			sealOnce := func(ctx context.Context, engagementID shared.ID, kind, idempotencyKey string, content []byte, createdBy string) (shared.ID, error) {
-				ev, serr := evidenceService.SealOnce(ctx, engagementID, kind, idempotencyKey, content, createdBy)
-				if serr != nil {
-					return "", serr
-				}
-				return ev.ID, nil
-			}
-			verifyChain := func(ctx context.Context, engagementID shared.ID) error {
-				return evidenceService.VerifyChainError(ctx, engagementID)
-			}
-			chainBridge, cberr := detectledger.NewEvidenceChainBridge(sealOnce, verifyChain)
-			if cberr != nil {
-				log.Error("fleet detection ingest chain bridge init failed", "err", cberr)
+			tenantStore, ok := repo.(ports.DetectionReconciliationTenantStore)
+			if !ok {
+				log.Error("fleet detection ingest requires tenant enumeration for provenance reconciliation")
 				os.Exit(1)
 			}
-			// retention 0 = keep the projection forever; the evidence chain is always permanent regardless.
-			var derr error
-			detectSvc, derr = detectledger.NewServiceWithProvenance(detectionRecordStore, detectionProvenanceStore, observerAwareBindings, chainBridge, agentSigningKeyStore, auditLog, clock, ids, 0)
+			engagementTenants, ok := repo.(ports.EngagementTenantChecker)
+			if !ok {
+				log.Error("fleet detection ingest requires an engagement tenant check")
+				os.Exit(1)
+			}
+			// Correlate on ingest: the batch that seals new detections folds them into incidents at once.
+			// The control worker composes the same ledger when it owns the periodic repair (#1559).
+			var correlator detectioncompose.Correlator
+			if incidentCorrelator != nil {
+				correlator = incidentCorrelator
+			}
+			ledger, derr := detectioncompose.NewLedger(detectioncompose.LedgerDeps{
+				Records: detectionRecordStore, Provenance: detectionProvenanceStore, Telemetry: observerAwareBindings,
+				Evidence: evidenceService, Keys: agentSigningKeyStore, LegalHolds: legalHoldStore, Tenants: tenantStore, Engagements: engagementTenants,
+				Correlator: correlator, Audit: auditLog, Clock: clock, IDs: ids, Log: log,
+			})
 			if derr != nil {
 				log.Error("fleet detection ingest init failed", "err", derr)
 				os.Exit(1)
 			}
-			if incidentCorrelator != nil {
-				// Correlate on ingest: the batch that seals new detections folds them into incidents at once.
-				corr := incidentCorrelator
-				detectSvc.SetCorrelator(func(ctx context.Context, actor string, engagementID shared.ID) (detectledger.CorrelationProgress, error) {
-					res, err := corr.CorrelateEngagement(ctx, actor, engagementID)
-					return detectledger.CorrelationProgress{
-						Created: len(res.Created),
-						Phase:   string(res.Phase),
-						HasMore: res.HasMore,
-					}, err
-				})
-			}
+			detectSvc, detectionRunner = ledger.Service, ledger.Runner
 			router.SetFleetDetectionIngest(detectSvc)
-			if telemetrySvc != nil {
-				telemetrySvc.SetDetectionReconciler(detectSvc)
-			}
 			// Data governance (#635): legal hold, subject-access export and on-demand erasure over the
 			// detection projection this ledger owns. All three existed down to the migration and the
 			// dashboard tab, and no composition root ever built them, so the Data Governance tab could
 			// only report the feature as switched off. They ride the detection ledger because that is
 			// the data they govern.
-			legalHoldSvc, lherr := legalholduc.NewService(legalHoldStore, auditLog, clock.Now)
-			if lherr != nil {
-				log.Error("legal-hold service init failed", "err", lherr)
-				os.Exit(1)
-			}
 			// Retention expiry and erasure both consult the hold before deleting, fail-closed.
-			detectSvc.SetLegalHoldChecker(legalHoldSvc)
+			legalHoldSvc := ledger.LegalHolds
 			router.SetLegalHolds(legalHoldSvc)
 			router.SetDataPurge(detectSvc)
 			privacyExportSvc, peerr := privacyexport.NewService(detectionRecordStore, legalHoldSvc, auditLog, clock.Now)
@@ -3468,23 +3474,16 @@ func main() {
 			}
 			router.SetPrivacyExport(privacyExportSvc)
 			log.Info("data governance ENABLED (legal hold, subject-access export, on-demand erasure)")
-
-			tenantStore, ok := repo.(ports.DetectionReconciliationTenantStore)
-			if !ok {
-				log.Error("fleet detection ingest requires tenant enumeration for provenance reconciliation")
-				os.Exit(1)
-			}
-			detectionRunner, derr = detectledger.NewReconciliationRunner(tenantStore, detectSvc, log)
-			if derr != nil {
-				log.Error("fleet detection reconciliation init failed", "err", derr)
-				os.Exit(1)
-			}
 			if cfg.DBDSN != "" {
 				log.Info("fleet detection ingest ENABLED (durable; server-side identity/key/content verification, sealed once into the evidence chain)")
 			} else {
 				log.Warn("fleet detection ingest ENABLED but NOT DURABLE - detection ledger + evidence chain live in memory and are lost on restart; configure SYNAPSE_DB_DSN")
 			}
 		}
+	}
+	reachabilityLock := reconRunLock
+	if reachabilityLock == nil {
+		reachabilityLock = memory.NewRunLock()
 	}
 	// deterministic Tier-2 reachability proof in the scan pipeline (opt-in). It mints reachability
 	// judgments, so it requires the judgment lifecycle. The govulncheck builder shares the SCA sandbox when
@@ -3537,7 +3536,12 @@ func main() {
 		// per-subject verdicts from the cached graph), so it is always safe to enable.
 		coord = coord.WithCache(reachproof.NewInMemoryCache(), reachcache.NewTreeFingerprinter(),
 			"callgraph/"+cfg.ReachabilityBuilder+"/v1", "reach-coverage/v1")
-		scaService.SetReachability(coord)
+		goRecorder, gerr := reachproof.NewGoRecorder(coord.WithObservationLock(reachabilityLock))
+		if gerr != nil {
+			log.Error("go reachability recorder init failed", "err", gerr)
+			os.Exit(1)
+		}
+		scaService.SetReachability(goRecorder)
 		log.Info("Tier-2 reachability proof ENABLED (deterministic overrides LLM Tier-1.5)", "builder", cfg.ReachabilityBuilder)
 	}
 
@@ -3554,6 +3558,12 @@ func main() {
 		scaService.SetJVMReachabilityRecorder(jvmCoord)
 		log.Info("JVM class-reachability judgments ENABLED (Tier-1.5, deprioritize-only)")
 	}
+
+	// The import provers below see only first-party source. A package that another package depends on can run without
+	// an import there, so they give no not-reachable verdict for it.
+	scaService.SetPackageDependents(lockdeps.Reader{})
+	// Nor does a package that a container command, a script or a setting names.
+	scaService.SetPackageMentions(pkgmentions.New(), packagenames.Other)
 
 	// Deterministic Tier-1 Python import-reachability, opt-in. A SOURCE-ONLY scanner (no compile/execute, so
 	// in-process like the lockfile parsers) determines which declared PyPI packages first-party code imports;
@@ -3572,7 +3582,7 @@ func main() {
 			log.Error("python reachability coordinator init failed", "err", cerr)
 			os.Exit(1)
 		}
-		scaService.SetPyReachability(pyCoord)
+		scaService.SetPyReachability(pyCoord.WithObservationLock(reachabilityLock))
 		log.Info("Tier-1 Python import-reachability ENABLED (source-only dead-dependency detection → OpenVEX not_affected; best-effort)")
 
 		// Tier-2 rides on Tier-1: incomplete parsing/resolution mints nothing and leaves the package-level
@@ -3590,7 +3600,7 @@ func main() {
 				log.Error("python tier-2 reachability init failed", "err", terr)
 				os.Exit(1)
 			}
-			scaService.SetPySymbolReachability(pyTier2)
+			scaService.SetPySymbolReachability(pyTier2.WithObservationLock(reachabilityLock))
 			log.Info("Python TIER-2 semantic reachability ENABLED (affected-symbol call paths; incomplete negatives leave Tier-1 standing)")
 		}
 	} else if cfg.PySemanticReachabilityEnabled {
@@ -3601,16 +3611,21 @@ func main() {
 	// path (the scanner only lexes text, so it needs no sandbox), and it answers only for DIRECT
 	// dependencies: a first-party import graph cannot prove a TRANSITIVE package unused, because that
 	// package is loaded by its parent. Requires the judgment lifecycle. Composition-root only.
+	if cfg.JSReachabilityEnabled && judgmentSvc == nil {
+		// The switch defaults on, so an unset SYNAPSE_JSREACH_ENABLED with judgments off is skipped
+		// below rather than refused; the catalog must not call the skipped recorder ready.
+		observeCapability("js_reachability", capabilitiesuc.ReadinessUnavailable, "Skipped at startup: it mints judgments and the judgment lifecycle is off.")
+	}
 	if cfg.JSReachabilityEnabled && requireJudgmentsOrSkip(log, judgmentSvc != nil, "SYNAPSE_JSREACH_ENABLED", "javascript reachability") {
 		// One scanner and one resolver serve both tiers: they are stateless, and a second pair would
 		// mean a second full lex of the source tree per scan.
-		jsScanner, jsResolver := jsimports.New(), jsresolve.NewResolver()
+		jsScanner, jsResolver := jsimports.NewWithPackageMentions(), jsresolve.NewResolver()
 		jsRecorder, jerr := jsreach.NewRecorder(jsScanner, jsResolver, judgmentSvc, auditLog, clock)
 		if jerr != nil {
 			log.Error("javascript reachability recorder init failed", "err", jerr)
 			os.Exit(1)
 		}
-		scaService.SetJSReachability(jsRecorder)
+		scaService.SetJSReachability(jsRecorder.WithObservationLock(reachabilityLock))
 		log.Info("Tier-1 JavaScript import-reachability ENABLED (source-only, direct dependencies only → OpenVEX not_affected; best-effort)")
 
 		// Tier-2 rides on Tier-1. It runs by default in RAISE-ONLY mode: it mints only reachable
@@ -3624,6 +3639,7 @@ func main() {
 			log.Error("javascript tier-2 reachability init failed", "err", serr)
 			os.Exit(1)
 		}
+		jsSymbolRecorder.WithObservationLock(reachabilityLock)
 		if cfg.JSSymbolReachabilityEnabled {
 			scaService.SetJSSymbolReachability(jsSymbolRecorder)
 			log.Info("javascript TIER-2 affected-export reachability ENABLED (suppressing: a binding that escapes observation yields no conclusion, never not-reachable)")
@@ -3638,7 +3654,7 @@ func main() {
 		// (JS default per #1058): it only ADDS a reached-export judgment and never a not-reachable one, so a
 		// proven call path is sound without the resolver's Complete flag, and it can never suppress a finding.
 		// It reads the same synapse-ast facts the JS taint engine uses (sandboxed when configured) and
-		// composes alongside the lexical recorders through the multi-recorder pass.
+		// runs alongside the lexical recorders in the scan pipeline.
 		jsFactsProvider := asttool.New(cfg.ASTBin)
 		if scaSandbox != nil {
 			jsFactsProvider = jsFactsProvider.WithRunner(scaSandbox)
@@ -3650,8 +3666,9 @@ func main() {
 			log.Error("javascript interprocedural reachability init failed", "err", ierr)
 			os.Exit(1)
 		}
+		jsInterproc.WithObservationLock(reachabilityLock)
 		jsInterproc.WithSuppression(cfg.JSInterprocSuppressionEnabled)
-		scaService.AddReachabilityRecorder(jsInterproc)
+		scaService.SetJSCallgraphReachability(jsInterproc)
 		if cfg.JSInterprocSuppressionEnabled {
 			log.Info("javascript INTERPROCEDURAL tier-2 reachability ENABLED with SUPPRESSION (a proven-unreached affected export on a COMPLETE call graph becomes not_affected; positives still raise-only-safe)")
 		} else {
@@ -3696,7 +3713,7 @@ func main() {
 			log.Error(lang.label+" coordinator init failed", "err", cerr)
 			os.Exit(1)
 		}
-		scaService.SetSourceReachability(lang.purlType, coord)
+		scaService.SetSourceReachability(lang.purlType, coord.WithObservationLock(reachabilityLock))
 		log.Info("Tier-1 " + lang.label + " ENABLED (source-only dead-dependency detection → OpenVEX not_affected; best-effort)")
 	}
 
@@ -3752,6 +3769,7 @@ func main() {
 			log.Error("symbol reachability coordinator init failed", "purl", lang.purlType, "err", cerr)
 			os.Exit(1)
 		}
+		coord.WithObservationLock(reachabilityLock)
 		scaService.SetSourceSymbolReachability(lang.purlType, coord.WithRaiseOnly())
 		log.Info("Tier-2 affected-symbol reachability ENABLED (raise-only)", "ecosystem", lang.purlType)
 	}
@@ -3787,7 +3805,7 @@ func main() {
 			log.Error("dotnet reachability coordinator init failed", "err", cerr)
 			os.Exit(1)
 		}
-		scaService.SetSourceReachability("nuget", coord.WithSkipUnresolvedSubjects())
+		scaService.SetSourceReachability("nuget", coord.WithObservationLock(reachabilityLock))
 		log.Info("Tier-1 build-aware dotnet reachability ENABLED (assembly-metadata dead-dependency detection → OpenVEX not_affected; fails closed to unknown)")
 	}
 
@@ -3797,6 +3815,7 @@ func main() {
 	// Composition-root only (the taintscan arch tripwire keeps it off the agent surface). Requires the
 	// sandbox: synapse-callgraph compiles the GENERAL target source, so there is NO safe unsandboxed dev
 	// fallback (contrast govulncheck's vuln-scan) – refuse rather than build untrusted code on the host.
+	scacompose.RecordSemanticSelection(scaService, cfg)
 	if cfg.TaintEnabled {
 		if judgmentSvc == nil {
 			log.Error("SYNAPSE_TAINT_ENABLED requires SYNAPSE_JUDGMENTS_ENABLED (taint mints judgments)")
@@ -3888,21 +3907,58 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if developmentTicketRunner != nil {
-		go developmentTicketRunner.Run(ctx)
+	if telemetrySvc != nil && detectSvc != nil {
+		telemetrySvc.SetDetectionReconciler(ctx, detectSvc)
 	}
-	startIdentityMaintenance(ctx, cfg, databasePool, notificationSender, clock, ids, log)
+	if developmentTicketRunner != nil {
+		// topology: id=loop:ticket-runner-dev
+		go developmentTicketRunner.Run(ctx)
+		observeCapability("ticketing", capabilitiesuc.ReadinessAvailable, "The development ticket runner is wired in this API process.")
+	}
+	// The API stops owning global periodic work once SYNAPSE_SINGLETON_OWNER=control moves it to the control
+	// worker's leader (#1559 section 4); barriers and per-replica loops stay here either way.
+	apiLoops := apiSingletonLoops(cfg)
+	// Under legacy every loop that apiLoops grants, and the elector, run only while no control worker holds
+	// the control owner's lease, so a rollback to legacy never keeps them running beside a control leader.
+	ownerGate, ownerGateErr := newOwnerGate(ctx, cfg, leaderStore, clock, log)
+	if ownerGateErr != nil {
+		log.Error("singleton owner gate configuration invalid", "err", ownerGateErr)
+		os.Exit(1)
+	}
+	if databasePool != nil {
+		identityMaintenance, identityErr := identitycompose.New(cfg, databasePool, notificationSender, clock, ids, log)
+		if identityErr != nil {
+			log.Error("identity maintenance initialization failed", "err", identityErr)
+		} else {
+			// topology: id=loop:identity-heartbeat
+			go identityMaintenance.HeartbeatTask()(ctx)
+			if apiLoops["loop:identity-maintenance"] {
+				// topology: id=loop:identity-maintenance
+				go ownerGate.then(identityMaintenance.CleanupTask())(ctx)
+			}
+			if apiLoops["loop:identity-alert-delivery"] {
+				if alerts := identityMaintenance.AlertTask(); alerts != nil {
+					// topology: id=loop:identity-alert-delivery
+					go ownerGate.then(alerts)(ctx)
+				}
+			}
+		}
+	}
 	if promotionRunner != nil {
 		startupTimeout := cfg.PromotionReconcileInterval
 		if startupTimeout <= 0 {
 			startupTimeout = time.Minute
 		}
 		startupCtx, cancelPromotionStartup := context.WithTimeout(ctx, startupTimeout)
+		// topology: id=barrier:promotion-reconcile
 		if err := promotionRunner.RunOnce(startupCtx); err != nil && startupCtx.Err() == nil {
 			log.Warn("promotion reconciliation startup run failed", "err", err)
 		}
 		cancelPromotionStartup()
-		go promotionRunner.RunPeriodic(ctx, cfg.PromotionReconcileInterval)
+		if apiLoops["loop:promotion-reconcile"] {
+			// topology: id=loop:promotion-reconcile
+			go ownerGate.then(func(ctx context.Context) { promotionRunner.RunPeriodic(ctx, cfg.PromotionReconcileInterval) })(ctx)
+		}
 	}
 	if detectionRunner != nil {
 		startupTimeout := cfg.FleetDetectionReconcileInterval
@@ -3910,24 +3966,33 @@ func main() {
 			startupTimeout = time.Minute
 		}
 		startupCtx, cancelDetectionStartup := context.WithTimeout(ctx, startupTimeout)
+		// topology: id=barrier:detection-reconcile
 		if err := detectionRunner.RunOnce(startupCtx); err != nil && startupCtx.Err() == nil {
 			log.Warn("detection reconciliation startup run failed", "err", err)
 		}
 		cancelDetectionStartup()
-		go detectionRunner.RunPeriodic(ctx, cfg.FleetDetectionReconcileInterval)
+		if apiLoops["loop:detection-reconcile"] {
+			// topology: id=loop:detection-reconcile
+			go ownerGate.then(func(ctx context.Context) { detectionRunner.RunPeriodic(ctx, cfg.FleetDetectionReconcileInterval) })(ctx)
+		}
 	}
 	if fleetAuditRunner != nil {
 		// Startup recovery first: intentions committed before the last shutdown must reach the audit
 		// chain before this process starts admitting new fleet state.
 		startupCtx, cancelFleetAuditStartup := context.WithTimeout(ctx, fleetaudit.DefaultInterval)
+		// topology: id=barrier:fleet-audit-reconcile
 		if err := fleetAuditRunner.RunOnce(startupCtx); err != nil && startupCtx.Err() == nil {
 			log.Warn("fleet audit reconciliation startup run failed", "err", err)
 		}
 		cancelFleetAuditStartup()
-		go fleetAuditRunner.RunPeriodic(ctx, fleetaudit.DefaultInterval)
+		if apiLoops["loop:fleet-audit-reconcile"] {
+			// topology: id=loop:fleet-audit-reconcile
+			go ownerGate.then(func(ctx context.Context) { fleetAuditRunner.RunPeriodic(ctx, fleetaudit.DefaultInterval) })(ctx)
+		}
 	}
 	if responseRunner != nil {
 		startupCtx, cancelResponseStartup := context.WithTimeout(ctx, responseuc.DefaultReconciliationInterval)
+		// topology: id=barrier:response-reconcile
 		startupErr := responseRunner.RunOnce(startupCtx)
 		if startupErr == nil {
 			startupErr = startupCtx.Err()
@@ -3940,9 +4005,15 @@ func main() {
 			}
 			log.Warn("response reconciliation startup run failed", "err", startupErr)
 		}
-		go responseRunner.RunPeriodic(ctx, responseuc.DefaultReconciliationInterval)
+		if apiLoops["loop:response-reconcile"] {
+			// topology: id=loop:response-reconcile
+			go ownerGate.then(func(ctx context.Context) { responseRunner.RunPeriodic(ctx, responseuc.DefaultReconciliationInterval) })(ctx)
+		}
 	}
-	go approvalSvc.RunSweeper(ctx, cfg.ApprovalSweepInterval) // fail-closed HITL approval timeouts for agent + DAST
+	if apiLoops["loop:approval-sweeper"] {
+		// topology: id=loop:approval-sweeper
+		go ownerGate.then(func(ctx context.Context) { approvalSvc.RunSweeper(ctx, cfg.ApprovalSweepInterval) })(ctx) // fail-closed HITL approval timeouts for agent + DAST
+	}
 
 	// AI agent orchestration. Off unless SYNAPSE_AGENT_ENABLED.
 	if cfg.AgentEnabled {
@@ -3959,7 +4030,7 @@ func main() {
 		for _, t := range recontools.Registry() {
 			reconToolList = append(reconToolList, t)
 		}
-		agentCatalog, cerr := agenttools.New(findingRepo, evidenceStore, reconToolList, auditLog, clock, ids)
+		agentCatalog, cerr := agenttools.New(shownFindings, evidenceStore, reconToolList, auditLog, clock, ids)
 		if cerr != nil {
 			log.Error("agent catalog init failed", "err", cerr)
 			os.Exit(1)
@@ -4034,6 +4105,7 @@ func main() {
 	}
 
 	if scaWorker != nil {
+		// topology: id=consumer:sca-inline
 		go func() { _ = scaWorker.Run(ctx) }() // in-process SCA worker; drains on shutdown
 	}
 	// Stale-scan sweeper: reclaim scan jobs a crash left `running` with no live owner
@@ -4041,10 +4113,12 @@ func main() {
 	//
 	// It runs on every Postgres deployment, not only the ones that wire a worker. One
 	// stranded row blocks the engagement permanently: scan_jobs_one_running_per_engagement
-	// rejects the next scan with a conflict, and the API is the only process that runs
-	// when synapse-worker is not deployed.
-	if reconRunLock != nil {
-		go func() {
+	// rejects the next scan with a conflict, and under SYNAPSE_SINGLETON_OWNER=legacy the API
+	// is the only process that runs when synapse-worker is not deployed. Under control the
+	// control worker's leader sweeps instead. Both sweepers share one gate.
+	if reconRunLock != nil && apiLoops["loop:sca-stale-scan-sweeper"] {
+		// topology: id=loop:sca-stale-scan-sweeper
+		go ownerGate.then(func(ctx context.Context) {
 			staleFor := cfg.ScanTimeout + 5*time.Minute
 			t := time.NewTicker(5 * time.Minute)
 			defer t.Stop()
@@ -4060,10 +4134,11 @@ func main() {
 				case <-t.C:
 				}
 			}
-		}()
+		})(ctx)
 		// Same reclaim for recon: without it a run the API was executing when it restarted
 		// stays `running` in the dashboard forever.
-		go func() {
+		// topology: id=loop:recon-stale-run-sweeper
+		go ownerGate.then(func(ctx context.Context) {
 			staleFor := cfg.ReconTimeout + 5*time.Minute
 			t := time.NewTicker(5 * time.Minute)
 			defer t.Stop()
@@ -4079,9 +4154,10 @@ func main() {
 				case <-t.C:
 				}
 			}
-		}()
+		})(ctx)
 	}
 	if vulnerabilityWorker != nil {
+		// topology: id=consumer:vulnerability-inline
 		go func() { _ = vulnerabilityWorker.Run(ctx) }()
 	}
 
@@ -4089,14 +4165,33 @@ func main() {
 	if cfg.LeaderElectionEnabled && leaderStore == nil {
 		log.Warn("leader election enabled but ignored: it requires Postgres (a single in-memory process is trivially the leader)")
 	}
-	if cfg.LeaderElectionEnabled && leaderStore != nil {
+	// Under control ownership the obligations above run only while a control worker leads its lease, so the
+	// API watches that lease and says so loudly when nobody holds it.
+	if apiLoops["loop:control-owner-watch"] && leaderStore != nil {
+		if reader, ok := leaderStore.(ports.LeaderLeaseReader); ok {
+			resource := cfg.ControlMaintenanceResource()
+			// topology: id=loop:control-owner-watch
+			go leaderuc.WatchLease(ctx, reader, clock, resource, 2*cfg.LeaderTerm, cfg.LeaderTerm, 10*time.Minute, func(held bool) {
+				if held {
+					log.Info("control worker holds the singleton lease", "resource", resource)
+					return
+				}
+				log.Error("no control worker holds the singleton lease; approval timeouts, stale-work reclaim, identity cleanup and fleet audit delivery are not running",
+					"resource", resource, "owner", cfg.SingletonOwner)
+			})
+		}
+	}
+	// The API's elector only gates its vulnerability scheduler; under control ownership that scheduler runs
+	// in the control worker, so the API campaigns for nothing.
+	if cfg.LeaderElectionEnabled && leaderStore != nil && apiLoops["lease:api-elector"] {
 		elector, eerr := leaderuc.NewElector(leaderStore, auditLog, clock, cfg.LeaderResource, ids.NewID().String(), cfg.LeaderTerm, cfg.LeaderRenew)
 		if eerr != nil {
 			log.Error("leader election enabled but misconfigured (require 0 < renew < term/2)", "err", eerr)
 			os.Exit(1)
 		}
 		vulnerabilityLeadership = elector
-		go elector.Run(ctx)
+		// topology: id=lease:api-elector
+		go ownerGate.then(elector.Run)(ctx)
 		log.Info("leader election ENABLED", "resource", cfg.LeaderResource, "term", cfg.LeaderTerm, "renew", cfg.LeaderRenew)
 	}
 	if cfg.VulnerabilitySchedulerEnabled && leaderStore != nil && !cfg.LeaderElectionEnabled {
@@ -4127,6 +4222,7 @@ func main() {
 		}
 		scheduler.SetLogger(log)
 		scheduler.SetRuntimeRecovery(vulnerabilityRuntime)
+		// topology: id=loop:vulnerability-scheduler
 		go scheduler.Run(ctx)
 		log.Info("vulnerability scheduler ENABLED",
 			"poll", cfg.VulnerabilitySchedulerPollInterval,
@@ -4136,6 +4232,60 @@ func main() {
 			"recovery_limit", cfg.VulnerabilitySchedulerRecovery,
 		)
 	}
+
+	// One bounded check per analysis helper at startup, never per request. A dispatch-only API runs no helper,
+	// so it leaves them unknown.
+	if toolExecution != config.ToolExecutionDispatchOnly {
+		for _, helper := range scacompose.CheckHelpers(ctx, cfg, scaSandbox) {
+			observeCapability(helper.Key, helper.State, helper.Reason)
+		}
+	}
+
+	// Optional-subsystem catalog for GET /api/v1/capabilities: every field is one resolved
+	// SYNAPSE_* switch, so a client can tell a disabled subsystem from a broken one.
+	capabilitySvc, err := capabilitiesuc.NewService(capabilitiesuc.Flags{
+		Fleet:                cfg.FleetEnabled,
+		FleetAssets:          cfg.FleetAssetsEnabled,
+		FleetHostIngest:      cfg.FleetHostIngestEnabled,
+		FleetClusterIngest:   cfg.FleetClusterIngestEnabled,
+		FleetTelemetryIngest: cfg.FleetTelemetryIngestEnabled,
+		FleetDetectionIngest: cfg.FleetDetectionIngestEnabled,
+		CSPM:                 cfg.CSPMEnabled,
+		Agent:                cfg.AgentEnabled,
+		FPTriage:             cfg.FPTriageEnabled,
+		SLA:                  cfg.SLAEnabled,
+		Judgments:            cfg.JudgmentsEnabled,
+		Sandbox:              cfg.SandboxEnabled,
+		WriteupDrafts:        cfg.WriteupDraftsEnabled,
+		Taint:                cfg.TaintEnabled,
+		JSReachability:       cfg.JSReachabilityEnabled,
+		SingleTenant:         cfg.SingleTenant,
+		OIDC:                 cfg.OIDCEnabled,
+		Ownership:            cfg.OwnershipMode != "off" && databasePool != nil,
+		InboundWebhooks:      cfg.InboundWebhooksEnabled,
+		Notifications:        cfg.NotificationEnabled,
+		Ticketing:            cfg.TicketingEnabled,
+		Misconfig:            cfg.MisconfigEnabled,
+		ASTHelper:            scacompose.UsesASTHelper(cfg),
+		// Document publishing has no feature switch. Its routes are wired above only after a
+		// durable PostgreSQL pool exists and all constructors succeed, so advertise the same
+		// composition condition rather than telling operators to set a nonexistent boolean.
+		DocumentPublishing: databasePool != nil,
+		// Read from the driver registry, so a newly registered driver is advertised without a
+		// catalog edit; the kill switch then removes the types the operator turned off.
+		NotificationChannelTypes:      channelTypeNames(notificationSender.ChannelTypes()),
+		NotificationProvidersDisabled: cfg.NotificationProvidersDisabled,
+		// Built after every subsystem is wired, so the observations recorded while wiring are
+		// complete. Routes are materialized only below, so nothing reads the catalog earlier.
+		Observations: capabilityObservations,
+		Clock:        clock,
+		DAST:         &dastWiring,
+	})
+	if err != nil {
+		log.Error("capability catalog init failed", "err", err)
+		os.Exit(1)
+	}
+	router.SetCapabilities(capabilitySvc)
 
 	var metricsHandler http.Handler
 	if metrics != nil {
@@ -4258,4 +4408,42 @@ func channelTypeNames[T ~string](types []T) []string {
 		out[i] = string(channelType)
 	}
 	return out
+}
+
+// enableAtomicSCACompletion gives the API's in-process SCA worker the same atomic completion the worker
+// binary uses (#1559 section 2): a claimed scan refuses to complete through separate writes.
+func enableAtomicSCACompletion(svc *scauc.Service, pool *pgxpool.Pool, queue ports.JobQueue, log *slog.Logger) {
+	completer, ok := queue.(ports.LeasedJobCompleter)
+	if pool == nil || !ok {
+		log.Error("in-process SCA worker needs a PostgreSQL queue that supports leased completion")
+		os.Exit(1)
+	}
+	svc.SetAtomicCompletion(postgres.NewTenantTransactionRunner(pool), completer)
+}
+
+// apiSingletonLoops lists, by their row in docs/guide/background-ownership.md, the global periodic loops
+// this API runs under cfg's SYNAPSE_SINGLETON_OWNER. Under control the control worker's leader runs the
+// moved ones and the API watches that worker's lease instead. The promotion, detection and response startup
+// barriers stay here under both owners, and the response barrier still fails closed with live execution on.
+//
+// Response reconciliation is a deliberate exception. With SYNAPSE_RESPONSE_EXECUTION_ENABLED on, this API
+// keeps its periodic loop under control too: it holds the live executor posture, which the control worker
+// cannot see, and the worker reconciles only the attempts its own executor journaled. The two runs overlap
+// safely, as N API replicas always did: attempt claims are compare-and-set, Halt is monotonic, and audit
+// delivery is RecordOnce. Follow-up (#1559): publish the executor posture so control can own the loop alone.
+func apiSingletonLoops(cfg config.Config) map[string]bool {
+	owns := cfg.SingletonOwner != config.SingletonOwnerControl
+	return map[string]bool{
+		"loop:identity-maintenance":    owns,
+		"loop:identity-alert-delivery": owns,
+		"loop:fleet-audit-reconcile":   owns,
+		"loop:approval-sweeper":        owns,
+		"loop:sca-stale-scan-sweeper":  owns,
+		"loop:recon-stale-run-sweeper": owns,
+		"lease:api-elector":            owns,
+		"loop:control-owner-watch":     !owns,
+		"loop:promotion-reconcile":     owns,
+		"loop:detection-reconcile":     owns,
+		"loop:response-reconcile":      owns || cfg.ResponseExecutionEnabled,
+	}
 }

@@ -15,8 +15,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,10 +29,12 @@ import (
 
 	"github.com/KKloudTarus/synapse-ce/internal/composition/exportcompose"
 	"github.com/KKloudTarus/synapse-ce/internal/composition/scacompose"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/advisory"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/agent"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/engagement"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/finding"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/measure"
+	"github.com/KKloudTarus/synapse-ce/internal/domain/projectanalysis"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/qualitygate"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/rating"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/sbom"
@@ -57,7 +61,6 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/githistory"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/gomodgraph"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/gradleresolve"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/grype"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/ignorefile"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/jarchecksum"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/jarhash"
@@ -76,7 +79,6 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/npmresolve"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/nvd"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/ospkg"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/osv"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/ownadvisory"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/ownsbom"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/qualityprofile"
@@ -93,6 +95,7 @@ import (
 	exportuc "github.com/KKloudTarus/synapse-ce/internal/usecase/export"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/fptriage"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/report/narrative"
 	scauc "github.com/KKloudTarus/synapse-ce/internal/usecase/sca"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/slauc"
 	"gopkg.in/yaml.v3"
@@ -104,9 +107,9 @@ func main() {
 	}
 	// --help anywhere prints the usage and exits 0. Without this, `synapse-cli scan --help` took --help as
 	// the path to scan and failed with a confusing lstat error, and there was no way to ask the binary what
-	// flags it supports.
-	for _, arg := range os.Args[1:] {
-		if arg == "--help" || arg == "-h" || arg == "help" {
+	// flags it supports. The bare help command is only special in command position.
+	for i, arg := range os.Args[1:] {
+		if arg == "--help" || arg == "-h" || (i == 0 && arg == "help") {
 			usageTo(os.Stdout)
 			os.Exit(0)
 		}
@@ -114,100 +117,87 @@ func main() {
 	switch os.Args[1] {
 	case "doctor":
 		if err := runDoctor(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "scan":
 		runScan()
 	case "publish-source":
 		if err := runPublishSource(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	// validate-sarif is named for what it does: it reports what the server would accept or refuse and
 	// writes nothing. `import-sarif` is kept as an alias so an existing invocation still works, but it
 	// prints the same "persisted: false" contract rather than implying an ingest happened.
 	case "validate-sarif", "import-sarif":
 		if err := validateSARIF(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "sync-advisories":
 		if len(os.Args) < 3 {
 			usage() // missing <dir> exits 2, consistent with scan's missing-path
 		}
 		if err := syncAdvisories(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "build-cvss-db":
 		if len(os.Args) < 4 {
 			usage() // need <out> + at least one NVD json input
 		}
 		if err := runBuildCVSSDB(os.Args[2], os.Args[3:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "inventory":
 		if len(os.Args) < 3 {
 			usage() // missing <dir> exits 2
 		}
 		if err := runInventory(os.Args[2]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "metrics":
 		if len(os.Args) < 3 {
 			usage()
 		}
 		if err := runMetrics(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "duplication":
 		if len(os.Args) < 3 {
 			usage()
 		}
 		if err := runDuplication(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "quality":
 		if len(os.Args) < 3 {
 			usage()
 		}
 		if err := runQuality(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "rating":
 		if len(os.Args) < 3 {
 			usage()
 		}
 		if err := runRating(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "gate":
 		if len(os.Args) < 3 {
 			usage()
 		}
 		if err := runGate(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "rulepack":
 		if err := runRulePack(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	case "coverage":
 		if len(os.Args) < 3 {
 			usage()
 		}
 		if err := runCoverage(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-			os.Exit(1)
+			fail(err)
 		}
 	default:
 		usage()
@@ -226,10 +216,10 @@ func runDoctor(args []string) error {
 			jsonOut = true
 		default:
 			if strings.HasPrefix(args[i], "-") {
-				return fmt.Errorf("unknown doctor option %q", args[i])
+				return usageFailed("unknown doctor option %q", args[i])
 			}
 			if pathSet {
-				return fmt.Errorf("doctor accepts at most one path")
+				return usageFailed("doctor accepts at most one path")
 			}
 			dir = args[i]
 			pathSet = true
@@ -265,6 +255,9 @@ func printDoctorReport(rep doctor.Report) {
 		where := printable(t.Detail)
 		if t.Path != "" {
 			where = printable(t.Path)
+			if t.Detail != "" {
+				where += " - " + printable(t.Detail)
+			}
 		}
 		if where != "" {
 			fmt.Printf("    %-12s %-7s %s%s\n", printable(t.Name), state, where, version)
@@ -297,6 +290,20 @@ func printDoctorReport(rep doctor.Report) {
 	if rep.Inventory.Truncated {
 		fmt.Println("    inventory truncated at the traversal limit")
 	}
+	if total := rep.Inventory.UnreadableTotal; total > 0 {
+		suffix := "s"
+		if total == 1 {
+			suffix = ""
+		}
+		fmt.Printf("    %d unreadable path%s:", total, suffix)
+		for _, p := range rep.Inventory.Unreadable {
+			fmt.Printf(" %s", printable(p))
+		}
+		if more := total - len(rep.Inventory.Unreadable); more > 0 {
+			fmt.Printf(" ... %d more", more)
+		}
+		fmt.Println()
+	}
 	fmt.Println("  readiness:")
 	for _, d := range rep.Dimensions {
 		fmt.Printf("    %-13s %-11s %s\n", printable(d.Dimension), d.Status, printable(d.Reason))
@@ -306,9 +313,10 @@ func printDoctorReport(rep doctor.Report) {
 	}
 }
 
+// printable drops the characters with which text from outside could start a new line or change how one looks.
 func printable(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return -1
 		}
 		return r
@@ -337,19 +345,33 @@ func runBuildCVSSDB(out string, inputs []string) error {
 	if err != nil {
 		return fmt.Errorf("create %s: %w", out, err)
 	}
-	defer func() { _ = f.Close() }()
-	var w io.Writer = f
-	if strings.HasSuffix(strings.ToLower(out), ".gz") {
-		gz := gzip.NewWriter(f)
-		defer func() { _ = gz.Close() }()
-		w = gz
-	}
-	n, err := nvd.BuildDB(paths, w)
+	n, err := writeCVSSDB(paths, f, strings.HasSuffix(strings.ToLower(out), ".gz"))
 	if err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "synapse-cli: built CVSS DB %s – %d CVE entries from %d file(s)\n", out, n, len(paths))
 	return nil
+}
+
+// writeCVSSDB writes the database and closes destination, returning the first error.
+func writeCVSSDB(paths []string, destination io.WriteCloser, compressed bool) (n int, err error) {
+	defer func() {
+		if closeErr := destination.Close(); err == nil && closeErr != nil {
+			err = fmt.Errorf("close CVSS database: %w", closeErr)
+		}
+	}()
+	if !compressed {
+		return nvd.BuildDB(paths, destination)
+	}
+	gz := gzip.NewWriter(destination)
+	n, err = nvd.BuildDB(paths, gz)
+	if err != nil {
+		return n, err
+	}
+	if err := gz.Close(); err != nil {
+		return n, fmt.Errorf("finish gzip CVSS database: %w", err)
+	}
+	return n, nil
 }
 
 func runInventory(dir string) error {
@@ -395,19 +417,19 @@ func runMetrics(args []string) error {
 		case args[i] == "--fail-on-complexity" && i+1 < len(args):
 			n, err := strconv.Atoi(args[i+1])
 			if err != nil || n < 1 {
-				return fmt.Errorf("--fail-on-complexity wants a positive integer, got %q", args[i+1])
+				return usageFailed("--fail-on-complexity wants a positive integer, got %q", args[i+1])
 			}
 			failOn = n
 			i++
 		case args[i] == "--top" && i+1 < len(args):
 			n, err := strconv.Atoi(args[i+1])
 			if err != nil || n < 0 {
-				return fmt.Errorf("--top wants a non-negative integer, got %q", args[i+1])
+				return usageFailed("--top wants a non-negative integer, got %q", args[i+1])
 			}
 			top = n
 			i++
 		default:
-			return fmt.Errorf("unknown or incomplete option %q", args[i])
+			return usageFailed("unknown or incomplete option %q", args[i])
 		}
 	}
 
@@ -428,6 +450,15 @@ func runMetrics(args []string) error {
 	if report.Truncated {
 		fmt.Println("  ! result truncated at the file cap; counts are a lower bound")
 	}
+	partial := 0
+	for _, f := range report.Files {
+		if f.ParseError {
+			partial++
+		}
+	}
+	if partial > 0 {
+		fmt.Printf("  ! %d file(s) did not parse completely; functions in them can be missing\n", partial)
+	}
 	fmt.Printf("  functions: %d · highest cyclomatic: %d\n", len(report.Functions), report.MaxCyclomatic())
 	fmt.Printf("  top %d by cyclomatic complexity:\n", top)
 	fmt.Printf("    %-4s %-4s  %-10s %s\n", "cyc", "cog", "language", "function (file:line)")
@@ -437,7 +468,7 @@ func runMetrics(args []string) error {
 	if failOn > 0 {
 		over := report.OverCyclomatic(failOn)
 		if len(over) > 0 {
-			return fmt.Errorf("%d function(s) exceed cyclomatic complexity %d (highest %d)", len(over), failOn, report.MaxCyclomatic())
+			return gateFailed("%d function(s) exceed cyclomatic complexity %d (highest %d)", len(over), failOn, report.MaxCyclomatic())
 		}
 	}
 	return nil
@@ -448,7 +479,7 @@ func runMetrics(args []string) error {
 func runDuplication(args []string) error {
 	dir := args[0]
 	if strings.HasPrefix(dir, "-") {
-		return fmt.Errorf("first argument must be a path, got option %q", dir)
+		return usageFailed("first argument must be a path, got option %q", dir)
 	}
 	minTokens := duplication.DefaultMinTokens
 	failOnPct := -1.0 // <0 = no gate
@@ -458,26 +489,26 @@ func runDuplication(args []string) error {
 		case args[i] == "--min-tokens" && i+1 < len(args):
 			n, err := strconv.Atoi(args[i+1])
 			if err != nil || n < 1 {
-				return fmt.Errorf("--min-tokens wants a positive integer, got %q", args[i+1])
+				return usageFailed("--min-tokens wants a positive integer, got %q", args[i+1])
 			}
 			minTokens = n
 			i++
 		case args[i] == "--fail-on-duplication" && i+1 < len(args):
 			p, err := strconv.ParseFloat(args[i+1], 64)
-			if err != nil || p < 0 {
-				return fmt.Errorf("--fail-on-duplication wants a non-negative percentage, got %q", args[i+1])
+			if err != nil || math.IsNaN(p) || math.IsInf(p, 0) || p < 0 {
+				return usageFailed("--fail-on-duplication wants a finite non-negative percentage, got %q", args[i+1])
 			}
 			failOnPct = p
 			i++
 		case args[i] == "--top" && i+1 < len(args):
 			n, err := strconv.Atoi(args[i+1])
 			if err != nil || n < 0 {
-				return fmt.Errorf("--top wants a non-negative integer, got %q", args[i+1])
+				return usageFailed("--top wants a non-negative integer, got %q", args[i+1])
 			}
 			top = n
 			i++
 		default:
-			return fmt.Errorf("unknown or incomplete option %q", args[i])
+			return usageFailed("unknown or incomplete option %q", args[i])
 		}
 	}
 
@@ -501,7 +532,7 @@ func runDuplication(args []string) error {
 		}
 	}
 	if failOnPct >= 0 && report.Density() > failOnPct {
-		return fmt.Errorf("duplicated-lines density %.1f%% exceeds %.1f%%", report.Density(), failOnPct)
+		return gateFailed("duplicated-lines density %.1f%% exceeds %.1f%%", report.Density(), failOnPct)
 	}
 	return nil
 }
@@ -518,7 +549,7 @@ func runQuality(args []string) error { return runQualityTo(os.Stdout, args) }
 func runQualityTo(w io.Writer, args []string) error {
 	dir := args[0]
 	if strings.HasPrefix(dir, "-") {
-		return fmt.Errorf("first argument must be a path, got option %q", dir)
+		return usageFailed("first argument must be a path, got option %q", dir)
 	}
 	failOn := ""
 	sarifOut := false
@@ -532,7 +563,7 @@ func runQualityTo(w io.Writer, args []string) error {
 		case args[i] == "--min-complexity" && i+1 < len(args):
 			n, err := strconv.Atoi(args[i+1])
 			if err != nil || n < 1 {
-				return fmt.Errorf("--min-complexity wants a positive integer, got %q", args[i+1])
+				return usageFailed("--min-complexity wants a positive integer, got %q", args[i+1])
 			}
 			complexityMin = n
 			i++
@@ -541,7 +572,7 @@ func runQualityTo(w io.Writer, args []string) error {
 		case args[i] == "--include-test-smells":
 			includeTestSmells = true
 		default:
-			return fmt.Errorf("unknown or incomplete option %q", args[i])
+			return usageFailed("unknown or incomplete option %q", args[i])
 		}
 	}
 	if failOn != "" {
@@ -562,8 +593,11 @@ func runQualityTo(w io.Writer, args []string) error {
 		codequality.WithTestScopedSmells(includeTestSmells),
 		codequality.WithCoupling(coupling.New(jsimports.New())),
 	)
-	qualityReport, err := svc.BuildReport(context.Background(), dir)
-	if err != nil {
+	qualityReport, analysisErr := svc.BuildReport(context.Background(), dir)
+	if analysisErr != nil && len(qualityReport.ASTCoverage) == 0 {
+		return fmt.Errorf("quality: %w", analysisErr)
+	}
+	if err := requireReadable("code analysis", qualityReport.Unreadable); err != nil {
 		return fmt.Errorf("quality: %w", err)
 	}
 	findings := qualityReport.Findings
@@ -573,7 +607,11 @@ func runQualityTo(w io.Writer, args []string) error {
 		if rerr != nil {
 			return fmt.Errorf("load rule catalog for sarif: %w", rerr)
 		}
-		out, merr := exportuc.MarshalSARIF(findings, buildinfo.App(), exportuc.SARIFOptions{RuleMeta: ruleMeta})
+		opts := exportuc.SARIFOptions{RuleMeta: ruleMeta, SourceLine: sarifSourceLines(dir)}
+		if len(qualityReport.ASTCoverage) > 0 {
+			opts.RunProperties = map[string]any{"synapse.astCoverage": qualityReport.ASTCoverage}
+		}
+		out, merr := exportuc.MarshalSARIF(findings, buildinfo.App(), opts)
 		if merr != nil {
 			return fmt.Errorf("encode sarif: %w", merr)
 		}
@@ -588,6 +626,13 @@ func runQualityTo(w io.Writer, args []string) error {
 		var rep bytes.Buffer
 		fmt.Fprintf(&rep, "\nSynapse code quality – %s\n", dir)
 		fmt.Fprintf(&rep, "  findings: %d (quality: %d, reliability: %d, sast: %d)\n", len(findings), byKind[finding.KindQuality], byKind[finding.KindReliability], byKind[finding.KindSAST])
+		for _, outcome := range qualityReport.ASTCoverage {
+			fmt.Fprintf(&rep, "  AST %s: %s", outcome.Dimension, outcome.Status)
+			if outcome.Reason != "" {
+				fmt.Fprintf(&rep, " (%s)", outcome.Reason)
+			}
+			fmt.Fprintln(&rep)
+		}
 		if qualityReport.Coupling != nil {
 			if ce, ok := qualityReport.Coupling.MaxEfferent(); ok {
 				instability, instabilityOK := qualityReport.Coupling.MaxInstability()
@@ -611,6 +656,9 @@ func runQualityTo(w io.Writer, args []string) error {
 		}
 	}
 
+	if analysisErr != nil {
+		return fmt.Errorf("quality: %w", analysisErr)
+	}
 	// Gate LAST, on purpose: the report above is already out, so a non-zero exit never costs the caller
 	// the findings it is exiting over.
 	if failOn != "" {
@@ -622,7 +670,7 @@ func runQualityTo(w io.Writer, args []string) error {
 			}
 		}
 		if over > 0 {
-			return fmt.Errorf("%d code-quality finding(s) at or above %s", over, failOn)
+			return gateFailed("%d code-quality finding(s) at or above %s", over, failOn)
 		}
 	}
 	return nil
@@ -635,20 +683,52 @@ func runQualityTo(w io.Writer, args []string) error {
 // retained-source budget never binds on an ordinary repository but does on a monorepo, where the unretained
 // part of the tree is scanned by no rule; the scan says how many files that was, and this is the knob that
 // closes it for an operator willing to pay the memory.
-func sastAnalyzer() *sast.Analyzer {
-	a := sast.New()
-	if raw := strings.TrimSpace(os.Getenv("SYNAPSE_SAST_SOURCE_BUDGET_BYTES")); raw != "" {
-		if bytes, err := strconv.ParseInt(raw, 10, 64); err == nil {
-			a = a.WithSourceBudget(bytes)
-		}
+// requireReadable fails quality, rating and gate when an analyzer could not read part of the tree. Those
+// commands report no coverage, so a grade or a passed gate over the readable part would read as a verdict on
+// the whole tree. A scan instead reports the gap as partial coverage and keeps going.
+func requireReadable(analyzer string, u ports.UnreadablePaths) error {
+	if u.Total == 0 {
+		return nil
 	}
-	return a
+	shown := strings.Join(u.Paths, ", ")
+	if more := u.Total - len(u.Paths); more > 0 {
+		shown += fmt.Sprintf(", and %d more", more)
+	}
+	return fmt.Errorf("%s could not read %d path(s) below the target: %s; make them readable to the user running the command", analyzer, u.Total, shown)
+}
+
+// writeSASTWarnings prints the static-analysis warnings of rating and gate in the form scan uses for
+// its source warnings.
+func writeSASTWarnings(w io.Writer, report ports.SASTSourceReport) {
+	if msg := report.SkippedWarning(); msg != "" {
+		_, _ = fmt.Fprintf(w, "synapse-cli: warning: %s\n", msg)
+	}
+	if report.OversizedFiles.Total > 0 {
+		_, _ = fmt.Fprintf(w, "synapse-cli: WARNING %s\n", report.OversizedWarning())
+	}
+}
+
+// sastAnalyzer builds the pattern SAST analyzer from the SAST settings: the retained-source budget and the
+// finding budget. A malformed typed setting (Load would keep the default, so a malformed budget would run
+// unnoticed) and an out-of-range finding budget are invalid invocations, so nothing is analyzed.
+func sastAnalyzer(cfg config.Config) (*sast.Analyzer, error) {
+	if err := cfg.ValidateSettingSyntax(); err != nil {
+		return nil, usageFailed("%v", err)
+	}
+	if err := cfg.ValidateSASTFindingBudget(); err != nil {
+		return nil, usageFailed("%v", err)
+	}
+	a, err := sast.New().WithSourceBudget(cfg.SASTSourceBudgetBytes).WithFindingBudget(cfg.SASTFindingBudget())
+	if err != nil {
+		return nil, usageFailed("%v", err)
+	}
+	return a, nil
 }
 
 func runRating(args []string) error {
 	dir := args[0]
 	if strings.HasPrefix(dir, "-") {
-		return fmt.Errorf("first argument must be a path, got option %q", dir)
+		return usageFailed("first argument must be a path, got option %q", dir)
 	}
 	jsonOut := false
 	failBelow := ""
@@ -660,8 +740,14 @@ func runRating(args []string) error {
 			failBelow = strings.ToUpper(args[i+1])
 			i++
 		default:
-			return fmt.Errorf("unknown or incomplete option %q", args[i])
+			return usageFailed("unknown or incomplete option %q", args[i])
 		}
+	}
+	// The finding budget is a usage setting: an invalid value is exit 2 before the target is read, so a
+	// bad budget is reported as such even when the target does not exist.
+	analyzer, err := sastAnalyzer(config.Load())
+	if err != nil {
+		return err
 	}
 	// The standalone CLI is the single-tenant deployment boundary. Bind the same canonical tenant
 	// the API's in-memory mode uses so optional tenant-aware services (including SLA governance) do
@@ -682,31 +768,54 @@ func runRating(args []string) error {
 		codequality.WithBugs(astProvider),
 		codequality.WithStructuralAnalyzer(astProvider),
 	)
-	findings, err := svc.Analyze(ctx, dir)
+	qualityReport, err := svc.BuildReport(ctx, dir)
 	if err != nil {
 		return fmt.Errorf("code quality: %w", err)
 	}
+	if err := requireReadable("code analysis", qualityReport.Unreadable); err != nil {
+		return fmt.Errorf("code quality: %w", err)
+	}
+	findings := qualityReport.Findings
 	// First-party security signal for the security grade (SCA dep vulns fold in when rating runs over a
 	// full scan's findings; this standalone command uses the SAST analyzer).
-	sastRaws, err := sastAnalyzer().AnalyzeSource(ctx, dir)
+	sastReport, err := analyzer.AnalyzeSourceReport(ctx, dir)
 	if err != nil {
 		return fmt.Errorf("sast: %w", err)
 	}
+	// SAST reads paths code analysis skips (a vendored-looking directory, .vscode), so its gap is checked
+	// on its own: a security grade over a file it could not read would read as clean.
+	if err := requireReadable("static analysis", sastReport.Unreadable); err != nil {
+		return fmt.Errorf("sast: %w", err)
+	}
+	writeSASTWarnings(os.Stderr, sastReport)
+	sastRaws := sastReport.Findings
 	for _, sr := range sastRaws {
 		findings = append(findings, finding.Finding{Kind: finding.KindSAST, Severity: sr.Severity})
 	}
 
 	rep := rating.Compute(findings, loc)
+	// A capped analysis reported a lower bound of findings, so the security grade is a best case unless it
+	// is already the worst grade.
+	securityBestCase := sastReport.Truncated && !securityGradeSettled(rep)
 
 	if jsonOut {
+		out := ratingOutput{Report: rep, SecurityBestCase: securityBestCase}
+		if securityBestCase {
+			out.Incomplete = "static_analysis_capped"
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(rep); err != nil {
+		if err := enc.Encode(out); err != nil {
 			return fmt.Errorf("encode json: %w", err)
 		}
 	} else {
 		fmt.Printf("\nSynapse code health – %s\n", dir)
-		fmt.Printf("  security:        %s\n", rep.Security)
+		if securityBestCase {
+			fmt.Printf("  ! %s\n", cappedSASTNote)
+			fmt.Printf("  security:        %s or worse\n", rep.Security)
+		} else {
+			fmt.Printf("  security:        %s\n", rep.Security)
+		}
 		fmt.Printf("  reliability:     %s\n", rep.Reliability)
 		fmt.Printf("  maintainability: %s\n", rep.Maintainability)
 		fmt.Printf("  technical debt:  %dh %dm (ratio %.1f%% of ~%d code lines)\n", rep.TechDebtMinutes/60, rep.TechDebtMinutes%60, rep.DebtRatioPct, rep.LinesOfCode)
@@ -716,7 +825,7 @@ func runRating(args []string) error {
 		order := map[string]int{"A": 1, "B": 2, "C": 3, "D": 4, "E": 5}
 		threshold, ok := order[failBelow]
 		if !ok {
-			return fmt.Errorf("--fail-below wants a grade A-E, got %q", failBelow)
+			return usageFailed("--fail-below wants a grade A-E, got %q", failBelow)
 		}
 		worst := 0
 		for _, g := range []rating.Grade{rep.Security, rep.Reliability, rep.Maintainability} {
@@ -725,7 +834,15 @@ func runRating(args []string) error {
 			}
 		}
 		if worst > threshold {
-			return fmt.Errorf("a health grade is below %s (security %s, reliability %s, maintainability %s)", failBelow, rep.Security, rep.Reliability, rep.Maintainability)
+			// Findings a capped analysis missed can only lower a grade, so a grade already below the bar
+			// fails whatever they were.
+			return gateFailed("a health grade is below %s (security %s, reliability %s, maintainability %s)", failBelow, rep.Security, rep.Reliability, rep.Maintainability)
+		}
+		// The printed grade stays a best case, but the bar is decided whenever no reachable grade falls
+		// below it: missed findings can only move security toward E, and no grade lies below E.
+		if securityBestCase && threshold < worstGradeValue {
+			return fmt.Errorf("no verdict for --fail-below %s: %s, so security %s may still fall below it; narrow the target, or raise SYNAPSE_SAST_SOURCE_BUDGET_BYTES if the source budget was the cap, so the analysis completes",
+				failBelow, cappedSASTNote, rep.Security)
 		}
 	}
 	return nil
@@ -739,7 +856,7 @@ func runRating(args []string) error {
 func runGate(args []string) error {
 	dir := args[0]
 	if strings.HasPrefix(dir, "-") {
-		return fmt.Errorf("first argument must be a path, got option %q", dir)
+		return usageFailed("first argument must be a path, got option %q", dir)
 	}
 	newCodeOnly := false
 	base := "origin/main"
@@ -771,13 +888,19 @@ func runGate(args []string) error {
 			i++
 		case args[i] == "--format" && i+1 < len(args):
 			if args[i+1] != "markdown" && args[i+1] != "text" {
-				return fmt.Errorf("--format wants text|markdown, got %q", args[i+1])
+				return usageFailed("--format wants text|markdown, got %q", args[i+1])
 			}
 			markdown = args[i+1] == "markdown"
 			i++
 		default:
-			return fmt.Errorf("unknown or incomplete option %q", args[i])
+			return usageFailed("unknown or incomplete option %q", args[i])
 		}
+	}
+	// The finding budget is a usage setting: an invalid value is exit 2 before the target is read, so a
+	// bad budget is reported as such even when the target does not exist.
+	analyzer, err := sastAnalyzer(config.Load())
+	if err != nil {
+		return err
 	}
 	ctx := context.Background()
 
@@ -795,19 +918,37 @@ func runGate(args []string) error {
 	if err != nil {
 		return fmt.Errorf("code quality: %w", err)
 	}
+	if err := requireReadable("code analysis", qualityReport.Unreadable); err != nil {
+		return fmt.Errorf("code quality: %w", err)
+	}
 	findings := qualityReport.Findings
-	sastRaws, err := sastAnalyzer().AnalyzeSource(ctx, dir)
+	// The new-code diff is read before static analysis so the analysis can be scoped to it: a whole-tree
+	// analysis spends its finding budget on the backlog before the new-code filter runs, and a capped result
+	// leaves the gate with no verdict on a change that is clean.
+	var changed gitdiff.ChangedLines
+	if newCodeOnly {
+		var derr error
+		changed, derr = gitdiff.Changed(ctx, dir, base)
+		if derr != nil {
+			return fmt.Errorf("new-code diff: %w", derr)
+		}
+	}
+	if newCodeOnly {
+		analyzer = analyzer.WithScope(newCodeSASTScope{changed: changed})
+	}
+	sastReport, err := analyzer.AnalyzeSourceReport(ctx, dir)
 	if err != nil {
 		return fmt.Errorf("sast: %w", err)
 	}
+	// SAST reads paths code analysis skips (a vendored-looking directory, .vscode), so its gap is checked
+	// on its own: a security grade over a file it could not read would read as clean.
+	if err := requireReadable("static analysis", sastReport.Unreadable); err != nil {
+		return fmt.Errorf("sast: %w", err)
+	}
+	writeSASTWarnings(os.Stderr, sastReport)
+	sastRaws := sastReport.Findings
 	for _, sr := range sastRaws {
-		findings = append(findings, finding.Finding{
-			Kind:           finding.KindSAST,
-			Severity:       sr.Severity,
-			RuleKey:        sr.RuleID,
-			DedupKey:       "sast:" + sr.RuleID + ":" + sr.File + ":" + strconv.Itoa(sr.Line),
-			SourceLocation: sastLocation(sr.File, sr.Line),
-		})
+		findings = append(findings, sastGateFinding(sr))
 	}
 
 	// 2. Apply the rule profile (enable/disable + severity override).
@@ -821,13 +962,7 @@ func runGate(args []string) error {
 	// change introduced. Ratings are computed over the SAME scope, so "reliability_rating A" means "no
 	// reliability issue in new code", the adoption-friendly semantic.
 	scoped := findings
-	var changed gitdiff.ChangedLines
 	if newCodeOnly {
-		var derr error
-		changed, derr = gitdiff.Changed(ctx, dir, base)
-		if derr != nil {
-			return fmt.Errorf("new-code diff: %w", derr)
-		}
 		scoped = filterNewCode(findings, changed)
 	}
 
@@ -876,7 +1011,7 @@ func runGate(args []string) error {
 	}
 
 	// 6. Build the snapshot + evaluate the gate.
-	snap := buildSnapshot(scoped, rep, dupRep.Density())
+	snap := buildSnapshot(findings, scoped, rep, dupRep.Density())
 	if qualityReport.Coupling != nil {
 		if value, ok := qualityReport.Coupling.MaxEfferent(); ok {
 			snap[qualitygate.MetricMaxEfferentCoupling] = float64(value)
@@ -899,6 +1034,22 @@ func runGate(args []string) error {
 		gate = qualitygate.Default()
 	}
 	result := qualitygate.Evaluate(gate, snap)
+	// A capped static analysis reported a lower bound of findings. So did a new-code-scoped one for a
+	// whole-codebase metric such as total_critical, since it never read the lines outside the change. A
+	// failure that more findings cannot undo still stands, while an undecided gate renders a no-verdict
+	// heading and still blocks check decoration as failed so neither the summary nor the PR check reads green.
+	scopedTotal := newCodeOnly && hasWholeTreeCondition(gate)
+	verdict := assessGate(result, sastReport.Truncated, newCodeOnly)
+	if verdict.noVerdict() {
+		result.Passed = false
+	}
+	decision := qualitygate.DecisionPassed
+	switch {
+	case verdict.noVerdict():
+		decision = qualitygate.DecisionNoVerdict
+	case !result.Passed:
+		decision = qualitygate.DecisionFailed
+	}
 
 	scopeLabel := "whole codebase"
 	if newCodeOnly {
@@ -908,18 +1059,26 @@ func runGate(args []string) error {
 	if coverageMeasured {
 		covLabel = fmt.Sprintf("%.1f%%", snapCoverage)
 	}
-	summary := qualitygate.RenderMarkdown(scopeLabel, rep, dupRep.Density(), covLabel, result)
+	summary := qualitygate.RenderMarkdownWithUnresolved(scopeLabel, rep, fmt.Sprintf("%.1f%%", dupRep.Density()), covLabel, result, decision, verdict.conditionOpen)
+	if sastReport.Truncated {
+		summary += "\n> **Incomplete:** " + cappedSASTNote + ".\n"
+	}
+	if scopedTotal {
+		summary += "\n> **Incomplete:** " + scopedTotalNote + ".\n"
+	}
 	if markdown {
 		fmt.Print(summary)
 	} else {
 		fmt.Printf("\nSynapse quality gate – %s (%s)\n", dir, scopeLabel)
+		if sastReport.Truncated {
+			fmt.Printf("  ! %s\n", cappedSASTNote)
+		}
+		if scopedTotal {
+			fmt.Printf("  ! %s\n", scopedTotalNote)
+		}
 		fmt.Printf("  ratings: security %s · reliability %s · maintainability %s · duplication %.1f%% · coverage %s\n", rep.Security, rep.Reliability, rep.Maintainability, dupRep.Density(), covLabel)
 		for _, cr := range result.Results {
-			mark := "PASS"
-			if !cr.Passed {
-				mark = "FAIL"
-			}
-			fmt.Printf("  [%s] %s (%s)\n", mark, cr.Condition, conditionActual(cr))
+			fmt.Printf("  [%s] %s (%s)\n", verdict.conditionMark(cr), cr.Condition, conditionActual(cr))
 		}
 	}
 	decorator, decErr := buildGateDecorator(os.Getenv, decorate, dryRun)
@@ -929,7 +1088,7 @@ func runGate(args []string) error {
 	}
 	triggerGateDecorationFromEnv(ctx, decorator, result, summary, scoped)
 	if !result.Passed {
-		return fmt.Errorf("quality gate FAILED: %d condition(s) not met", len(result.Failures()))
+		return verdict.failure()
 	}
 	if !markdown {
 		fmt.Println("  quality gate PASSED")
@@ -942,7 +1101,7 @@ func runGate(args []string) error {
 func runCoverage(args []string) error {
 	path := args[0]
 	if strings.HasPrefix(path, "-") {
-		return fmt.Errorf("first argument must be a report file, got option %q", path)
+		return usageFailed("first argument must be a report file, got option %q", path)
 	}
 	failBelow := -1.0
 	top := 10
@@ -950,20 +1109,20 @@ func runCoverage(args []string) error {
 		switch {
 		case args[i] == "--fail-below" && i+1 < len(args):
 			p, err := strconv.ParseFloat(args[i+1], 64)
-			if err != nil || p < 0 || p > 100 {
-				return fmt.Errorf("--fail-below wants a percentage 0-100, got %q", args[i+1])
+			if err != nil || math.IsNaN(p) || p < 0 || p > 100 {
+				return usageFailed("--fail-below wants a finite percentage 0-100, got %q", args[i+1])
 			}
 			failBelow = p
 			i++
 		case args[i] == "--top" && i+1 < len(args):
 			n, err := strconv.Atoi(args[i+1])
 			if err != nil || n < 0 {
-				return fmt.Errorf("--top wants a non-negative integer, got %q", args[i+1])
+				return usageFailed("--top wants a non-negative integer, got %q", args[i+1])
 			}
 			top = n
 			i++
 		default:
-			return fmt.Errorf("unknown or incomplete option %q", args[i])
+			return usageFailed("unknown or incomplete option %q", args[i])
 		}
 	}
 	rep, _, err := coverage.Parse(path)
@@ -980,7 +1139,7 @@ func runCoverage(args []string) error {
 		}
 	}
 	if failBelow >= 0 && rep.Percent() < failBelow {
-		return fmt.Errorf("line coverage %.1f%% is below %.1f%%", rep.Percent(), failBelow)
+		return gateFailed("line coverage %.1f%% is below %.1f%%", rep.Percent(), failBelow)
 	}
 	return nil
 }
@@ -1018,6 +1177,39 @@ func findingFileLine(f finding.Finding) (string, int, bool) {
 		return f.SourceLocation.File, f.SourceLocation.StartLine, true
 	}
 	return qualitygate.FileLineOf(f.DedupKey)
+}
+
+// sastGateFinding is the gate's view of a static-analysis finding. newCodeSASTScope locates findings through
+// it, so the scope keeps exactly what filterNewCode would.
+func sastGateFinding(sr ports.SASTRawFinding) finding.Finding {
+	return finding.Finding{
+		Kind:           finding.KindSAST,
+		Severity:       sr.Severity,
+		RuleKey:        sr.RuleID,
+		DedupKey:       "sast:" + sr.RuleID + ":" + sr.File + ":" + strconv.Itoa(sr.Line),
+		SourceLocation: sastLocation(sr.File, sr.Line),
+	}
+}
+
+// newCodeSASTScope limits static analysis to the lines a change introduced. It locates a line the way
+// filterNewCode locates a finding, so it keeps at least every finding the filter keeps; the filter still
+// runs on the result and drops anything the scope over-included.
+type newCodeSASTScope struct{ changed gitdiff.ChangedLines }
+
+func (s newCodeSASTScope) IncludesLine(rel string, line int) bool {
+	file, l, ok := findingFileLine(sastGateFinding(ports.SASTRawFinding{File: rel, Line: line, RuleID: "scope"}))
+	return ok && s.changed.Has(file, l)
+}
+
+// IncludesFile over-includes a path it cannot locate directly (a notebook cell), so a file is only left out
+// when no finding in it can match a changed line.
+func (s newCodeSASTScope) IncludesFile(rel string) bool {
+	loc := sastLocation(rel, 1)
+	if loc == nil {
+		return true
+	}
+	_, ok := s.changed[loc.File]
+	return ok
 }
 
 func sastLocation(file string, line int) *finding.SourceLocation {
@@ -1064,9 +1256,20 @@ func goModulePath(dir string) string {
 	return modfile.ModulePath(data)
 }
 
-// buildSnapshot turns the scoped findings + ratings + duplication into gate metrics.
-func buildSnapshot(scoped []finding.Finding, rep rating.Report, dupDensity float64) qualitygate.Snapshot {
+// buildSnapshot turns the scoped findings + ratings + duplication into gate metrics. The new_* counters
+// come from the scoped findings; total_critical is whole-codebase by definition, so it counts every
+// finding the analysis produced, scoped or not. It is always set, because the gate reads an absent counter
+// as 0 and a critical finding left out of the snapshot would let `total_critical <= 0` pass. Under
+// --new-code-only static analysis reads only the changed lines, so the count is a lower bound there and
+// runGate withholds a pass on it (see assessGate).
+func buildSnapshot(all, scoped []finding.Finding, rep rating.Report, dupDensity float64) qualitygate.Snapshot {
 	s := qualitygate.Snapshot{}
+	s[qualitygate.MetricTotalCritical] = 0
+	for _, f := range all {
+		if f.Severity == shared.SeverityCritical {
+			s[qualitygate.MetricTotalCritical]++
+		}
+	}
 	securityKind := map[finding.Kind]bool{
 		finding.KindSCA: true, finding.KindSAST: true, finding.KindSecret: true,
 		finding.KindMisconfig: true, finding.KindExploitation: true, finding.KindDAST: true,
@@ -1119,7 +1322,7 @@ func usageTo(w io.Writer) {
 	out := func(line string) { _, _ = fmt.Fprintln(w, line) }
 	out("usage:")
 	out("  synapse-cli doctor [path] [--json]       # offline pre-scan readiness: toolchain, markers, and dimension coverage")
-	out("  synapse-cli scan <path|image-ref> [--image] [--offline] [--json] [--sarif] [--sarif-out FILE] [--mode full|vulnerabilities|licenses] [--fail-on critical|high|medium|low|info] [--require-complete] [--min-confidence low|medium|high|very_high] [--base REF] [--include-test] [--verify-secrets] [--ignore-unfixed] [--detection-priority comprehensive|precise] [--server URL (--project KEY | --engagement ID) [--coverage FILE] [--push-source] [--push-sbom] [--asset ID] [--branch REF] [--run-url URL] [--ci-provider NAME] [--insecure-http]]")
+	out("  synapse-cli scan <path|image-ref> [--image [--platform OS/ARCH[/VARIANT]|all]] [--offline] [--json] [--sarif] [--sarif-out FILE] [--mode full|vulnerabilities|licenses] [--fail-on critical|high|medium|low|info] [--fail-on-unknown] [--require-complete] [--min-confidence low|medium|high|very_high] [--base REF] [--include-test] [--verify-secrets] [--ignore-unfixed] [--detection-priority comprehensive|precise] [--server URL (--project KEY | --engagement ID) [--coverage FILE] [--push-source] [--push-sbom] [--asset ID] [--branch REF] [--run-url URL] [--ci-provider NAME] [--insecure-http]]")
 	out("      --server   record the result on a Synapse server (token from SYNAPSE_API_TOKEN); needs --project, --engagement, or both")
 	out("      --project KEY     record a project analysis: history, trend and the managed gate in the console pick it up (source scans only)")
 	out("      --engagement ID   record the security findings on an engagement, where they appear under its Imported tab; works for an --image scan too")
@@ -1130,8 +1333,9 @@ func usageTo(w io.Writer) {
 	out("      --insecure-http   allow a plain-http --server that is not loopback (the token then travels in the clear)")
 	out("      --sarif    write a SARIF 2.1.0 report to stdout (for GitHub code-scanning upload); --fail-on still sets the exit code")
 	out("      --require-complete  fail after writing the report unless every required scan engine completed with complete coverage")
-	out("      --sarif-out FILE  write the SARIF report to FILE and keep the human report on stdout, so a CI log still shows what was found")
+	out("      --sarif-out FILE  write the SARIF report to FILE and keep the human report on stdout, so a CI log still shows what was found; combines with --json or --sbom")
 	out("      --image    treat the argument as a container image reference (pulled daemonlessly, in-process) instead of a local path")
+	out("      --platform OS/ARCH[/VARIANT]|all  with --image: scan this platform of a multi-platform image (default linux/amd64); all scans every runnable platform, one report and gate each")
 	out("      --offline  no network egress: skip live OSV, every registry resolver (npm/composer/poetry/bundler/maven/gradle), KEV/EPSS, online NVD, license metadata and AI triage; detect with the local sources only – the owned advisory store, plus Grype's pre-synced DB when SYNAPSE_DETECTION_SOURCES lists it (air-gapped / fast)")
 	out("      --include-test  also fail the gate on findings in test/fixture/example paths (default: reported but exempt)")
 	out("      --verify-secrets  actively confirm each detected credential is live via one read-only provider call (opt-in; sends the secret to its issuing provider; default off)")
@@ -1149,7 +1353,7 @@ func usageTo(w io.Writer) {
 	out("  synapse-cli sync-advisories --remote     # fetch + ingest app ecosystems from the OSV bulk bucket (requires SYNAPSE_DB_DSN)")
 	out("  synapse-cli sync-advisories --remote-distros # fetch + ingest OS-package advisories (Debian/Alpine) from OSV (large; requires SYNAPSE_DB_DSN)")
 	out("  synapse-cli sync-advisories --remote-secdb   # fetch + ingest Alpine's own secdb, which covers current apk branches far better than the OSV mirror (small; requires SYNAPSE_DB_DSN)")
-	out("  synapse-cli sync-advisories --csaf <dir> # ingest a local CSAF 2.0 advisory dump (requires SYNAPSE_DB_DSN)")
+	out("  synapse-cli sync-advisories --csaf <dir> # ingest local CSAF 2.0 revisions in path order (requires SYNAPSE_DB_DSN)")
 	out("  synapse-cli build-cvss-db <out.jsonl[.gz]> <nvd-*.json[.gz]...>  # build an OFFLINE CVSS DB from NVD JSON feeds; use it via SYNAPSE_NVD_CVSS_DB to backfill CVSS with no network/rate-limit")
 }
 
@@ -1158,6 +1362,16 @@ func usage() {
 	os.Exit(2)
 }
 
+// scanSARIFOptions builds the SARIF options an image or directory scan's findings are exported
+// with, shared by both SARIF call paths (--sarif/--sarif-out and the engagement push) so they
+// attribute findings alike: an image scan carries its identity on the options, so the document
+// names the platform the findings were found on and keeps the platforms dedupable apart.
+func scanSARIFOptions(res *scauc.ScanResult, opts exportuc.SARIFOptions) exportuc.SARIFOptions {
+	opts.Image = res.Image
+	return opts
+}
+
+// runScan executes a scan and reports or exports its result.
 func runScan() {
 	if len(os.Args) < 3 {
 		usage()
@@ -1167,6 +1381,7 @@ func runScan() {
 	priority := ""
 	ignoreUnfixed := false
 	image := false
+	platform := ""
 	offline := false
 	jsonOut := false
 	sarifOut := false
@@ -1175,6 +1390,7 @@ func runScan() {
 	includeTest := false
 	verifySecrets := false
 	requireComplete := false
+	failOnUnknown := false
 	minConfidence := ""
 	baseRef := ""
 	baseExplicit := false
@@ -1237,6 +1453,8 @@ func runScan() {
 			verifySecrets = true
 		case os.Args[i] == "--require-complete":
 			requireComplete = true
+		case os.Args[i] == "--fail-on-unknown":
+			failOnUnknown = true
 		case os.Args[i] == "--mode" && i+1 < len(os.Args):
 			mode = os.Args[i+1]
 			i++
@@ -1247,6 +1465,9 @@ func runScan() {
 			ignoreUnfixed = true
 		case os.Args[i] == "--image":
 			image = true
+		case os.Args[i] == "--platform" && i+1 < len(os.Args):
+			platform = os.Args[i+1]
+			i++
 		case os.Args[i] == "--offline":
 			offline = true
 		case os.Args[i] == "--json":
@@ -1313,21 +1534,30 @@ func runScan() {
 		fmt.Fprintf(os.Stderr, "synapse-cli: %v\n", err)
 		os.Exit(2)
 	}
-	// The three output modes each own stdout completely, so they are mutually exclusive rather than
-	// silently last-one-wins.
-	chosen := 0
-	for _, on := range []bool{jsonOut, sarifOut, sbomOut} {
-		if on {
-			chosen++
-		}
-	}
-	if chosen > 1 {
-		fmt.Fprintln(os.Stderr, "synapse-cli: choose only one of --json, --sarif or --sbom")
+	// --json, --sbom and --sarif without a file each own stdout completely, so at most one of them may
+	// be chosen rather than silently last-one-wins. --sarif-out writes a file and combines with either.
+	if stdoutOwners(jsonOut, sbomOut, sarifOut, sarifPath) > 1 {
+		fmt.Fprintln(os.Stderr, "synapse-cli: choose only one of --json, --sarif or --sbom; --sarif-out FILE combines with --json or --sbom")
 		os.Exit(2)
 	}
-	if err := run(os.Args[2], failOn, mode, priority, minConfidence, baseRef, baseExplicit, ignoreUnfixed, image, offline, jsonOut, sarifOut, sarifPath, sbomOut, includeTest, verifySecrets, requireComplete, push); err != nil {
-		fmt.Fprintln(os.Stderr, "synapse-cli:", err)
-		os.Exit(1)
+	if err := validatePlatformFlag(platform, image, jsonOut, sarifOut, sbomOut, push.sbom); err != nil {
+		fmt.Fprintf(os.Stderr, "synapse-cli: %v\n", err)
+		os.Exit(2)
+	}
+	scanOne := func(p string, pin ports.ImagePin) error {
+		return run(os.Args[2], failOn, mode, priority, minConfidence, baseRef, baseExplicit, ignoreUnfixed, image, p, pin, offline, jsonOut, sarifOut, sarifPath, sbomOut, includeTest, verifySecrets, requireComplete, failOnUnknown, push)
+	}
+	var err error
+	if platform == acquire.ImagePlatformAll {
+		lister := acquire.New().WithMaxWorkspaceBytes(config.Load().MaxWorkspaceBytes)
+		err = scanAllPlatforms(context.Background(), os.Stdout, os.Stderr, os.Args[2], lister.ImagePlatforms, func(pin ports.ImagePin) error {
+			return scanOne("", pin)
+		})
+	} else {
+		err = scanOne(platform, ports.ImagePin{})
+	}
+	if err != nil {
+		fail(err)
 	}
 }
 
@@ -1337,15 +1567,18 @@ func runScan() {
 // over the dump directory streams every parseable advisory into the store via the narrow AdvisoryWriter.
 func syncAdvisories(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: synapse-cli sync-advisories <dir>|--remote|--remote-distros|--remote-secdb|--csaf <dir> (requires SYNAPSE_DB_DSN)")
+		return usageFailed("usage: synapse-cli sync-advisories <dir>|--remote|--remote-distros|--remote-secdb|--csaf <dir> (requires SYNAPSE_DB_DSN)")
 	}
 	if args[0] == "--oval" {
 		if len(args) < 2 {
-			return fmt.Errorf("usage: synapse-cli sync-advisories --oval <dir>")
+			return usageFailed("usage: synapse-cli sync-advisories --oval <dir>")
 		}
 		return fmt.Errorf("unsigned local OVAL cannot be imported into durable advisory storage; configure an API-managed OVAL source with a pinned OpenPGP key, trusted provider metadata, or the exact SUSE HTTPS-origin option")
 	}
 	cfg := config.Load()
+	if err := cfg.ValidateSettingSyntax(); err != nil {
+		return usageFailed("%v", err)
+	}
 	if cfg.DBDSN == "" {
 		return fmt.Errorf("SYNAPSE_DB_DSN is required: ingesting into an ephemeral in-memory store does nothing")
 	}
@@ -1365,25 +1598,25 @@ func syncAdvisories(args []string) error {
 		src, bulkAdapter, sourceKey, sourceName = "OSV bulk bucket (distros)", "osv", "cli-osv-bulk", "CLI OSV bulk ingest"
 	case args[0] == "--csaf":
 		if len(args) < 2 {
-			return fmt.Errorf("usage: synapse-cli sync-advisories --csaf <dir>")
+			return usageFailed("usage: synapse-cli sync-advisories --csaf <dir>")
 		}
 		feed = ownadvisory.NewCSAFDirFeed(args[1])
 		src, bulkAdapter, sourceKey, sourceName = "CSAF dir "+args[1], "csaf", "cli-csaf-bulk", "CLI CSAF bulk ingest"
 	case args[0] == "--updateinfo":
 		if len(args) < 2 {
-			return fmt.Errorf("usage: synapse-cli sync-advisories --updateinfo <dir>")
+			return usageFailed("usage: synapse-cli sync-advisories --updateinfo <dir>")
 		}
 		feed = ownadvisory.NewUpdateInfoDirFeed(args[1])
 		src, bulkAdapter, sourceKey, sourceName = "updateinfo dir "+args[1], "oval", "cli-updateinfo-bulk", "CLI updateinfo bulk ingest"
 	case args[0] == "--rocky":
 		if len(args) < 2 {
-			return fmt.Errorf("usage: synapse-cli sync-advisories --rocky <dir>")
+			return usageFailed("usage: synapse-cli sync-advisories --rocky <dir>")
 		}
 		feed = ownadvisory.NewRockyOSVDirFeed(args[1])
 		src, bulkAdapter, sourceKey, sourceName = "Rocky Apollo OSV dir "+args[1], "osv", "cli-rocky-bulk", "CLI Rocky OSV bulk ingest"
 	case args[0] == "--secdb":
 		if len(args) < 2 {
-			return fmt.Errorf("usage: synapse-cli sync-advisories --secdb <dir>")
+			return usageFailed("usage: synapse-cli sync-advisories --secdb <dir>")
 		}
 		feed = ownadvisory.NewSecdbDirFeed(args[1])
 		src, bulkAdapter, sourceKey, sourceName = "apk secdb dir "+args[1], "osv", "cli-secdb-bulk", "CLI apk secdb bulk ingest"
@@ -1406,25 +1639,114 @@ func syncAdvisories(args []string) error {
 	if err := postgres.CheckMigrationsReady(ctx, pool); err != nil {
 		return fmt.Errorf("database migrations are not current; run synapse-migrate: %w", err)
 	}
-	writerSkipped := 0
-	onSkip := func(id string, cause error) {
-		writerSkipped++
-		fmt.Fprintf(os.Stderr, "synapse-cli: skipped advisory %s: %v\n", id, cause)
+	// Only the CSAF summary reports per-id outcomes; other feeds keep scalar totals.
+	csafFeed, isCSAF := feed.(*ownadvisory.CSAFDirFeed)
+	outcomes := newAdvisoryOutcomes(isCSAF)
+	outcomes.sourceID = sourceKey
+	onSkip := func(a advisory.Advisory, cause error, displaced *advisory.DisplacedObservation) {
+		if displaced != nil {
+			outcomes.markDisplaced(displaced)
+		} else if errors.Is(cause, advisory.ErrUnstorableText) {
+			outcomes.invalid++
+		} else {
+			outcomes.markSkipped()
+			if outcomes.retrying {
+				return // the first refusal was printed
+			}
+		}
+		fmt.Fprintf(os.Stderr, "synapse-cli: %s\n", advisoryDisposition(a, cause))
 	}
 	writer, err := postgres.NewMaterializingAdvisoryWriter(ctx, pool, sourceKey, sourceName, bulkAdapter, onSkip)
 	if err != nil {
 		return fmt.Errorf("prepare bulk advisory source: %w", err)
 	}
-	ingest, err := advisoryingest.NewService(feed, writer)
+	if isCSAF {
+		previous, err := writer.DocumentRecords(ctx)
+		if err != nil {
+			return fmt.Errorf("load CSAF document records: %w", err)
+		}
+		csafFeed.SetDocumentRecords(previous)
+		csafFeed.OnInertWithRelease(func(ctx context.Context, id, document string, omittedAt time.Time) (bool, error) {
+			applied, err := writer.RetractDocumentAt(ctx, id, document, omittedAt)
+			if err == nil {
+				outcomes.recordRetraction(id, document, applied)
+			}
+			return applied, err
+		})
+	}
+	recorder := outcomeRecordingWriter{inner: writer, outcomes: outcomes}
+	ingest, err := advisoryingest.NewService(feed, recorder)
 	if err != nil {
 		return err
 	}
 	stats, err := ingest.Ingest(ctx)
 	if err != nil {
-		return fmt.Errorf("ingest from %s: %w", src, err)
+		return fmt.Errorf("ingest from %s: %s", printable(src), printable(err.Error())) // it can quote a document
 	}
-	fmt.Printf("synapse-cli: ingested %d advisories, skipped %d unparseable, %d conflicting (from %s)\n", stats.Ingested-writerSkipped, stats.Skipped, writerSkipped, src)
+	if isCSAF {
+		if err := recorder.retryRefused(ctx); err != nil {
+			return fmt.Errorf("deliver conflicting advisories again: %s", printable(err.Error()))
+		}
+	}
+	unassociated := isCSAF && !csafFeed.Coverage().Empty()
+	fmt.Println(advisorySyncSummary(stats.Ingested-outcomes.skipped-outcomes.invalid, stats.Skipped+outcomes.invalid, outcomes.skipped, outcomes.displaced, unassociated, src))
+	if isCSAF {
+		writeCSAFDeliverySummary(os.Stdout, csafFeed.Delivery(), outcomes)
+		if omitted := csafFeed.Delivery().Omitted; omitted > 0 {
+			fmt.Printf("synapse-cli: removed %d pairs of document and advisory id, because a newer revision of the document no longer lists the id\n", omitted)
+		}
+		writeCSAFCoverageWarning(os.Stderr, csafFeed.Coverage())
+	}
 	return nil
+}
+
+// writeCSAFDeliverySummary separates what a CSAF import delivered from what the writer persisted. A revised
+// advisory is delivered once per change and once per document, so deliveries and distinct input ids differ when the
+// input carries several documents or revisions for an id. The writer may skip a conflicting delivery and continue, so
+// an accepted contribution stays current until replaced, retracted or displaced. A
+// second line counts the advisories whose last delivered revision was skipped.
+func writeCSAFDeliverySummary(w io.Writer, delivery ownadvisory.CSAFDelivery, outcomes *advisoryOutcomes) {
+	invalid := ""
+	if outcomes.invalid > 0 {
+		invalid = fmt.Sprintf(" and %d as invalid", outcomes.invalid)
+	}
+	_, _ = fmt.Fprintf(w, "synapse-cli: CSAF input delivered %d advisory records for %d distinct advisory ids; the writer persisted %d records and skipped %d as conflicting%s; an id keeps the packages of every document that describes it, each from the last revision the writer accepted unless it was later displaced\n",
+		delivery.Delivered, delivery.DistinctIDs, outcomes.persisted, outcomes.skipped, invalid)
+	keptEarlier, noneAccepted := outcomes.finalSkipped()
+	if keptEarlier+noneAccepted == 0 {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "synapse-cli: the last delivered revision was skipped for %d pairs of document and advisory id: %d keep an earlier revision accepted in this run, %d have no earlier revision remaining current from this run\n",
+		keptEarlier+noneAccepted, keptEarlier, noneAccepted)
+}
+
+// writeCSAFCoverageWarning prints one warning line per Red Hat platform stream (or package class) whose
+// bindings a CSAF import read but could not associate, so an unresolved stream is visible instead of reading
+// as a complete catalog. It prints nothing when every binding was associated.
+func writeCSAFCoverageWarning(w io.Writer, coverage ownadvisory.CSAFCoverage) {
+	if coverage.Empty() {
+		return
+	}
+	total := strconv.Itoa(coverage.BindingCount())
+	if coverage.Truncated() {
+		// A capped entry or an omitted platform means the retained rows undercount the input.
+		total = "at least " + total
+	}
+	_, _ = fmt.Fprintf(w, "synapse-cli: warning: %s Red Hat package bindings in the CSAF input were not associated with a package:\n", total)
+	for _, entry := range coverage.Unresolved {
+		count := strconv.Itoa(entry.Bindings)
+		if entry.AtBound {
+			count = "at least " + count
+		}
+		platform := entry.PlatformID
+		if entry.PlatformCPE != "" {
+			platform += " (" + entry.PlatformCPE + ")"
+		}
+		_, _ = fmt.Fprintf(w, "synapse-cli: warning:   %s: %s, %s bindings\n", printable(platform), entry.Reason, count)
+	}
+	if coverage.EntriesTruncated {
+		_, _ = fmt.Fprintf(w, "synapse-cli: warning:   further platform entries were not itemised; their bindings are not in the total\n")
+	}
 }
 
 // stderrAudit keeps scan actions attributable without a database
@@ -1479,8 +1801,10 @@ func loadSynapseignore(dir string) (suppression.Ruleset, error) {
 }
 
 // applySuppressions drops findings matched by an active .synapseignore rule and returns the kept set plus
-// the count suppressed. Non-line findings still match by rule key / advisory id.
-func applySuppressions(findings []finding.Finding, rs suppression.Ruleset, now time.Time) ([]finding.Finding, int) {
+// the count suppressed. Non-line findings still match by rule key / advisory id. advisoryIDs maps a finding's
+// dedup key to every id its advisory goes by (vulnerability.MatchIDsByDedupKey), so a rule naming a CVE
+// still matches a finding reported under the GHSA that aliases it; nil matches the reported id only.
+func applySuppressions(findings []finding.Finding, rs suppression.Ruleset, advisoryIDs map[string][]string, now time.Time) ([]finding.Finding, int) {
 	if len(rs) == 0 {
 		return findings, 0
 	}
@@ -1488,7 +1812,8 @@ func applySuppressions(findings []finding.Finding, rs suppression.Ruleset, now t
 	suppressed := 0
 	for _, f := range findings {
 		file, _, _ := findingFileLine(f)
-		if _, ok := rs.Suppress([]string{f.RuleKey, string(f.AdvisoryID)}, file, now); ok {
+		keys := append([]string{f.RuleKey, f.AdvisoryID}, advisoryIDs[f.DedupKey]...)
+		if _, ok := rs.Suppress(keys, file, now); ok {
 			suppressed++
 			continue
 		}
@@ -1571,7 +1896,7 @@ func selectSBOMGenerator(cfg config.Config) (ports.SBOMGenerator, error) {
 	return reg, nil
 }
 
-func run(path string, failOn shared.Severity, mode, priority, minConfidence, baseRef string, baseExplicit, ignoreUnfixed, image, offline, jsonOut, sarifOut bool, sarifPath string, sbomOut, includeTest, verifySecrets, requireComplete bool, push pushTarget) error {
+func run(path string, failOn shared.Severity, mode, priority, minConfidence, baseRef string, baseExplicit, ignoreUnfixed, image bool, platform string, pin ports.ImagePin, offline, jsonOut, sarifOut bool, sarifPath string, sbomOut, includeTest, verifySecrets, requireComplete, failOnUnknown bool, push pushTarget) error {
 	// An image target is an OCI reference (acquired in-process into an OCI layout); a local
 	// target is a filesystem path that must be absolute for the scope check.
 	target := strings.TrimSpace(path)
@@ -1586,6 +1911,17 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 	// single-tenant dogfood path, so bind the default tenant, same as the other CLI commands.
 	ctx := shared.WithTenant(context.Background(), shared.DefaultTenant)
 	cfg := config.Load()
+	// A malformed typed setting and an out-of-range finding budget are invalid invocations (exit 2).
+	// Check both before the database, network or target is touched, so a failure there cannot turn a
+	// misconfiguration into exit 3. Image mode skips source SAST, so the budget does not apply to it.
+	if err := cfg.ValidateSettingSyntax(); err != nil {
+		return usageFailed("%v", err)
+	}
+	if cfg.SASTEnabled && !image {
+		if err := cfg.ValidateSASTFindingBudget(); err != nil {
+			return usageFailed("%v", err)
+		}
+	}
 	if verifySecrets { // --verify-secrets opts this run into active secret verification (default-off)
 		cfg.SecretVerifyEnabled = true
 	}
@@ -1621,30 +1957,13 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 	// policy allows it) plus the owned advisory store, which is the primary source; Grype is NOT in the
 	// default and joins only when an operator lists it explicitly
 	// (SYNAPSE_DETECTION_SOURCES=osv,grype,advisory-store) as a distro cross-check.
-	var osvSrc ports.DetectionSource
-	if egress.OSV {
-		prov.VulnDBSource = "osv.dev"
-		osvSrc = osv.New(cfg.OSVBaseURL, nil)
-	}
-	// advisory-store is Synapse's OWNED matcher over its own advisory corpus; it is available when a
-	// populated Postgres corpus is configured (SYNAPSE_DB_DSN, synced via `synapse-cli sync-advisories`).
-	// Without it the candidate stays nil and a request for it is skipped, so an owned-only scan needs
-	// the corpus present. This is what lets the CLI run first-party (SYNAPSE_DETECTION_SOURCES=advisory-store).
-	var advStore ports.DetectionSource
-	if cfg.DBDSN != "" {
-		pool, perr := postgres.Connect(ctx, cfg.DBDSN)
-		if perr != nil {
-			return fmt.Errorf("connect owned advisory store: %w", perr)
-		}
-		advStore = ownadvisory.New(postgres.NewAdvisoryRepository(pool))
-	}
-	detectionSources, detErr := scacompose.ResolveDetectionSources(cfg, scacompose.DetectionCandidates{
-		Grype:         grype.New(cfg.GrypeBin, cfg.GrypeDBDir),
-		OSV:           osvSrc,
-		AdvisoryStore: advStore,
-	}, nil)
+	// --mode licenses matches nothing, so it builds no source and needs no advisory database.
+	detectionSources, detErr := resolveCLIDetectionSources(ctx, cfg, mode, egress.OSV, defaultDetectionDeps())
 	if detErr != nil {
-		return fmt.Errorf("resolve detection sources: %w", detErr)
+		return detErr
+	}
+	if egress.OSV && modeMatchesVulnerabilities(mode) {
+		prov.VulnDBSource = "osv.dev"
 	}
 	if egress.offline() {
 		// Make the reduced-coverage mode visible: the operator chose lower recall for no egress. Leaving
@@ -1697,12 +2016,16 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 	}
 	sca.SetProjectAnalysisCompletionTimeout(cfg.ProjectAnalysisCompletionTimeout)
 	sca.SetProjectComparisonSource(&gitdiff.ComparisonSource{})
+	// A pushed analysis runs the checks a server analysis runs. A missing synapse-ast is recorded as such.
+	astProvider := ast.New(cfg.ASTBin)
 	sca.SetCodeQuality(codequality.New(
 		codeanalysis.New(),
 		codequality.WithDuplication(duplication.New(0)),
 		codequality.WithInventory(codeinventory.New()),
 		codequality.WithCoupling(coupling.New(jsimports.New())),
-		codequality.WithComplexityMetricsOnly(ast.New(cfg.ASTBin)),
+		codequality.WithComplexityMetricsOnly(astProvider),
+		codequality.WithStructuralAnalyzer(astProvider),
+		codequality.WithBugs(astProvider),
 		codequality.WithGitHistory(githistory.New(), cfg.ProjectGitComparisonDepth),
 	))
 	sca.SetGateDecoder(qualityprofile.LoadGateBytes)
@@ -1775,17 +2098,62 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 		sca.SetJVMReachability(jvmreach.New())
 	}
 	sca.SetSourceEngineSelection(cfg.SASTEnabled && !image, cfg.SecretScanEnabled, cfg.MisconfigEnabled)
+	// Semantic taint is an API and worker capability. Its witnesses are gated judgments minted through the
+	// propose-verify-confirm lifecycle, which needs the judgment store this process does not have, and
+	// pattern evidence is not a substitute for semantic proof. Record the selection with Supported=false so
+	// the engine outcome states that this entry point does not run it, rather than reporting it as an engine
+	// nobody asked for, and say so once on stderr when the operator selected one.
+	sca.SetTaintSelection(scauc.TaintSelection{
+		Supported:  false,
+		Go:         cfg.TaintEnabled,
+		Python:     cfg.PythonTaintEnabled,
+		JavaScript: cfg.JsTaintEnabled,
+		Java:       cfg.JavaTaintEnabled,
+	})
+	if modeMatchesVulnerabilities(mode) {
+		if selected := selectedSemanticEngines(cfg); len(selected) > 0 {
+			fmt.Fprintf(os.Stderr, "synapse-cli: %s selected but NOT run here - semantic taint mints gated judgments and runs in synapse-api/synapse-worker; this scan reports those engines as not applicable\n",
+				strings.Join(selected, ", "))
+		}
+	}
+	// The diff is read before the scan, so static analysis can look at the changed lines separately.
+	var changed gitdiff.ChangedLines
+	if baseRef != "" {
+		var derr error
+		changed, derr = gitdiff.Changed(ctx, target, baseRef)
+		if derr != nil {
+			// An explicit --base that cannot be diffed is a user error and fails the scan. An
+			// auto-derived pull-request base (origin/<target>) is often unfetched on a shallow CI
+			// checkout, so degrade: warn and skip new-code scoping rather than fail the run — the
+			// server re-bases the New Code against the target branch on its own.
+			if baseExplicit {
+				return fmt.Errorf("new-code diff vs %q: %w", baseRef, derr)
+			}
+			changed = nil
+			fmt.Fprintf(os.Stderr, "synapse-cli: new-code base %s is not available (%v); scanning without new-code scoping\n", baseRef, derr)
+		}
+	}
+	var newCode *newCodeSAST
 	if cfg.SASTEnabled && !image {
-		sca.SetSASTAnalyzer(sastAnalyzer()) // deterministic pattern-SAST (CI-friendly)
-	} else if cfg.SASTEnabled && image {
+		analyzer, err := sastAnalyzer(cfg)
+		if err != nil {
+			return err
+		}
+		if changed != nil {
+			newCode = &newCodeSAST{Analyzer: analyzer, scope: newCodeSASTScope{changed: changed}}
+			sca.SetSASTAnalyzer(newCode)
+		} else {
+			sca.SetSASTAnalyzer(analyzer) // deterministic pattern-SAST (CI-friendly)
+		}
+	} else if modeMatchesVulnerabilities(mode) && cfg.SASTEnabled && image {
 		// Source SAST over an assembled image rootfs is low-value (compiled artifacts, vendored trees)
 		// and scans the whole filesystem, which times out on large images. Scan SAST at the SOURCE repo.
 		fmt.Fprintln(os.Stderr, "synapse-cli: image mode – source SAST skipped (run SAST at source; image scan covers SCA/OS-CVE + secret + misconfig)")
 	}
 	if cfg.SecretScanEnabled {
-		sca.SetSecretScanner(secretscan.New())                // deterministic, redacted secret scan (CI-friendly)
-		sca.SetIncludeTestSecrets(includeTest)                // by default suppress test/fixture/docs/detector-pattern secrets (fake creds)
-		sca.SetSecretHistoryEnabled(cfg.SecretHistoryEnabled) // opt-in: also scan git history for committed-then-removed secrets
+		sca.SetSecretScanner(secretscan.New().WithOwnCheckout()) // deterministic, redacted secret scan (CI-friendly)
+		sca.SetIncludeTestSecrets(includeTest)                   // by default suppress test/fixture/docs/detector-pattern secrets (fake creds)
+		sca.SetSecretHistoryEnabled(cfg.SecretHistoryEnabled)    // opt-in: also scan git history for committed-then-removed secrets
 		if cfg.SecretVerifyEnabled {
 			// --verify-secrets (D6.3): confirm each detected credential is live via one read-only provider
 			// call. Sends the raw secret to its issuing provider over the network; opt-in, rate-limited, and
@@ -1929,28 +2297,35 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 			scanOpts.LineCoverage = &report
 		}
 	}
-	res, err := sca.ScanWithOptions(ctx, "synapse-cli", eng.ID, ports.AcquireRequest{Kind: acqKind, Value: target}, scanOpts)
+	res, err := sca.ScanWithOptions(ctx, "synapse-cli", eng.ID, ports.AcquireRequest{Kind: acqKind, Value: target, Platform: platform, ImagePin: pin}, scanOpts)
 	if err != nil {
 		return fmt.Errorf("scan: %w", err)
 	}
+	scanFindings := len(res.Findings)
+	filters := resultFilters{FindingsBefore: scanFindings, MinConfidence: minConfidence}
 	if minConfidence != "" {
 		res.Findings = filterByConfidence(res.Findings, minConfidence)
+		filters.BelowMinConfidence = scanFindings - len(res.Findings)
 	}
-	if baseRef != "" {
-		changed, derr := gitdiff.Changed(ctx, target, baseRef)
-		if derr != nil {
-			// An explicit --base that cannot be diffed is a user error and fails the scan. An
-			// auto-derived pull-request base (origin/<target>) is often unfetched on a shallow CI
-			// checkout, so degrade: warn and skip new-code scoping rather than fail the run — the
-			// server re-bases the New Code against the target branch on its own.
-			if baseExplicit {
-				return fmt.Errorf("new-code diff vs %q: %w", baseRef, derr)
-			}
-			fmt.Fprintf(os.Stderr, "synapse-cli: new-code base %s is not available (%v); scanning without new-code scoping\n", baseRef, derr)
+	// A Project analysis describes the whole Project. A pull-request base the CLI found by itself therefore
+	// scopes only the local report and gates, and the full findings are recorded. An explicit --base limits
+	// what is recorded too, and the result says so.
+	var recordedFindings []finding.Finding
+	var recordedChanges []projectanalysis.FileChange
+	changedLinesOnly := false
+	if changed != nil {
+		before := len(res.Findings)
+		if baseExplicit {
+			changedLinesOnly = true
 		} else {
-			before := len(res.Findings)
-			res.Findings = scopeToNewCode(res.Findings, changed)
-			fmt.Fprintf(os.Stderr, "synapse-cli: scoped to new code vs %s (%d of %d findings on changed lines; dependency/license findings kept)\n", baseRef, len(res.Findings), before)
+			recordedFindings, recordedChanges = slices.Clone(res.Findings), changed.FileChanges()
+		}
+		res.Findings = scopeToNewCode(res.Findings, changed)
+		filters.Base, filters.OutsideChangedLines = baseRef, before-len(res.Findings)
+		fmt.Fprintf(os.Stderr, "synapse-cli: scoped to new code vs %s (%d of %d findings on changed lines; dependency/license findings kept)\n", baseRef, len(res.Findings), before)
+		if newCode != nil && !newCode.changedLinesChecked && sastRequired(res) {
+			filters.ChangedLinesIncomplete = true
+			fmt.Fprintf(os.Stderr, "synapse-cli: WARNING %s\n", changedLinesIncompleteNote)
 		}
 	}
 	if !image { // .synapseignore lives in the repo; not applicable to an image reference
@@ -1959,19 +2334,28 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 			return ierr
 		}
 		now := time.Now()
-		var suppressed int
-		res.Findings, suppressed = applySuppressions(res.Findings, ignoreRules, now)
-		if suppressed > 0 {
-			fmt.Fprintf(os.Stderr, "synapse-cli: .synapseignore suppressed %d finding(s)\n", suppressed)
+		matchIDs := vulnerability.MatchIDsByDedupKey(res.Vulnerabilities)
+		res.Findings, filters.Synapseignore = applySuppressions(res.Findings, ignoreRules, matchIDs, now)
+		if recordedFindings != nil {
+			recordedFindings, _ = applySuppressions(recordedFindings, ignoreRules, matchIDs, now)
+		}
+		if filters.Synapseignore > 0 {
+			fmt.Fprintf(os.Stderr, "synapse-cli: .synapseignore suppressed %d finding(s)\n", filters.Synapseignore)
 		}
 		for _, e := range ignoreRules.Expired(now) {
 			fmt.Fprintf(os.Stderr, "synapse-cli: WARNING .synapseignore suppression expired %s (rule=%q path=%q) — its findings are NOT suppressed; renew or remove it\n", e.Expires.Format("2006-01-02"), e.RuleKey, e.Path)
 		}
 	}
 
+	filters.FindingsReported = len(res.Findings)
+	markComplianceScope(res, scanFindings)
+
 	// Report advisory opinions separately from the smaller policy-authorized gate-exempt set.
 	fpSuspect := res.SuspectedFPKeys()
 	fpGateExempt := res.AIGateExemptKeys()
+	// The --fail-on decision is computed before any output, so the notices, the --json and SARIF results
+	// and the exit code report the same counts.
+	findingGateResult := evaluateFindingGate(res, failOn, failOnUnknown, includeTest, fpGateExempt)
 	fpGateExemptions := res.AIGateExemptions()
 	fpWouldExempt := res.AIWouldGateExemptKeys()
 	fpReview := res.AIReviewRequiredKeys()
@@ -1989,36 +2373,26 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 
 	status := pushStatusWriter(jsonOut, sbomOut, sarifOut, sarifPath)
 
-	switch {
-	case sbomOut:
-		// CycloneDX to stdout, so nothing else mixes in. This is the SAME renderer the engagement
-		// export uses (#412 req 5): a release SBOM produced by a separate path could drift from the one
-		// customers get, and an engine we would not trust to describe our own artifact has no business
-		// describing theirs.
-		doc, mErr := scauc.MarshalCycloneDX(res.SBOM, res.Target, time.Now().UTC())
-		if mErr != nil {
-			return mErr
-		}
-		// A short write to stdout is a truncated SBOM, which must not read as a successful one.
-		if _, wErr := os.Stdout.Write(append(doc, '\n')); wErr != nil {
-			return fmt.Errorf("write sbom: %w", wErr)
-		}
-	case sarifOut:
-		// SARIF 2.1.0 for a code-scanning uploader (e.g. GitHub codeql-action/upload-sarif), to stdout so
-		// nothing else mixes in. Covers every finding kind (SCA/SAST/secret/misconfig); first-party kinds
+	buildSARIF := func() ([]byte, error) {
+		// SARIF 2.1.0 for a code-scanning uploader (e.g. GitHub codeql-action/upload-sarif), written to a
+		// file or to stdout alone. Covers every finding kind (SCA/SAST/secret/misconfig); first-party kinds
 		// carry a file:line physical location. Map each component@version to the manifest it was found in
 		// so SCA findings get a physical location too (GitHub rejects logical-only locations). The
 		// --fail-on gate below still sets the exit code, so the same run both annotates and gates.
 		manifestByComp := map[string]string{}
 		if res.SBOM != nil {
-			for _, c := range res.SBOM.Components {
-				// SBOM Location is often workspace-rooted with a leading "/" (Syft's dir-scan convention);
-				// a code-scanning UI wants a repo-relative path, so drop any leading slash (a no-op when
-				// absent). If two components share name@version, last write wins – any declaring manifest
-				// is fine for the annotation.
-				if loc := strings.TrimPrefix(c.Location, "/"); loc != "" {
-					manifestByComp[c.Name+"@"+c.Version] = loc
+			if image {
+				for _, c := range res.SBOM.Components {
+					// An image's paths are inside the image, not in a repository; Syft roots them at "/", which
+					// is dropped. If two components share name@version, last write wins.
+					if loc := strings.TrimPrefix(c.Location, "/"); loc != "" {
+						manifestByComp[c.Name+"@"+c.Version] = loc
+					}
 				}
+			} else {
+				// A local directory is scanned in place, so a manifest's recorded path is placed relative to it,
+				// the way secret and SAST results already are (#1665).
+				manifestByComp = sarifManifestPaths(target, res.SBOM.Components)
 			}
 		}
 		manifestFor := func(f finding.Finding) string {
@@ -2043,39 +2417,80 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 		}
 		ruleMeta, rerr := exportcompose.SARIFRuleMeta(ctx)
 		if rerr != nil {
-			return fmt.Errorf("load rule catalog for sarif: %w", rerr)
+			return nil, fmt.Errorf("load rule catalog for sarif: %w", rerr)
 		}
-		out, err := exportuc.MarshalSARIF(res.Findings, res.ToolVersions["synapse"], exportuc.SARIFOptions{
+		out, err := exportuc.MarshalSARIF(res.Findings, res.ToolVersions["synapse"], scanSARIFOptions(res, exportuc.SARIFOptions{
 			Manifest: manifestFor, Fix: fixFor, AIGateExemption: exemptionFor, RuleMeta: ruleMeta,
-		})
+			RunProperties: scanSARIFProperties(res, findingGateResult, filters),
+			Notifications: sarifNotifications(res, filters),
+		}))
 		if err != nil {
-			return fmt.Errorf("encode sarif: %w", err)
+			return nil, fmt.Errorf("encode sarif: %w", err)
 		}
-		if sarifPath != "" {
-			// 0o644: a code-scanning uploader in the same job reads it, and it carries no secret.
-			if err := os.WriteFile(sarifPath, append(out, '\n'), 0o644); err != nil {
-				return fmt.Errorf("write sarif %s: %w", sarifPath, err)
-			}
-			printReport(target, res)
-			fmt.Printf("  sarif: %s\n", sarifPath)
-			break
+		return out, nil
+	}
+
+	// SARIF bound for a file is written first and owns nothing on stdout, so it combines with --json or
+	// --sbom: a pipeline gets the machine-readable result and the code-scanning upload from one scan
+	// (#1665). The other modes below each own stdout.
+	if sarifOut && sarifPath != "" {
+		out, err := buildSARIF()
+		if err != nil {
+			return err
+		}
+		// 0o644: a code-scanning uploader in the same job reads it, and it carries no secret.
+		if err := os.WriteFile(sarifPath, append(out, '\n'), 0o644); err != nil {
+			return fmt.Errorf("write sarif %s: %w", sarifPath, err)
+		}
+	}
+	switch {
+	case sbomOut:
+		// CycloneDX to stdout, so nothing else mixes in. This is the SAME renderer the engagement
+		// export uses (#412 req 5): a release SBOM produced by a separate path could drift from the one
+		// customers get, and an engine we would not trust to describe our own artifact has no business
+		// describing theirs.
+		doc, mErr := marshalScanCycloneDX(res, time.Now().UTC())
+		if mErr != nil {
+			return mErr
+		}
+		// A short write to stdout is a truncated SBOM, which must not read as a successful one.
+		if _, wErr := os.Stdout.Write(append(doc, '\n')); wErr != nil {
+			return fmt.Errorf("write sbom: %w", wErr)
+		}
+		// Deferred like the --json summary, so a failed required step is the last thing on stderr ahead
+		// of the gate verdict main reports. Stdout keeps the document alone.
+		defer writeSBOMCoverageDiagnostic(os.Stderr, res)
+	case sarifOut && sarifPath == "":
+		out, err := buildSARIF()
+		if err != nil {
+			return err
 		}
 		if _, err := os.Stdout.Write(append(out, '\n')); err != nil {
 			return fmt.Errorf("write sarif: %w", err)
 		}
+		defer writeScanCompletionSummary(os.Stderr, res) // deferred like the --json summary below
 	case jsonOut:
 		// Machine-readable full scan result (for CI / tooling / cross-scanner comparison), to stdout so the
 		// human report never mixes in. The --fail-on gate below still sets the exit code.
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		if err := enc.Encode(res); err != nil {
+		if err := enc.Encode(scanJSONDocument{ScanResult: res, Gate: findingGateResult, Filters: filters}); err != nil {
 			return fmt.Errorf("encode json result: %w", err)
 		}
 		// Deferred so it is the last thing the scan prints on every path, a failed push included,
 		// ahead of the gate verdict main reports.
 		defer writeScanCompletionSummary(os.Stderr, res)
 	default:
-		printReport(target, res)
+		if w := scauc.ImageIndexPlatformWarning(res.Image); w != "" {
+			fmt.Fprintf(os.Stderr, "synapse-cli: warning: %s\n", w)
+		}
+		printReport(target, res, pin.Manifest != "")
+		for _, note := range filters.notes() {
+			fmt.Printf("  note: %s\n", note)
+		}
+		if sarifOut && sarifPath != "" {
+			fmt.Printf("  sarif: %s\n", sarifPath)
+		}
 	}
 
 	if push.enabled() {
@@ -2086,7 +2501,7 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 			if rerr != nil {
 				return fmt.Errorf("load rule catalog for the engagement ingest: %w", rerr)
 			}
-			document, merr := exportuc.MarshalSARIF(res.Findings, buildinfo.App(), exportuc.SARIFOptions{RuleMeta: ruleMeta})
+			document, merr := exportuc.MarshalSARIF(res.Findings, buildinfo.App(), scanSARIFOptions(res, exportuc.SARIFOptions{RuleMeta: ruleMeta}))
 			if merr != nil {
 				return fmt.Errorf("encode findings for the engagement ingest: %w", merr)
 			}
@@ -2101,7 +2516,7 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 				if res.SBOM == nil {
 					fmt.Fprintln(os.Stderr, "warning: --push-sbom was given but the scan produced no SBOM")
 				} else {
-					document, serr := json.Marshal(res.SBOM)
+					document, serr := marshalScanCycloneDX(res, time.Now().UTC())
 					if serr != nil {
 						return fmt.Errorf("encode sbom for the engagement import: %w", serr)
 					}
@@ -2116,13 +2531,21 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 			}
 		}
 		if push.pushesAnalysis() {
-			analysis, console, perr := pushAnalysis(pushCtx, pushHTTPClient(), push, res)
+			analysis, console, perr := pushAnalysis(pushCtx, pushHTTPClient(), push, projectResult(res, recordedFindings, recordedChanges, changedLinesOnly))
 			if perr != nil {
 				// A pipeline that asked for its result to be recorded must not go green because the
 				// record silently did not happen, so this is a failure whatever the local gate says.
 				return fmt.Errorf("record analysis on the server: %w", perr)
 			}
-			reportPush(analysis, console)
+			reportPush(os.Stderr, analysis, console)
+			switch {
+			case changedLinesOnly && !analysis.ChangedLinesOnly:
+				fmt.Fprintln(os.Stderr, "synapse-cli: WARNING: --base limited this result to changed lines, but the server is too old to tell. It may show the result as the Project total and compare the next analysis with it. Upgrade the server, or push without --base.")
+			case changedLinesOnly:
+				fmt.Fprintln(os.Stderr, "synapse-cli: --base limited this result to changed lines, so the server keeps it in the history as partial: it does not change the Project overview and is not a baseline. Push without --base to record the Project.")
+			case recordedFindings != nil:
+				fmt.Fprintln(os.Stderr, "synapse-cli: the local report covers changed lines; the full result was recorded, and the server compares it with the target branch")
+			}
 			if push.source {
 				// Best-effort on purpose: the analysis is already recorded and its gate already decided, so
 				// failing the pipeline here would turn a Code-view convenience into a build break. The
@@ -2144,42 +2567,9 @@ func run(path string, failOn shared.Severity, mode, priority, minConfidence, bas
 		}
 	}
 
-	gate := shared.SeverityRank(failOn)
-	accepted := res.SuppressedKeys() // .synapseignore/VEX accepted-risk: reported + sealed, but exempt from the gate
-	verify := res.NeedsVerifyKeys()  // precise-mode needs-verify: lower-confidence, exempt from the gate too
-	over := 0
-	bgExempt := 0 // background-scope (test/fixture/example/...) findings held back from the gate
-	fpExempt := 0 // verified low-risk AI consensus findings held back from the gate
-	for _, f := range res.Findings {
-		if accepted[f.DedupKey] || verify[f.DedupKey] {
-			continue
-		}
-		if shared.SeverityRank(f.Severity) < gate {
-			continue
-		}
-		// A finding in a test/fixture/example/benchmark/docs path is background, not production risk. It
-		// stays reported (retain-and-mark) but does NOT fail the gate unless --include-test is set —
-		// this is what stops a deliberately-insecure test fixture from breaking CI.
-		if !includeTest && sbom.IsBackgroundScope(f.Scope) {
-			bgExempt++
-			continue
-		}
-		// Only a distinct-model consensus that cleared the deterministic human-review floor may affect
-		// the gate. A single-model or high-risk suspected-FP remains visible AND gating.
-		if fpGateExempt[f.DedupKey] {
-			fpExempt++
-			continue
-		}
-		over++
-	}
-	if bgExempt > 0 {
-		fmt.Fprintf(os.Stderr, "synapse-cli: %d background/test-scope finding(s) at or above %s reported but exempt from the gate (use --include-test to gate them)\n", bgExempt, failOn)
-	}
-	if fpExempt > 0 {
-		fmt.Fprintf(os.Stderr, "synapse-cli: %d verified low-risk false-positive candidate(s) at or above %s held back from the gate by policy (reported; not deleted)\n", fpExempt, failOn)
-	}
-	if over > 0 {
-		return fmt.Errorf("%d finding(s) at or above %s", over, failOn)
+	findingGateResult.writeNotices(os.Stderr)
+	if err := findingGateResult.verdict(); err != nil {
+		return err
 	}
 	if err := completeCoverageGate(res, requireComplete); err != nil {
 		return err
@@ -2194,7 +2584,7 @@ func completeCoverageGate(res *scauc.ScanResult, required bool) error {
 	if !required || res.EngineCoverage.Complete() {
 		return nil
 	}
-	return fmt.Errorf("required scan coverage is %s (%d/%d required engine(s) completed)", res.EngineCoverage.Status, res.EngineCoverage.Completed, res.EngineCoverage.Required)
+	return gateFailed("required scan coverage is %s (%d/%d required engine(s) completed)", res.EngineCoverage.Status, res.EngineCoverage.Completed, res.EngineCoverage.Required)
 }
 
 // formatToolVersions renders the tool-version map as a stable, readable list. Printing the map with %v
@@ -2267,14 +2657,33 @@ func formatFindingKinds(findings []finding.Finding) string {
 	return " – " + strings.Join(groups, " · ")
 }
 
-func printReport(target string, res *scauc.ScanResult) {
+func markComplianceScope(res *scauc.ScanResult, scanFindings int) {
+	if res.Compliance != nil && scanFindings > len(res.Findings) {
+		res.Compliance.InputScope = "scan_before_cli_filters"
+	}
+}
+
+// marshalScanCycloneDX renders the scan's SBOM in the CycloneDX form that both the --sbom
+// output and the engagement SBOM import expect, carrying the image platform and digests.
+func marshalScanCycloneDX(res *scauc.ScanResult, created time.Time) ([]byte, error) {
+	return scauc.MarshalCycloneDXForImage(res.SBOM, res.Target, created, res.Image)
+}
+
+func printReport(target string, res *scauc.ScanResult, pinned bool) {
 	fmt.Printf("\nSynapse scan – %s\n", target)
 	fmt.Printf("  tools: %s · vuln-db: %s\n", formatToolVersions(res.ToolVersions), res.VulnDBSnapshot)
-	if w := res.Completeness.Warning; w != "" {
-		fmt.Printf("  ! INCOMPLETE SCAN: %s\n", w)
-	} else {
+	// A confident result can still carry a caveat, such as versions a resolver pinned at scan time. It stays
+	// confident and says so, with the caveat as a note; only a result that is not confident is incomplete.
+	if res.Completeness.Confident {
 		fmt.Printf("  completeness: confident (%d/%d components resolved; lockfiles %s)\n",
 			res.Completeness.ComponentsResolved, res.Completeness.ComponentsTotal, formatLockfiles(res.Completeness.Lockfiles))
+		if w := res.Completeness.Warning; w != "" {
+			fmt.Printf("  note: %s\n", w)
+		}
+	} else if w := res.Completeness.Warning; w != "" {
+		fmt.Printf("  ! INCOMPLETE SCAN: %s\n", w)
+	} else {
+		fmt.Printf("  ! INCOMPLETE SCAN: %d/%d components resolved\n", res.Completeness.ComponentsResolved, res.Completeness.ComponentsTotal)
 	}
 	if res.SBOM != nil {
 		fmt.Printf("  components: %d\n", len(res.SBOM.Components))
@@ -2284,7 +2693,14 @@ func printReport(target string, res *scauc.ScanResult) {
 		if img.Digest != "" {
 			fmt.Printf(" @ %s", img.Digest)
 		}
-		fmt.Printf(" (%s/%s)\n", img.OS, img.Architecture)
+		fmt.Printf(" (%s)\n", img.PlatformString())
+		if img.IndexDigest != "" {
+			if pinned {
+				fmt.Printf("    index: %s, not scanned: %s\n", img.IndexDigest, strings.Join(img.UnscannedPlatforms, ", "))
+			} else {
+				fmt.Printf("    index: %s, not scanned: %s (use --platform to pick one, or --platform all)\n", img.IndexDigest, strings.Join(img.UnscannedPlatforms, ", "))
+			}
+		}
 		fmt.Printf("    layers: %d total – %d base (estimated OS/distro), %d application\n",
 			len(img.Layers), img.BaseLayerCount, len(img.Layers)-img.BaseLayerCount)
 	}
@@ -2362,6 +2778,9 @@ func printReport(target string, res *scauc.ScanResult) {
 		fmt.Printf("  remediation SLA: %d assessed, %d overdue (policy %s)\n",
 			len(res.SLAs), overdue, res.SLAs[0].Assessment.Result.ConfigVersion)
 	}
+	if note := severityFloorNote(res); note != "" {
+		fmt.Printf("  note: %s\n", note)
+	}
 	if res.VulnsBelowThreshold > 0 {
 		fmt.Printf("  ! %d detected vulnerabilities are BELOW the '%s' severity floor and were NOT promoted "+
 			"(set SYNAPSE_FINDING_MIN_SEVERITY=info to promote every detected vuln)\n", res.VulnsBelowThreshold, res.MinSeverity)
@@ -2371,6 +2790,10 @@ func printReport(target string, res *scauc.ScanResult) {
 	}
 	for _, w := range res.SourceWarnings {
 		fmt.Printf("  ! %s\n", w)
+	}
+	writeIaCUnprocessedInputs(os.Stdout, res.IaCUnprocessedInputs, res.EngineOutcomes)
+	for _, note := range resultLimitNotes(res) {
+		fmt.Printf("  note: %s\n", note)
 	}
 	if n := len(res.SuppressedFindings); n > 0 {
 		fmt.Printf("  accepted-risk via .synapseignore: %d (still reported + evidence-sealed; exempt from --fail-on)\n", n)
@@ -2418,6 +2841,9 @@ func printReport(target string, res *scauc.ScanResult) {
 		} else if c.IgnoreUnfixed {
 			scope = " (unfixed vulns excluded)"
 		}
+		if c.InputScope == "scan_before_cli_filters" {
+			scope += " (full scan before CLI filters)"
+		}
 		// AppSec-baseline benchmark only (per-control PASS/FAIL over this scan's findings). This is NOT a
 		// framework certification or a full-framework assessment (interpretive frameworks are out of scope,
 		// docs/adr/0009); the count is over the baseline controls this scan evaluated.
@@ -2432,6 +2858,7 @@ func printReport(target string, res *scauc.ScanResult) {
 				fmt.Printf("           - %s\n", e)
 			}
 		}
+		fmt.Printf("  %s\n", narrative.CategorySummary(c.Frameworks))
 	}
 	fmt.Println()
 }
@@ -2478,4 +2905,25 @@ func countReachability(comps []sbom.Component) (referenced, unreferenced int) {
 		}
 	}
 	return referenced, unreferenced
+}
+
+// selectedSemanticEngines names the semantic taint engines the configuration selected, in a stable order.
+// The CLI does not run them; naming them is how an operator learns that this entry point will not, rather
+// than reading an outcome that says nobody asked.
+func selectedSemanticEngines(cfg config.Config) []string {
+	var out []string
+	for _, e := range []struct {
+		name string
+		on   bool
+	}{
+		{"taint_go", cfg.TaintEnabled},
+		{"taint_python", cfg.PythonTaintEnabled},
+		{"taint_javascript", cfg.JsTaintEnabled},
+		{"taint_java", cfg.JavaTaintEnabled},
+	} {
+		if e.on {
+			out = append(out, e.name)
+		}
+	}
+	return out
 }

@@ -61,6 +61,11 @@ Synapse is a security tool. Changes must preserve these:
    reached through a `WithTenant` transaction; global reference data (e.g. `advisories`) is the
    deliberate exception. Cross-tenant access must be rejected by the hostile harness.
 
+   `credentials` and `users` were the last two tables onto this rule; migrations 0281 and 0282 enforce
+   them. A read that must cross tenants on `users` (authentication by API key, the identity projection
+   writer, the identity backfill's uniqueness count) is a SECURITY DEFINER function owned by the migration
+   owner, which the `users_owner_definer` policy admits; it returns only what its caller already names.
+
 If a change would weaken any of these, please open an issue to discuss first.
 
 ## Database migrations
@@ -106,6 +111,23 @@ goose**. Two rules avoid the duplicate-version startup crash goose raises on col
 - Ensure `make build vet test typecheck` and `cd web && pnpm build` pass.
 - Use clear, conventional commit messages (`feat:`, `fix:`, `docs:`, `refactor:`, `chore:`).
 - For a user-visible change, add an entry under the `Unreleased` section of [`CHANGELOG.md`](CHANGELOG.md).
+
+## Repository assets
+
+The social preview and the README demo are generated from the repository, so regenerate them
+instead of editing the images. The scripts need Pillow, a bold sans font for the preview, and a
+monospace font for the demo.
+
+- `python3 -I scripts/assets/social_preview.py` writes `assets/social-preview.png` (1280x640,
+  under 1 MB) from `assets/logo-full-white.png`, the `--color-brand-950` token in
+  `web/src/styles/theme.css`, and a clause of the README description. The output is
+  byte-identical between runs. GitHub has no API for the social preview: a maintainer uploads
+  the file under the repository Settings > General > Social preview.
+- `python3 -I scripts/assets/record_cast.py` runs a command under a pseudo-terminal and writes an
+  asciinema v2 cast, replacing `$HOME`, the login name and every `--redact OLD=NEW` path.
+  `python3 -I scripts/assets/cast_to_gif.py docs/assets/demo/scan.cast docs/assets/demo/scan.gif`
+  renders the cast as the GIF the README shows. Record against a fresh `SYNAPSE_SCAN_CACHE_DIR`,
+  so a cached SBOM from another directory cannot replace the paths in the output.
 
 ## License
 

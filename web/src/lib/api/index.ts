@@ -6,14 +6,13 @@ export { type ReportType, type ReportBuildOptions } from './evidence'
 export { type ReconLogEvent, streamReconLogs } from './recon'
 export { type AgentStreamEvent, streamAgentSession } from './agent'
 export { type Connector, type ConnectorCreate, type ConnectorProvider } from './connectors'
-export { type ResponseRecord, type ResponsePlan, type ResponseKind, type ResponseState, type HaltResult, type PurpleVerdict, type PurpleCoverageRow, type PurpleWorkItem } from './blueteam'
+export { type ResponseRecord, type ResponsePlan, type ResponseKind, type ResponseState, type ResponseFingerprint, type HaltResult, type ResponseDispatchHalt, type ResponseHaltOutcome, type ResponseHaltStatus, type ResponsePendingVerification, type PurpleVerdict, type PurpleCoverageRow, type PurpleWorkItem } from './blueteam'
 export { type RiskStory, type RiskFinding, type RiskExposure, type RiskPath, type RiskDetection, type RiskAssetFacts } from './riskstory'
 export { type PrivacyDisposition, type PrivacyPolicy, type PrivacyAssignment, PRIVACY_CATEGORIES } from './privacy'
 export { type ReconcileRun, type ReconcileCounts, type ReconcileState, type ReconcileDiff, type ReconcileDiffClass, type ReconcileDiffCursor, type ReconcileDiffPage, type VulnerabilityOccurrenceEvent } from './vulnerability'
 export { type AttackPathResult, type AttackPath, type AttackPathNode, type AttackPathStep, type AttackPathBounds, type AttackPathQuery, type AttackPathNodeKind } from './attackpaths'
 export { type SLAPoliciesView, type SLAPolicy, type SLAConfig, type SLAWeights, type SLAThresholds, type SLADueRange, type SLADueRanges, type SLADueTier, type SLAActivateResult, nsToDays, daysToNs } from './sla'
 export { type OffensivePolicy, type OffensiveTechnique, type OffensiveLegalReview } from './offensivepolicy'
-export { type AlertTestResult, type AlertTestOutcome, AlertNotEnabledError } from './alerting'
 export { type NotificationChannel, type NotificationChannelHealth, type NotificationChannelHealthEvent, type NotificationChannelInput, type NotificationChannelType, type NotificationRule, type NotificationRuleInput, type NotificationEventType, type NotificationEventSpec, type NotificationRuleFilter, type NotificationDelivery, type NotificationDeliveryState, type NotificationSourceFailure, type NotificationAttempt, type NotificationLocale, type NotificationDataClass, type EngagementExternalNotifications, type NotificationEngagementSetting, type NotificationEngagementSettingInput, type NotificationTemplateOption, type NotificationTemplateResolution, type SlackConversation, type SlackConversations, type NotificationPersonalDefault } from './notifications'
 export { type NotificationTemplate, type NotificationTemplateDetail, type NotificationTemplateFamily, type NotificationTemplateInput, type NotificationTemplateLocale, type NotificationTemplatePreview, type NotificationTemplatePreviewEvent, type NotificationTemplatePreviewInput, type NotificationTemplatePreviewTestResult, type NotificationTemplateQuery, type NotificationTemplateStatus, type NotificationTemplateUpdateInput, type NotificationTemplateValidationError, type NotificationTemplateVersion, type NotificationTemplateWebhookPreview, type BuiltinNotificationTemplate, TEMPLATE_FAMILIES, TEMPLATE_FAMILY_FIELDS, TEMPLATE_FIELD_MAX_BYTES, TEMPLATE_LOCALES, TEMPLATE_STATUSES, TEMPLATE_VERSION_PAGE, templateValidationError } from './notification-templates'
 export { type SIEMSink, type SIEMSinkInput, type SIEMProvider, type SIEMDataClass, type SIEMAckMode, type SIEMReplay, type SIEMStatus, type SIEMPartition } from './siem'
@@ -23,7 +22,7 @@ export { type InboxItem, type InboxPreference } from './inbox'
 export { type EngagementCredential } from './engagements'
 export { type AutoVerifyResult } from './dashboard'
 export { type DetectionProvenanceCurrent, type DetectionProvenanceTransition } from './incidents'
-export { type DastProposal, type DastScanResult, type DastScanInput, type DastRun, type DastDecision, type DastProof, type RuntimeVerifyInput, type RuntimeVerifyOutcome } from './dast'
+export { type DastProposal, type DastScanResult, type DastScanInput, type DastRun, type DastRunOutcome, type DastDecision, type DastProof, type DastClaimSupport, type RuntimeVerifyInput, type RuntimeVerifyOutcome } from './dast'
 export { type TicketChoice, type TicketField, type TicketMetadata, type TicketMapping, type TicketLink, type TicketIntent, type FindingTickets, type TicketPreview, type TicketBulkResult, type TicketDataClass } from './ticketing'
 export { type ProjectSourceFinding, type ProjectSourceFindingPage, type ProjectSourceScanJob } from './project-source-findings'
 export type * from './ownership'
@@ -56,7 +55,6 @@ import { riskStoryApi } from './riskstory'
 import { attackPathsApi } from './attackpaths'
 import { slaApi } from './sla'
 import { offensivePolicyApi } from './offensivepolicy'
-import { alertingApi } from './alerting'
 import { notificationsApi } from './notifications'
 import { notificationTemplatesApi } from './notification-templates'
 import { siemApi } from './siem'
@@ -117,7 +115,6 @@ export const api = {
   ...attackPathsApi,
   ...slaApi,
   ...offensivePolicyApi,
-  ...alertingApi,
   ...notificationsApi,
   ...notificationTemplatesApi,
   ...siemApi,

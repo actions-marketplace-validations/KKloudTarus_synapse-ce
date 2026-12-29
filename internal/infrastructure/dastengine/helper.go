@@ -21,8 +21,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KKloudTarus/synapse-ce/internal/domain/dastcheck"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/dastsession"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/dastsurface"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/dastactive"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/dastcrawl"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 )
@@ -30,6 +32,14 @@ import (
 const maxProofBodyBytes = 4096
 
 var bodySecret = regexp.MustCompile(`(?i)(authorization|cookie|set-cookie|token|secret|password|session)[[:space:]]*[:=][[:space:]]*[^[:space:]"'&<,;]+`)
+
+// encodeOutcome writes the result without HTML escaping, which would grow every '<', '>', and '&'
+// in an excerpt to six bytes against the parent's output cap.
+func encodeOutcome(out io.Writer, outcome ports.DASTOutcome) error {
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(outcome)
+}
 
 // RunHelper accepts the public plan on stdin. Its request authorization protocol is
 // intentionally separate from stdin so credentials cannot cross the control channel.
@@ -54,6 +64,17 @@ func RunHelper(ctx context.Context, in io.Reader, out io.Writer) error {
 	if plan.RatePerSec > ports.DefaultDASTRatePerSec || plan.Concurrency > ports.DefaultDASTConcurrency {
 		return errors.New("invalid DAST limits")
 	}
+	// An active plan is validated before login, so a malformed one sends no request at all.
+	if plan.Active != nil {
+		if plan.Crawl == nil {
+			return errors.New("active DAST requires a crawl plan")
+		}
+		active, err := dastactive.NormalizePlan(*plan.Active)
+		if err != nil {
+			return fmt.Errorf("validate active DAST plan: %w", err)
+		}
+		plan.Active = &active
+	}
 	authorize, err := helperAuthorizer()
 	if err != nil {
 		return err
@@ -69,14 +90,21 @@ func RunHelper(ctx context.Context, in io.Reader, out io.Writer) error {
 	}
 	runner := helperRunner{base: base, client: client, session: plan.Session, authorize: authorize, interval: time.Second / time.Duration(plan.RatePerSec)}
 	if err := runner.authenticate(ctx); err != nil {
-		return json.NewEncoder(out).Encode(ports.DASTOutcome{Incomplete: true, Reason: "authentication_failed"})
+		return json.NewEncoder(out).Encode(ports.DASTOutcome{Incomplete: true, Reason: loginFailureReason(err)})
 	}
 	if plan.Crawl != nil {
-		outcome, err := runCrawl(ctx, &runner, *plan.Crawl)
+		outcome, crawl, err := runCrawlResult(ctx, &runner, *plan.Crawl)
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(out).Encode(outcome)
+		if plan.Active != nil {
+			active, err := runActive(ctx, &runner, *plan.Active, crawl)
+			if err != nil {
+				return err
+			}
+			outcome.Active = &active
+		}
+		return encodeOutcome(out, outcome)
 	}
 	outcome := ports.DASTOutcome{}
 	for _, candidate := range plan.Requests {
@@ -92,7 +120,7 @@ func RunHelper(ctx context.Context, in io.Reader, out io.Writer) error {
 	return json.NewEncoder(out).Encode(outcome)
 }
 
-func runCrawl(ctx context.Context, r *helperRunner, plan ports.DASTCrawlPlan) (ports.DASTOutcome, error) {
+func runCrawlResult(ctx context.Context, r *helperRunner, plan ports.DASTCrawlPlan) (ports.DASTOutcome, dastcrawl.Result, error) {
 	if plan.WallClock > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, plan.WallClock)
@@ -125,13 +153,14 @@ func runCrawl(ctx context.Context, r *helperRunner, plan ports.DASTCrawlPlan) (p
 		return outcome, nil
 	})
 	if err != nil {
-		return ports.DASTOutcome{}, err
+		return ports.DASTOutcome{}, dastcrawl.Result{}, err
 	}
 	reason := result.Reason
 	if reason == "context_cancelled" && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		reason = "wall_clock"
 	}
-	return ports.DASTOutcome{Observations: result.Observations, Surface: result.Surface, Coverage: result.Coverage, Incomplete: result.Incomplete, Reason: reason}, nil
+	result.Reason = reason
+	return ports.DASTOutcome{Observations: result.Observations, Surface: result.Surface, Coverage: result.Coverage, Incomplete: result.Incomplete, Reason: reason}, result, nil
 }
 
 var errAuthorizationDenied = errors.New("DAST request authorization denied")
@@ -160,15 +189,14 @@ func (r *helperRunner) runCandidate(ctx context.Context, candidate dastsurface.R
 	if method != http.MethodGet && method != http.MethodHead {
 		return ports.DASTObservation{}, false, ""
 	}
-	if err := r.live(ctx); err != nil && !r.reauthenticate(ctx) {
-		return ports.DASTObservation{}, true, "session_lost"
+	if err := r.live(ctx); err != nil {
+		if reauthErr := r.reauthenticate(ctx); reauthErr != nil {
+			return ports.DASTObservation{}, true, sessionFailureReason(err, reauthErr)
+		}
 	}
 	observation, err := r.request(ctx, method, executionURL)
 	if err != nil {
-		if errors.Is(err, errAuthorizationDenied) {
-			return ports.DASTObservation{}, true, "request_not_authorized"
-		}
-		return ports.DASTObservation{}, true, "request_failed"
+		return ports.DASTObservation{}, true, requestFailureReason(err)
 	}
 	return observation, false, ""
 }
@@ -186,18 +214,26 @@ func (r *helperRunner) authenticate(ctx context.Context) error {
 	return success(response, r.session.Success)
 }
 
-func (r *helperRunner) reauthenticate(ctx context.Context) bool {
+// reauthenticate logs in again until the session check passes or the budget is spent. The error joins
+// every failed attempt, so the caller can tell a refused session from a target it never reached.
+func (r *helperRunner) reauthenticate(ctx context.Context) error {
 	max := r.session.MaxReauth
 	if max == 0 {
 		max = dastsession.DefaultMaxReauth
 	}
+	failed := errReauthExhausted
 	for r.reauth < max {
 		r.reauth++
-		if r.authenticate(ctx) == nil && r.live(ctx) == nil {
-			return true
+		err := r.authenticate(ctx)
+		if err == nil {
+			err = r.live(ctx)
 		}
+		if err == nil {
+			return nil
+		}
+		failed = errors.Join(failed, err)
 	}
-	return false
+	return failed
 }
 
 func (r *helperRunner) live(ctx context.Context) error {
@@ -231,7 +267,7 @@ func (r *helperRunner) request(ctx context.Context, method, rawURL string) (port
 	return ports.DASTObservation{
 		Method: method, URL: proofURL(rawURL), Status: response.StatusCode,
 		BodySHA256: hex.EncodeToString(hash[:]), BodyBytes: len(body), BodyTruncated: truncated,
-		BodyExcerpt: redactExcerpt(body), Headers: redactHeaders(response.Header),
+		BodyExcerpt: redactExcerpt(body), Headers: redactHeaders(response.Header), HeadersCaptured: true,
 	}, nil
 }
 
@@ -254,6 +290,13 @@ func (r *helperRunner) do(ctx context.Context, method, rawURL string, login bool
 		req.Body = io.NopCloser(strings.NewReader(encoded))
 		req.ContentLength = int64(len(encoded))
 	}
+	return r.send(ctx, req, true)
+}
+
+// send authorizes, rate-limits, and issues one request. authorizeRedirect asks the parent to
+// authorize a Location target too; the active phase passes false because its open-redirect probe
+// expects an out-of-scope Location and the client never follows redirects.
+func (r *helperRunner) send(ctx context.Context, req *http.Request, authorizeRedirect bool) (*http.Response, error) {
 	r.applyAuth(req)
 	if err := r.authorize(ctx, canonicalRequest(req)); err != nil {
 		return nil, errAuthorizationDenied
@@ -273,9 +316,14 @@ func (r *helperRunner) do(ctx context.Context, method, rawURL string, login bool
 		if errors.Is(err, errAuthorizationDenied) {
 			return nil, errAuthorizationDenied
 		}
+		// The client's error carries the URL and the verifier's text, so only the fixed
+		// certificate category survives; every other failure keeps the generic message.
+		if reason := certificateFailureReason(err); reason != "" {
+			return nil, certificateRejection{reason: reason}
+		}
 		return nil, errors.New("send DAST request")
 	}
-	if response.StatusCode >= 300 && response.StatusCode < 400 && response.Header.Get("Location") != "" {
+	if authorizeRedirect && response.StatusCode >= 300 && response.StatusCode < 400 && response.Header.Get("Location") != "" {
 		redirect, err := response.Location()
 		if err != nil {
 			_ = response.Body.Close()
@@ -283,7 +331,7 @@ func (r *helperRunner) do(ctx context.Context, method, rawURL string, login bool
 		}
 		if err := r.authorize(ctx, ports.DASTRequest{Method: http.MethodGet, URL: proofURL(redirect.String())}); err != nil {
 			_ = response.Body.Close()
-			return nil, errAuthorizationDenied
+			return nil, errRedirectNotAuthorized
 		}
 	}
 	return response, nil
@@ -332,10 +380,10 @@ func (r *helperRunner) resolve(p string) (string, error) {
 
 func success(response *http.Response, signal dastsession.SuccessSignal) error {
 	if signal.StatusCode != 0 && response.StatusCode != signal.StatusCode {
-		return errors.New("session signal did not match")
+		return errSessionSignal
 	}
 	if signal.HeaderPresent != "" && response.Header.Get(signal.HeaderPresent) == "" {
-		return errors.New("session signal did not match")
+		return errSessionSignal
 	}
 	if signal.CookiePresent != "" {
 		present := false
@@ -345,13 +393,17 @@ func success(response *http.Response, signal dastsession.SuccessSignal) error {
 			}
 		}
 		if !present {
-			return errors.New("session signal did not match")
+			return errSessionSignal
 		}
 	}
 	if signal.BodyContains != "" {
 		body, err := io.ReadAll(io.LimitReader(response.Body, maxProofBodyBytes+1))
-		if err != nil || !strings.Contains(string(body), signal.BodyContains) {
-			return errors.New("session signal did not match")
+		if err != nil {
+			// The body could not be read, so the signal was never compared: not a credential verdict.
+			return fmt.Errorf("read session response: %w", err)
+		}
+		if !strings.Contains(string(body), signal.BodyContains) {
+			return errSessionSignal
 		}
 	}
 	return nil
@@ -444,32 +496,32 @@ func redactExcerpt(body []byte) string {
 
 // redactHeaders preserves header names and non-secret values needed by passive checks.
 func redactHeaders(headers http.Header) []string {
-	out := make([]string, 0, len(headers))
+	var hstsValues []string
+	var cookieValues []string
+	authWeakness := false
 	for name, values := range headers {
 		switch {
 		case strings.EqualFold(name, "Set-Cookie"):
-			for _, value := range values {
-				flags := map[string]bool{}
-				for _, part := range strings.Split(value, ";")[1:] {
-					name, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(part)), "=")
-					switch name {
-					case "secure", "httponly", "samesite":
-						flags[name] = true
-					}
-				}
-				var names []string
-				for _, name := range []string{"secure", "httponly", "samesite"} {
-					if flags[name] {
-						names = append(names, name)
-					}
-				}
-				out = append(out, "Set-Cookie: "+strings.Join(names, ";"))
-			}
+			cookieValues = append(cookieValues, values...)
 		case strings.EqualFold(name, "Strict-Transport-Security"):
-			out = append(out, "Strict-Transport-Security")
+			hstsValues = append(hstsValues, values...)
 		case strings.EqualFold(name, "X-Synapse-Auth-Weakness"):
-			out = append(out, "X-Synapse-Auth-Weakness")
+			authWeakness = true
 		}
+	}
+	out := make([]string, 0, len(cookieValues)+len(hstsValues)+1)
+	// Only the attribute vocabulary survives: the cookie name, value and other attributes are
+	// dropped (dastcheck.SanitizeSetCookies).
+	for _, sanitized := range dastcheck.SanitizeSetCookies(cookieValues) {
+		out = append(out, "Set-Cookie: "+sanitized)
+	}
+	// A state token replaces the value, so a report can tell a disabled, malformed or conflicting
+	// policy from a working one without storing the header (dastcheck.SanitizeHSTSHeaders).
+	for _, token := range dastcheck.SanitizeHSTSHeaders(hstsValues) {
+		out = append(out, "Strict-Transport-Security: "+token)
+	}
+	if authWeakness {
+		out = append(out, "X-Synapse-Auth-Weakness")
 	}
 	sort.Strings(out)
 	return out

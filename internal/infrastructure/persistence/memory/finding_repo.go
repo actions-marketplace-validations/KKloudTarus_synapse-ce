@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -165,6 +166,9 @@ func (r *FindingRepository) Upsert(ctx context.Context, findings []finding.Findi
 			if len(f.DirectBumps) == 0 {
 				f.DirectBumps = existing.DirectBumps
 			}
+			if f.SourceLocation == nil {
+				f.SourceLocation = existing.SourceLocation
+			}
 			// PublicExploit (D1.3) is OR-merged (monotonic any-true, mirroring the domain's any-source-KEV
 			// merge and the postgres OR): a producer that does not compute it must not clear a stored true.
 			f.PublicExploit = f.PublicExploit || existing.PublicExploit
@@ -179,14 +183,18 @@ func (r *FindingRepository) Upsert(ctx context.Context, findings []finding.Findi
 			f.Assignee = existing.Assignee
 			f.AssigneeUserID = existing.AssigneeUserID
 			f.Audit.CreatedAt = existing.Audit.CreatedAt
+			f.PagerEpisode = existing.PagerEpisode
 			f.Version = existing.Version
 			if machineChanged {
 				f.Version++
 			}
 			f.EvidenceScore = existing.EvidenceScore // moves only via SetEvidenceScore; a re-upsert never changes it – mirrors the postgres ON CONFLICT set
 			f.Priority = existing.Priority           // preserve promoted priority; PromotionStore.Apply is the only path that moves it
-		} else if f.Version <= 0 {
-			f.Version = 1
+		} else {
+			if f.Version <= 0 {
+				f.Version = 1
+			}
+			f.PagerEpisode = 1
 		}
 		byKey[key] = cloneFinding(f)
 	}
@@ -200,7 +208,7 @@ func findingMachineProjectionChanged(existing, incoming finding.Finding) bool {
 		existing.CVSSVector != incoming.CVSSVector ||
 		existing.KEV != incoming.KEV ||
 		existing.RiskScore != incoming.RiskScore ||
-		!sameStrings(existing.Sources, incoming.Sources) ||
+		!slices.Equal(existing.Sources, incoming.Sources) ||
 		existing.Confidence != incoming.Confidence ||
 		existing.Class != incoming.Class ||
 		existing.Scope != incoming.Scope ||
@@ -215,10 +223,11 @@ func findingMachineProjectionChanged(existing, incoming finding.Finding) bool {
 		existing.FixedVersion != incoming.FixedVersion ||
 		existing.PublicExploit != incoming.PublicExploit ||
 		existing.EPSSPercentile != incoming.EPSSPercentile ||
-		!sameStrings(existing.DirectBumps, incoming.DirectBumps) ||
+		!slices.Equal(existing.DirectBumps, incoming.DirectBumps) ||
 		existing.DetectionState != incoming.DetectionState ||
 		existing.RiskAssessmentID != incoming.RiskAssessmentID ||
 		!finding.EqualDataFlowTrace(existing.DataFlow, incoming.DataFlow) ||
+		!finding.EqualSourceLocation(existing.SourceLocation, incoming.SourceLocation) ||
 		!sameFindingTime(existing.EvaluatedAt, incoming.EvaluatedAt)
 }
 
@@ -258,18 +267,6 @@ func sameFindingTime(left, right *time.Time) bool {
 	return left.Equal(*right)
 }
 
-func sameStrings(left, right []string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for index := range left {
-		if left[index] != right[index] {
-			return false
-		}
-	}
-	return true
-}
-
 // UpdateStatus sets a finding's triage status with optimistic concurrency
 // (expectedVersion must match the stored version), bumping the version. Returns
 // shared.ErrConflict on a version mismatch, shared.ErrNotFound if absent.
@@ -282,6 +279,12 @@ func (r *FindingRepository) UpdateStatus(ctx context.Context, engagementID, find
 				return finding.Finding{}, fmt.Errorf("finding %s changed since you loaded it: %w", findingID, shared.ErrConflict)
 			}
 			before := cloneFinding(f)
+			if f.PagerEpisode <= 0 {
+				f.PagerEpisode = 1
+			}
+			if f.Status.PagerTerminal() && !status.PagerTerminal() {
+				f.PagerEpisode++
+			}
 			f.Status = status
 			f.Version++
 			r.data[engagementID][key] = cloneFinding(f)
@@ -443,7 +446,13 @@ func (r *FindingRepository) ListByEngagement(ctx context.Context, engagementID s
 		if ra, rb := shared.SeverityRank(a.Severity), shared.SeverityRank(b.Severity); ra != rb {
 			return ra > rb
 		}
-		return a.Title < b.Title
+		if a.Title != b.Title {
+			return a.Title < b.Title
+		}
+		if a.DedupKey != b.DedupKey {
+			return a.DedupKey < b.DedupKey
+		}
+		return a.ID < b.ID
 	})
 	return out, nil
 }

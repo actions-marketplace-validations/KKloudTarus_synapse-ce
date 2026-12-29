@@ -20,6 +20,7 @@ import { Link, NavLink, Outlet, useOutletContext, useParams } from 'react-router
 import { Button, Card, EmptyState, ErrorState, Field, Input, Pill, Select, SevBadge, Spinner, cn } from '../../components/ui'
 import { useFetch } from '../../hooks'
 import { api, ApiError } from '../../lib/api'
+import { assetReachabilityText } from '../../lib/reachability'
 import type {
   AssetCoverage,
   AssetCoverageVerdict,
@@ -117,9 +118,26 @@ export function AssetDetail() {
   const fetchedData = result?.kind === 'found' ? result.value : null
   const context: Context | null = fetchedData ? { ...fetchedData, reload: refetch } : null
 
-  if (error && !notFound) return <div className="mx-auto max-w-6xl"><ErrorState message={error} /></div>
-  if (notFound) return <EmptyState icon={Box} title="Asset not found" hint="It may not exist or belongs to another tenant." />
-  if (!context) return <Spinner label="Loading Asset…" />
+  // Each of these fills the whole route, so each one carries the only heading on the screen. A
+  // state rendered without one leaves the document with no heading at all: a screen reader lands
+  // on a page it cannot name, and the sub-tabs under /assets/:key inherit the same blank.
+  if (error && !notFound) {
+    return (
+      <div className="mx-auto max-w-6xl space-y-4">
+        <h1 className="text-2xl font-bold tracking-tight text-primary">Asset</h1>
+        <ErrorState message={error} />
+      </div>
+    )
+  }
+  if (notFound) return <EmptyState icon={Box} title="Asset not found" hint="It may not exist or belongs to another tenant." titleAs="h1" />
+  if (!context) {
+    return (
+      <div className="mx-auto max-w-6xl space-y-4">
+        <h1 className="text-2xl font-bold tracking-tight text-primary">Asset</h1>
+        <Spinner label="Loading Asset…" />
+      </div>
+    )
+  }
 
   const data = context
 
@@ -673,7 +691,7 @@ export function AssetFindings() {
                   {row.suppressedByTool && <Pill>Suppressed by tool</Pill>}
                 </div>
                 <div className="mt-1 text-xs text-tertiary">
-                  {row.engagementName} · {row.external ? 'external result' : row.finding.status} · reachability {row.reachability.state} ({row.reachability.tier}){row.reachability.status ? ` · ${row.reachability.status}` : ''}
+                  {row.engagementName} · {row.external ? 'external result' : row.finding.status} · reachability {assetReachabilityText(row.reachability)}
                 </div>
                 {row.external && row.provenance && (
                   <div className="mt-1 font-mono text-[11px] text-quaternary">

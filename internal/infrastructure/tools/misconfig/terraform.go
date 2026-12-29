@@ -1,7 +1,10 @@
 package misconfig
 
 import (
+	"context"
+	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
@@ -37,14 +40,32 @@ var (
 	// network security rule says direction = "Outbound". Without reading it, an allow-all egress rule
 	// written that way was reported as an open INGRESS rule, at high severity instead of medium.
 	tfDirectionAttr = regexp.MustCompile(`(?i)^(?:type|direction)\s*=\s*"(egress|ingress|outbound|inbound)"`)
-	tfSubBlockOpen  = regexp.MustCompile(`^(ingress|egress)\b`)
-	tfIAMWildcard   = regexp.MustCompile(`(?i)("Action"\s*:\s*"\*"|actions\s*=\s*\[\s*"\*"\s*\])`)
-	tfSecretAttr    = regexp.MustCompile(`(?i)\b(password|secret|secret_key|access_key|private_key|api_key|token)\s*=\s*"([^"]+)"`)
+	// tfEgressBool is aws_network_acl_rule's direction, declared as a bool rather than a string.
+	tfEgressBool = regexp.MustCompile(`(?i)^egress\s*=\s*(true|false)\b`)
+	// tfRuleAction is the allow/deny decision a network rule carries: rule_action on an AWS network ACL,
+	// access on an Azure network security rule, action on a GCP firewall policy rule. A rule that DENIES a
+	// range is the opposite of exposing it, so the open-CIDR predicates read this before reporting.
+	tfRuleAction = regexp.MustCompile(`(?i)^(?:rule_action|access|action)\s*=\s*"(allow|deny)"`)
+	// tfFirewallDecision is google_compute_firewall's allow/deny sub-block, which carries the same decision
+	// as a block name rather than an attribute.
+	tfFirewallDecision = regexp.MustCompile(`^(allow|deny)\s*\{`)
+	// tfBucketAttr reads the bucket an S3 hardening resource protects.
+	tfBucketAttr    = regexp.MustCompile(`^bucket\s*=\s*(.+)$`)
+	tfBucketRefName = regexp.MustCompile(`^aws_s3_bucket\.([A-Za-z0-9_-]+)\.(?:id|bucket|arn)$`)
+	tfQuotedValue   = regexp.MustCompile(`^"([^"]*)"$`)
+	tfSubBlockOpen  = regexp.MustCompile(`^(?:dynamic\s+"(ingress|egress|security_rule)"|(ingress|egress|security_rule)\b)`)
+	// The wildcard forms a policy can be written in: JSON string, JSON array, the HCL object syntax
+	// jsonencode takes, and the aws_iam_policy_document attribute. A line-level match is the fallback for a
+	// document terraform_policy.go could not evaluate, so it has to recognise every supported spelling.
+	tfIAMWildcard = regexp.MustCompile(`(?i)("Action"\s*:\s*"\*"|"Action"\s*:\s*\[\s*"\*"\s*\]|\bAction\s*=\s*"\*"|\bAction\s*=\s*\[\s*"\*"\s*\]|actions\s*=\s*\[\s*"\*"\s*\])`)
+	tfSecretAttr  = regexp.MustCompile(`(?i)\b(password|secret|secret_key|access_key|private_key|api_key|token)\s*=\s*"([^"]+)"`)
 
 	// authz — public access / over-broad grants (some case-sensitive to separate IAM "Principal" from
 	// the lower-case `principal` attribute on aws_lambda_permission).
-	tfResourceWildcard  = regexp.MustCompile(`("Resource"\s*:\s*"\*"|\bResource\s*=\s*"\*"|\bresources\s*=\s*\[\s*"\*"\s*\])`)
-	tfWildcardPrincipal = regexp.MustCompile(`("Principal"\s*:\s*"?\*|\bPrincipal\s*=\s*"\*"|\bPrincipal"?\s*[:=]\s*\{[^}]*\*|\bidentifiers\s*=\s*\[\s*"\*"\s*\])`)
+	tfResourceWildcard = regexp.MustCompile(`("Resource"\s*:\s*"\*"|"Resource"\s*:\s*\[\s*"\*"\s*\]|\bResource\s*=\s*"\*"|\bResource\s*=\s*\[\s*"\*"\s*\]|\bresources\s*=\s*\[\s*"\*"\s*\])`)
+	// The object form requires the WHOLE value to be the wildcard. An ARN that merely contains one
+	// (arn:aws:iam::123456789012:role/app-*) names a scoped set of roles, not every principal.
+	tfWildcardPrincipal = regexp.MustCompile(`("Principal"\s*:\s*"?\*|\bPrincipal\s*=\s*"\*"|\bPrincipal"?\s*[:=]\s*\{[^}]*"\*"|\bidentifiers\s*=\s*\[\s*"\*"\s*\])`)
 	tfLambdaPublic      = regexp.MustCompile(`\bprincipal\s*=\s*"\*"`)
 	tfApiNoAuth         = regexp.MustCompile(`\bauthorization\s*=\s*"NONE"`)
 	tfAzureContainerPub = regexp.MustCompile(`\bcontainer_access_type\s*=\s*"(blob|container)"`)
@@ -52,6 +73,7 @@ var (
 	tfGcpPublicMember   = regexp.MustCompile(`"(allUsers|allAuthenticatedUsers)"`)
 	tfEksPublic         = regexp.MustCompile(`\bendpoint_public_access\s*=\s*true\b`)
 	tfAzureNsgOpen      = regexp.MustCompile(`\bsource_address_prefix\s*=\s*"(\*|0\.0\.0\.0/0)"`)
+	tfAzureNsgOpenTo    = regexp.MustCompile(`\bdestination_address_prefix\s*=\s*"(\*|0\.0\.0\.0/0)"`)
 	tfAdminPolicy       = regexp.MustCompile(`AdministratorAccess`)
 
 	// crypto — in-transit / at-rest weaknesses expressed as explicit insecure values.
@@ -75,19 +97,151 @@ var (
 	tfRegistryModule = regexp.MustCompile(`^[0-9A-Za-z._-]+/[0-9A-Za-z._-]+/[0-9A-Za-z._-]+(//.+)?$`)
 )
 
-// scanTerraform runs the owned Terraform checks over one .tf file with no variable resolution.
-func scanTerraform(rel string, data []byte) []ports.MisconfigRawFinding {
-	return scanTerraformResolved(rel, data, nil)
+// tfBucketFacts binds S3 hardening resources to the bucket they protect. Terraform provider v4+ moved
+// versioning out of aws_s3_bucket into its own aws_s3_bucket_versioning resource, so a bucket that omits an
+// inline versioning block is not necessarily unversioned. The association is per bucket: an Enabled
+// versioning resource that names one bucket says nothing about the other buckets in the same module.
+type tfBucketFacts struct {
+	// pending maps "file|line" of a bucket-origin no-versioning finding to that bucket's key.
+	pending map[string]string
+	// aliases maps a literal bucket name to the bucket's key, so a versioning resource that names the bucket
+	// by its literal name rather than by reference still resolves.
+	aliases map[string]string
+	// covered holds the keys an Enabled versioning resource protects, and names the literal bucket names it
+	// protects when the reference resolved to a name rather than to a resource.
+	covered map[string]bool
+	// unbound counts Enabled versioning resources whose bucket reference did not resolve.
+	unbound int
+	// buckets is every bucket key seen, in declaration order.
+	buckets []string
 }
 
-// scanTerraformResolved runs the owned Terraform checks over one .tf file, substituting each var./local.
-// reference with its resolved literal from `resolved` before the rules run, so a misconfiguration expressed
-// through a variable (a public CIDR, encryption disabled) is caught where a literal-only match would miss
-// it. A nil/empty map makes substitution a no-op, so the single-file entry point is unchanged. Resolution
-// is conservative: `resolved` holds only UNAMBIGUOUS literals (a variable whose sources disagree is absent),
-// so substitution can only add a true positive, never manufacture one from a guessed value.
-func scanTerraformResolved(rel string, data []byte, resolved map[string]string) []ports.MisconfigRawFinding {
-	lines := strings.Split(string(data), "\n")
+func (f *tfBucketFacts) init() {
+	if f.pending == nil {
+		f.pending, f.aliases, f.covered = map[string]string{}, map[string]string{}, map[string]bool{}
+	}
+}
+
+// noteBucket records one aws_s3_bucket and the no-versioning finding it produced, if any.
+func (f *tfBucketFacts) noteBucket(name, body string, findings []ports.MisconfigRawFinding) {
+	f.init()
+	key := "aws_s3_bucket." + name
+	f.buckets = append(f.buckets, key)
+	if lit, ok := tfAttributeLiteral(body, tfBucketAttr); ok {
+		if m := tfQuotedValue.FindStringSubmatch(lit); m != nil {
+			f.aliases[m[1]] = key
+		}
+	}
+	for _, fi := range findings {
+		if fi.RuleID == "terraform-s3-no-versioning" {
+			f.pending[fmt.Sprintf("%s|%d", fi.File, fi.Line)] = key
+		}
+	}
+}
+
+// noteVersioning records one Enabled aws_s3_bucket_versioning resource and the bucket it names.
+func (f *tfBucketFacts) noteVersioning(body string) {
+	f.init()
+	lit, ok := tfAttributeLiteral(body, tfBucketAttr)
+	if !ok {
+		f.unbound++
+		return
+	}
+	if m := tfBucketRefName.FindStringSubmatch(lit); m != nil {
+		f.covered["aws_s3_bucket."+m[1]] = true
+		return
+	}
+	if m := tfQuotedValue.FindStringSubmatch(lit); m != nil {
+		f.covered["name:"+m[1]] = true
+		return
+	}
+	f.unbound++
+}
+
+// apply drops the no-versioning finding of each bucket an Enabled versioning resource actually protects.
+// A versioning resource whose bucket reference did not resolve suppresses nothing unless the module holds a
+// single bucket, because suppressing across unrelated buckets is how a real unversioned bucket disappears.
+func (f *tfBucketFacts) apply(in []ports.MisconfigRawFinding) []ports.MisconfigRawFinding {
+	f.init()
+	if len(f.covered) == 0 && f.unbound == 0 {
+		return in
+	}
+	soleBucket := ""
+	if f.unbound > 0 && len(f.buckets) == 1 {
+		soleBucket = f.buckets[0]
+	}
+	out := in[:0]
+	for _, fi := range in {
+		key, isBucketOrigin := f.pending[fmt.Sprintf("%s|%d", fi.File, fi.Line)]
+		if isBucketOrigin && fi.RuleID == "terraform-s3-no-versioning" {
+			if f.covered[key] || key == soleBucket {
+				continue
+			}
+			for lit, bucket := range f.aliases {
+				if bucket == key && f.covered["name:"+lit] {
+					key = ""
+					break
+				}
+			}
+			if key == "" {
+				continue
+			}
+		}
+		out = append(out, fi)
+	}
+	return out
+}
+
+// tfDropStructurallyAssessed removes the line-level policy rules inside a document that was already read as
+// statements. Outside such a span the line rules still run, so a policy this scan could not evaluate keeps
+// its literal detection rather than disappearing.
+func tfDropStructurallyAssessed(in []ports.MisconfigRawFinding, spans tfPolicySpans, rel string, line int) []ports.MisconfigRawFinding {
+	if spans == nil {
+		return in
+	}
+	out := in[:0]
+	for _, f := range in {
+		switch f.RuleID {
+		case "terraform-iam-wildcard", "terraform-iam-wildcard-resource", "terraform-wildcard-principal":
+			if spans.covers(rel, line, f.RuleID) {
+				continue
+			}
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// tfAttributeLiteral returns the right-hand side of the first line of body matching re.
+func tfAttributeLiteral(body string, re *regexp.Regexp) (string, bool) {
+	for _, line := range strings.Split(body, "\n") {
+		if m := re.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			return strings.TrimSpace(m[1]), true
+		}
+	}
+	return "", false
+}
+
+// scanTerraform runs the owned Terraform checks over one .tf file on its own. The file is parsed and its
+// own variable defaults and locals are resolved before the rules run; nothing outside the file is read.
+func scanTerraform(ctx context.Context, rel string, data []byte) ([]ports.MisconfigRawFinding, error) {
+	ws, err := buildTFWorkspace(ctx, []tfInputFile{{rel: rel, data: data}}, nil)
+	if err != nil {
+		return nil, err
+	}
+	out, _, _, err := ws.scanWorkspace(ctx)
+	return out, err
+}
+
+// scanTerraformText runs the owned Terraform checks over one file's NORMALIZED source: the text produced by
+// lowerTFSource, in which every attribute whose value could be evaluated carries that value instead of its
+// source spelling, with the original line numbering intact. A file that did not parse is passed through
+// unchanged, so a syntax error degrades to literal matching rather than to no scan at all. record, when not nil,
+// receives what the open-network findings open.
+func scanTerraformText(rel, text string, parsed bool, facts *tfBucketFacts, policySpans tfPolicySpans, record *tfOpenRecord) []ports.MisconfigRawFinding {
+	fromJSON := strings.HasSuffix(strings.ToLower(rel), ".tf.json")
+	source := strings.Split(text, "\n")
+	lines, places := tfUnfoldRuleLists(source, parsed)
 	var out []ports.MisconfigRawFinding
 
 	type frame struct {
@@ -98,8 +252,11 @@ func scanTerraformResolved(rel string, data []byte, resolved map[string]string) 
 	}
 	var stack []*frame
 	depth := 0
-	sawEnabledVersioning := false
-	// subBlock tracks the innermost ingress/egress sub-block so an open CIDR can be attributed to the
+	if facts == nil {
+		facts = &tfBucketFacts{}
+	}
+	facts.init()
+	// subBlock tracks the innermost ingress/egress/security_rule sub-block so an open CIDR can be attributed to the
 	// right direction; subOpenDepth is the brace depth at which it opened, used to clear it on close.
 	subBlock := ""
 	subOpenDepth := 0
@@ -113,29 +270,39 @@ func scanTerraformResolved(rel string, data []byte, resolved map[string]string) 
 	// braceStack holds the line index where each currently-open brace block started, so the innermost
 	// block a line sits in can be walked when a rule needs the block's own attributes.
 	var braceStack []int
+	// openOnLine holds the "rule|line" of each open-network finding from a line that holds several pieces.
+	openOnLine := map[string]bool{}
 
 	for i, raw := range lines {
+		place := places[i]
 		line := stripHCLComment(raw)
 		trimmed := strings.TrimSpace(line)
-		// Substitute resolved var./local. references so the rules see the effective literal value. Applied
-		// after comment stripping and before any rule so both line- and block-level checks use it.
-		trimmed = substituteTFVars(trimmed, resolved)
 		if m := tfResourceOpen.FindStringSubmatch(trimmed); m != nil {
-			stack = append(stack, &frame{typ: m[1], name: m[2], depth: depth, start: i + 1})
+			stack = append(stack, &frame{typ: m[1], name: m[2], depth: depth, start: place.line})
 		}
 		if m := tfModuleOpen.FindStringSubmatch(trimmed); m != nil {
-			stack = append(stack, &frame{typ: "module:" + m[1], name: m[1], depth: depth, start: i + 1})
+			stack = append(stack, &frame{typ: "module:" + m[1], name: m[1], depth: depth, start: place.line})
 		}
+		braces := tfBraceMask(line)
 		// The brace is expected on the same line as ingress/egress (the near-universal HCL style); a
 		// brace on the following line would miss attribution, acceptable for this depth heuristic.
-		if m := tfSubBlockOpen.FindStringSubmatch(trimmed); m != nil && strings.Contains(trimmed, "{") {
-			subBlock, subOpenDepth = m[1], depth
+		if m := tfSubBlockOpen.FindStringSubmatch(trimmed); m != nil && strings.Contains(braces, "{") {
+			name := m[1]
+			if name == "" {
+				name = m[2]
+			}
+			subBlock, subOpenDepth = name, depth
 		}
-		curType := ""
+		if place.list != "" {
+			subBlock, subOpenDepth = place.list, depth // each object of the list is a rule of its own
+		}
+		curType, curName := "", ""
 		if len(stack) > 0 {
-			curType = stack[len(stack)-1].typ
-			stack[len(stack)-1].body.WriteString(trimmed)
-			stack[len(stack)-1].body.WriteByte('\n')
+			curType, curName = stack[len(stack)-1].typ, stack[len(stack)-1].name
+			if place.first { // the block rules count the lines of the body, so it keeps the lines of the file
+				stack[len(stack)-1].body.WriteString(strings.TrimSpace(stripHCLComment(source[place.line-1])))
+				stack[len(stack)-1].body.WriteByte('\n')
+			}
 		}
 		cidrMatch := tfCIDRAttrAssign.FindStringSubmatch(trimmed)
 		cidrAttr := openCIDRAttr
@@ -144,16 +311,57 @@ func scanTerraformResolved(rel string, data []byte, resolved map[string]string) 
 		}
 		// The enclosing block's direction attribute is only read when an open CIDR is actually on the line,
 		// so the block walk costs nothing on the overwhelming majority of lines.
-		blockDir := ""
-		if cidrAttr != "" && tfOpenCIDR.MatchString(trimmed) && len(braceStack) > 0 {
-			blockDir = tfBlockDirection(lines, braceStack[len(braceStack)-1])
+		blockDir, blockAction := "", ""
+		var net *tfNetAttribution
+		if len(braceStack) > 0 && ((cidrAttr != "" && tfOpenCIDR.MatchString(trimmed)) || tfAzureNsgOpen.MatchString(trimmed) || tfAzureNsgOpenTo.MatchString(trimmed)) {
+			// A rule opened on the matched line itself (a folded or one-line block) is not the block the walk
+			// would read, so never read the enclosing block's direction, action, or ports/protocol for it.
+			if !strings.Contains(braces, "{") {
+				open := braceStack[len(braceStack)-1]
+				blockDir = tfBlockDirection(lines, open)
+				blockAction = tfBlockAction(lines, open)
+				net = tfNetworkAttribution(lines, open, places[open].line, trimmed, curType, curName, subBlock)
+			} else if subBlock != "" {
+				net = tfNetOneLineAttribution(place.line, trimmed, curType, curName, subBlock)
+			}
 		}
-		out = append(out, tfLineRules(rel, i+1, trimmed, curType, subBlock, cidrAttr, blockDir)...)
-		for n := strings.Count(line, "{"); n > 0; n-- {
-			braceStack = append(braceStack, i)
+		found := tfDropStructurallyAssessed(tfLineRules(rel, place.line, trimmed, curType, subBlock, cidrAttr, blockDir, blockAction, net), policySpans, rel, place.line)
+		if net != nil && place.list != "" {
+			for j := range found {
+				// Several rules can share this line. The first keeps the plain identity of the line, and each
+				// later one names its object and field, so it is not dropped as a repeat.
+				key := fmt.Sprintf("%s|%d", found[j].RuleID, place.line)
+				if openOnLine[key] {
+					found[j].ListItem = fmt.Sprintf("%s #%d %s", place.list, place.object, cidrAttr)
+				}
+				openOnLine[key] = true
+				if opened := net.specs[0].opened(); opened != "" && record != nil {
+					record.lists[tfRowKey(found[j])] = tfListPort{resource: curType + "." + curName, list: place.list, families: tfNetFamilies(trimmed), opened: opened}
+				}
+			}
 		}
-		for n := strings.Count(line, "}"); n > 0 && len(braceStack) > 0; n-- {
-			braceStack = braceStack[:len(braceStack)-1]
+		if net != nil && fromJSON && record != nil && subBlock != "" && !strings.HasPrefix(curType, "module:") {
+			// A JSON list is rendered as blocks on lines of their own.
+			if opened := net.specs[0].opened(); opened != "" {
+				for _, f := range found {
+					record.lists[tfRowKey(f)] = tfListPort{resource: curType + "." + curName, list: subBlock, families: tfNetFamilies(trimmed), opened: opened}
+				}
+			}
+		}
+		if record != nil {
+			for _, f := range found {
+				record.note(f, trimmed, net)
+			}
+		}
+		out = append(out, found...)
+		// Braces apply in line order, so a "}, {" line closes one list object and records the next one.
+		for _, c := range braces {
+			switch {
+			case c == '{':
+				braceStack = append(braceStack, i)
+			case c == '}' && len(braceStack) > 0:
+				braceStack = braceStack[:len(braceStack)-1]
+			}
 		}
 		switch {
 		case cidrMatch != nil && strings.Count(trimmed, "[") > strings.Count(trimmed, "]"):
@@ -162,7 +370,7 @@ func scanTerraformResolved(rel string, data []byte, resolved map[string]string) 
 			openCIDRAttr = ""
 		}
 
-		depth += strings.Count(line, "{") - strings.Count(line, "}")
+		depth += strings.Count(braces, "{") - strings.Count(braces, "}")
 		if depth < 0 {
 			depth = 0
 		}
@@ -175,31 +383,18 @@ func scanTerraformResolved(rel string, data []byte, resolved map[string]string) 
 			if strings.HasPrefix(f.typ, "module:") {
 				out = append(out, tfModuleRules(rel, f.start, f.body.String())...)
 			} else {
-				out = append(out, tfBlockRules(rel, f.typ, f.start, f.body.String())...) // block-level missing-setting rules
-			}
-			if f.typ == "aws_s3_bucket_versioning" && strings.Contains(f.body.String(), `"Enabled"`) {
-				sawEnabledVersioning = true
+				blockFindings := tfBlockRules(rel, f.typ, f.start, f.body.String()) // block-level missing-setting rules
+				switch f.typ {
+				case "aws_s3_bucket":
+					facts.noteBucket(f.name, f.body.String(), blockFindings)
+				case "aws_s3_bucket_versioning":
+					if strings.Contains(f.body.String(), `"Enabled"`) {
+						facts.noteVersioning(f.body.String())
+					}
+				}
+				out = append(out, blockFindings...)
 			}
 		}
-	}
-	// Provider v4+ manages versioning in a separate aws_s3_bucket_versioning resource, so an aws_s3_bucket
-	// block legitimately omits an inline versioning block. When the file has an Enabled versioning resource,
-	// drop the bucket-origin "no versioning" finding to avoid a false positive on the modern split style.
-	if sawEnabledVersioning {
-		out = filterOutBucketVersioning(out)
-	}
-	return out
-}
-
-// filterOutBucketVersioning removes terraform-s3-no-versioning findings that originate from an
-// aws_s3_bucket block (as opposed to an aws_s3_bucket_versioning resource).
-func filterOutBucketVersioning(in []ports.MisconfigRawFinding) []ports.MisconfigRawFinding {
-	out := in[:0]
-	for _, f := range in {
-		if f.RuleID == "terraform-s3-no-versioning" && f.Resource == "Terraform aws_s3_bucket" {
-			continue
-		}
-		out = append(out, f)
 	}
 	return out
 }
@@ -349,6 +544,13 @@ func tfBlockRules(rel, resType string, line int, body string) []ports.MisconfigR
 			add("terraform-eks-no-logging", "EKS control-plane logging disabled", shared.SeverityLow,
 				"The EKS cluster sets no enabled_cluster_log_types, so control-plane logs (api, audit, authenticator, ...) are not exported to CloudWatch. Enable the relevant log types.")
 		}
+		out = append(out, tfEKSDefaultPublicEndpoint(rel, line, body)...)
+		out = append(out, tfEKSLoggingRules(rel, line, body)...)
+		out = append(out, tfEKSPublicCIDRRules(rel, line, body)...)
+	case "aws_security_group_rule", "aws_vpc_security_group_ingress_rule", "aws_vpc_security_group_egress_rule":
+		if !tfHasDescription(body) {
+			out = append(out, tfSGRuleNoDescription(rel, line, resType, "The "+resType+" sets no description"))
+		}
 	case "aws_lambda_function":
 		if !has("dead_letter_config") {
 			add("terraform-lambda-no-dlq", "Lambda function has no dead-letter queue", shared.SeverityLow,
@@ -374,6 +576,16 @@ func tfBlockRules(rel, resType string, line int, body string) []ports.MisconfigR
 			add("terraform-sg-no-description", "Security group has no description", shared.SeverityInfo,
 				"The security group sets no description, making its intent unclear and audits harder. Add a description explaining what the group is for.")
 		}
+		for _, kind := range []string{"ingress", "egress"} {
+			for _, sb := range tfBodySubBlocks(body, kind) {
+				if sb.dynamic && !tfDynamicForEachResolved(sb.text) {
+					continue // an unresolved collection may generate no rule at all
+				}
+				if !strings.Contains(sb.text, "description") {
+					out = append(out, tfSGRuleNoDescription(rel, line+sb.offset, resType, "An inline "+kind+" rule of the security group sets no description"))
+				}
+			}
+		}
 	case "aws_default_vpc", "aws_default_security_group", "aws_default_subnet", "aws_default_route_table":
 		add("terraform-default-resource-managed", "Default AWS resource managed by Terraform", shared.SeverityLow,
 			"Terraform manages a default AWS resource ("+clip(resType)+"), which adopts a pre-existing, shared default rather than creating a purpose-built resource. Create explicit resources instead of adopting account defaults.")
@@ -385,9 +597,12 @@ func tfBlockRules(rel, resType string, line int, body string) []ports.MisconfigR
 				"The aws_s3_bucket_versioning resource does not set status = \"Enabled\" (it is Suspended, Disabled, or unset), so object versions are not retained. Set versioning_configuration { status = \"Enabled\" }.")
 		}
 	case "aws_instance", "aws_launch_template":
-		if !has("metadata_options") || (has("metadata_options") && !strings.Contains(body, "required")) {
+		if tfIMDSv1Reachable(body) {
 			add("terraform-imdsv2-not-required", "IMDSv2 not enforced", shared.SeverityMedium,
 				"The instance does not require IMDSv2 (metadata_options { http_tokens = \"required\" }), leaving the metadata service reachable via the SSRF-prone IMDSv1. Require IMDSv2.")
+		}
+		if resType == "aws_instance" {
+			out = append(out, tfInstanceBlockDeviceRules(rel, line, body)...)
 		}
 	}
 	return out
@@ -399,28 +614,198 @@ func tfBlockRules(rel, resType string, line int, body string) []ports.MisconfigR
 // none. It walks only that block: the scan stops at the brace that closes it, so a neighbouring rule's
 // direction can never be read by mistake.
 func tfBlockDirection(lines []string, start int) string {
-	depth := 0
-	for i := start; i < len(lines); i++ {
-		line := stripHCLComment(lines[i])
-		if i > start {
-			if m := tfDirectionAttr.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
-				switch strings.ToLower(m[1]) {
-				case "egress", "outbound":
-					return "egress"
-				case "ingress", "inbound":
-					return "ingress"
-				}
+	depth := 1
+	for i := start + 1; i < len(lines) && depth > 0; i++ {
+		prevDepth := depth
+		var line string
+		line, depth = tfBlockStep(tfStripLineComments(lines[i]), depth)
+		if prevDepth != 1 {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if m := tfDirectionAttr.FindStringSubmatch(trimmed); m != nil {
+			switch strings.ToLower(m[1]) {
+			case "egress", "outbound":
+				return "egress"
+			case "ingress", "inbound":
+				return "ingress"
 			}
 		}
-		depth += strings.Count(line, "{") - strings.Count(line, "}")
-		if i > start && depth <= 0 {
-			return "" // the block closed without declaring a direction
+		if m := tfEgressBool.FindStringSubmatch(trimmed); m != nil {
+			if strings.EqualFold(m[1], "true") {
+				return "egress"
+			}
+			return "ingress"
 		}
 	}
-	return ""
+	return "" // the block closed without declaring a direction
 }
 
-func tfLineRules(rel string, line int, text, resType, subBlock, cidrAttr, blockDir string) []ports.MisconfigRawFinding {
+// tfBlockStep applies line's braces, in order, to the depth of a walk that starts at 1 inside a block. It
+// returns the new depth and the text before the brace that closes the block, so the next list object
+// opened on the same "}, {" line is never read as part of this one.
+func tfBlockStep(line string, depth int) (string, int) {
+	for j, c := range tfBraceMask(line) {
+		switch c {
+		case '{':
+			depth++
+		case '}':
+			if depth--; depth == 0 {
+				return line[:j], 0
+			}
+		}
+	}
+	return line, depth
+}
+
+// tfBraceMask returns line with quoted text and /* */ comments blanked to spaces, so only structural
+// braces remain and every index still points at the same byte of line. A "}, {" inside a description
+// or a comment then cannot end one block and start another.
+// shortcut: a /* */ comment spanning lines is not tracked, matching stripHCLComment; carry comment state
+// across lines if such comments ever hold unbalanced braces in practice.
+func tfBraceMask(line string) string {
+	b := []byte(line)
+	inQ, inC := false, false
+	for i := 0; i < len(b); i++ {
+		switch {
+		case inC:
+			closing := b[i] == '*' && i+1 < len(b) && b[i+1] == '/'
+			b[i] = ' '
+			if closing {
+				b[i+1] = ' '
+				inC = false
+				i++
+			}
+		case tfQuoteAt(line, i):
+			inQ = !inQ
+		case inQ:
+			b[i] = ' '
+		case b[i] == '/' && i+1 < len(b) && b[i+1] == '*':
+			inC = true
+			b[i], b[i+1] = ' ', ' '
+			i++
+		}
+	}
+	return string(b)
+}
+
+// tfBlockAction returns the allow/deny decision the block opened on line start declares, or "" when it
+// declares none. A network rule that DENIES a range restricts access rather than granting it, so an
+// exposure finding must not be produced from its CIDR. The walk stops at the brace that closes the block,
+// so a neighbouring rule's decision can never be read by mistake.
+func tfBlockAction(lines []string, start int) string {
+	depth := 1
+	for i := start + 1; i < len(lines) && depth > 0; i++ {
+		prevDepth := depth
+		var line string
+		line, depth = tfBlockStep(tfStripLineComments(lines[i]), depth)
+		if prevDepth != 1 {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if m := tfRuleAction.FindStringSubmatch(trimmed); m != nil {
+			return strings.ToLower(m[1])
+		}
+		if m := tfFirewallDecision.FindStringSubmatch(trimmed); m != nil {
+			return strings.ToLower(m[1])
+		}
+	}
+	return "" // the block closed without declaring a decision
+}
+
+// tfAzureOpen says whether the text opens an Azure rule to any source or, for an outbound rule, to any destination.
+// A rule without a readable direction counts as inbound. Rules written as objects on one line carry their own
+// direction and decision.
+func tfAzureOpen(text, dir, action string) (in, out bool) {
+	from, to := tfAzureNsgOpen.MatchString(text), tfAzureNsgOpenTo.MatchString(text)
+	if !from && !to {
+		return false, false
+	}
+	objects := tfInlineObjects(text)
+	if len(objects) == 0 {
+		return from && dir != "egress" && action != "deny", to && dir == "egress" && action != "deny"
+	}
+	for _, fields := range objects {
+		if side, egress := tfInlineAzureSide(fields); side != "" {
+			in, out = in || !egress, out || egress
+		}
+	}
+	return in, out
+}
+
+// tfInlineAzureSide returns the field that opens a rule written as an object on one line, or "".
+func tfInlineAzureSide(fields []string) (side string, egress bool) {
+	block := append([]string{""}, fields...) // the walks start after the line that opens the block
+	open := tfAzureNsgOpen
+	if egress = tfBlockDirection(block, 0) == "egress"; egress {
+		open = tfAzureNsgOpenTo
+	}
+	if i := slices.IndexFunc(fields, open.MatchString); i >= 0 && tfBlockAction(block, 0) != "deny" {
+		return fields[i], egress
+	}
+	return "", egress
+}
+
+// tfInlineObjects returns the fields of each object that opens on the line, without those of the objects inside it.
+func tfInlineObjects(text string) [][]string {
+	type object struct {
+		begin  int
+		lists  int // the brackets open in the current field, whose commas do not end it
+		fields []string
+	}
+	var open []object
+	var out [][]string
+	mask := tfBraceMask(text)
+	cut := func(end int) {
+		o := &open[len(open)-1]
+		if o.begin < end {
+			field := tfRuleObjectKey.ReplaceAllString(strings.TrimSpace(text[o.begin:end]), "$1 = ")
+			o.fields = append(o.fields, field)
+		}
+		o.begin, o.lists = end+1, 0
+	}
+	for j := 0; j < len(mask); j++ {
+		if mask[j] == '{' {
+			open = append(open, object{begin: j + 1})
+			continue
+		}
+		if len(open) == 0 {
+			continue
+		}
+		switch mask[j] {
+		case '[', '(':
+			open[len(open)-1].lists++
+			continue
+		case ']', ')':
+			open[len(open)-1].lists--
+			continue
+		case ',':
+			if open[len(open)-1].lists > 0 {
+				continue
+			}
+		case '}':
+		default:
+			continue
+		}
+		cut(j)
+		if mask[j] == '}' {
+			out = append(out, open[len(open)-1].fields)
+			if open = open[:len(open)-1]; len(open) > 0 {
+				open[len(open)-1].begin = j + 1
+			}
+		}
+	}
+	for len(open) > 0 { // the line ends inside these objects
+		cut(len(text))
+		out = append(out, open[len(open)-1].fields)
+		if open = open[:len(open)-1]; len(open) > 0 {
+			open[len(open)-1].begin = len(text)
+		}
+	}
+	return out
+}
+
+func tfLineRules(rel string, line int, text, resType, subBlock, cidrAttr, blockDir, blockAction string, net *tfNetAttribution) []ports.MisconfigRawFinding {
 	var out []ports.MisconfigRawFinding
 	add := func(rule, title string, sev shared.Severity, desc string) {
 		res := "Terraform"
@@ -430,6 +815,17 @@ func tfLineRules(rel string, line int, text, resType, subBlock, cidrAttr, blockD
 		out = append(out, ports.MisconfigRawFinding{
 			File: rel, Line: line, RuleID: rule, Title: title, Severity: sev, Resource: res, Description: desc,
 		})
+	}
+	// addNet is add for an open-network finding: it names the rule's own resource and appends the
+	// protocol, ports, address family and supported service read from that rule block alone.
+	addNet := func(rule, title string, sev shared.Severity, desc string) {
+		add(rule, title, sev, desc)
+		if net == nil {
+			return
+		}
+		f := &out[len(out)-1]
+		f.Resource = "Terraform " + clip(net.resource)
+		f.Description += net.summary()
 	}
 	lower := strings.ToLower(resType)
 
@@ -452,21 +848,28 @@ func tfLineRules(rel string, line int, text, resType, subBlock, cidrAttr, blockD
 	// cidrAttr is the gate: the literal has to be the value assigned to an allowing range attribute.
 	// The attribute name is stronger evidence than the resource type ever was, so it replaces the old
 	// security_group/firewall/ingress type check, which also missed Azure's azurerm_network_security_rule.
-	if cidrAttr != "" && tfOpenCIDR.MatchString(text) {
+	// A rule with two sides is open to the internet by its source if it is inbound and by its destination if it is
+	// outbound. The other side names the hosts the rule protects.
+	ownSide := blockDir == "egress" && strings.HasPrefix(cidrAttr, "source_") || blockDir == "ingress" && strings.HasPrefix(cidrAttr, "destination_")
+	azureIn, azureOut := tfAzureOpen(text, blockDir, blockAction)
+	if cidrAttr != "" && tfOpenCIDR.MatchString(text) && blockAction != "deny" && !ownSide {
 		// Direction comes from the sub-block, the block's own type/direction attribute, the resource type,
 		// or the CIDR attribute itself: GCP's destination_ranges and Azure's destination_address_prefix are
 		// egress by name. An explicit attribute wins over the resource type, because that is the shape
 		// aws_security_group_rule uses and the type name says nothing about direction there.
 		if blockDir == "ingress" {
-			add("terraform-open-cidr", "Network rule open to the whole internet", shared.SeverityHigh,
+			addNet("terraform-open-cidr", "Network rule open to the whole internet", shared.SeverityHigh,
 				"A security-group / firewall rule allows 0.0.0.0/0 (or ::/0), exposing the port to the entire internet. Restrict the CIDR to the specific ranges that need access.")
 		} else if blockDir == "egress" || subBlock == "egress" || strings.Contains(lower, "egress") || strings.HasPrefix(cidrAttr, "destination") {
-			add("terraform-open-egress", "Security group egress open to the whole internet", shared.SeverityMedium,
+			addNet("terraform-open-egress", "Security group egress open to the whole internet", shared.SeverityMedium,
 				"An egress rule allows 0.0.0.0/0 (or ::/0), letting the workload reach any host on the internet and easing data exfiltration if it is compromised. Restrict egress to the destinations it actually needs.")
 		} else {
-			add("terraform-open-cidr", "Network rule open to the whole internet", shared.SeverityHigh,
+			addNet("terraform-open-cidr", "Network rule open to the whole internet", shared.SeverityHigh,
 				"A security-group / firewall rule allows 0.0.0.0/0 (or ::/0), exposing the port to the entire internet. Restrict the CIDR to the specific ranges that need access.")
 		}
+	} else if azureOut {
+		addNet("terraform-open-egress", "Security group egress open to the whole internet", shared.SeverityMedium,
+			"An outbound Azure network security rule sets destination_address_prefix to \"*\" or 0.0.0.0/0, letting the workload reach any host on the internet and easing data exfiltration if it is compromised. Restrict egress to the destinations it actually needs.")
 	}
 	if tfIAMWildcard.MatchString(text) {
 		add("terraform-iam-wildcard", "IAM policy grants a wildcard action", shared.SeverityMedium,
@@ -513,8 +916,8 @@ func tfLineRules(rel string, line int, text, resType, subBlock, cidrAttr, blockD
 		add("terraform-eks-public-endpoint", "EKS API endpoint publicly accessible", shared.SeverityMedium,
 			"The EKS cluster sets endpoint_public_access = true, so the Kubernetes API server is reachable from the internet. Disable public access, or restrict it with public_access_cidrs and enable private access.")
 	}
-	if tfAzureNsgOpen.MatchString(text) {
-		add("terraform-azure-nsg-open", "Network security rule open to the whole internet", shared.SeverityHigh,
+	if azureIn {
+		addNet("terraform-azure-nsg-open", "Network security rule open to the whole internet", shared.SeverityHigh,
 			"An Azure network security rule sets source_address_prefix to \"*\" or 0.0.0.0/0, exposing the port to the entire internet. Restrict the source to the specific address ranges that need access.")
 	}
 	if tfAdminPolicy.MatchString(text) && (strings.Contains(text, "policy_arn") || strings.Contains(text, "managed_policy_arns")) {
@@ -605,13 +1008,26 @@ func tfModuleRules(rel string, line int, body string) []ports.MisconfigRawFindin
 	return out
 }
 
+// tfQuoteAt reports whether s[i] is a quote that opens or closes a string. A quote after an odd number of
+// backslashes is part of the string; after an even number, as in "C:\\", it ends the string.
+func tfQuoteAt(s string, i int) bool {
+	if s[i] != '"' {
+		return false
+	}
+	from := i
+	for from > 0 && s[from-1] == '\\' {
+		from--
+	}
+	return (i-from)%2 == 0
+}
+
 // stripHCLComment removes a trailing line comment (# or //) that starts outside a quoted string, so
 // braces/values inside comments do not affect depth tracking or rule matching.
 func stripHCLComment(line string) string {
 	inQ := false
 	for i := 0; i < len(line); i++ {
 		c := line[i]
-		if c == '"' && (i == 0 || line[i-1] != '\\') {
+		if tfQuoteAt(line, i) {
 			inQ = !inQ
 			continue
 		}
@@ -663,7 +1079,7 @@ func stripHCLBlockComments(body string) string {
 	inC := false
 	for i := 0; i < len(body); i++ {
 		c := body[i]
-		if !inC && c == '"' && (i == 0 || body[i-1] != '\\') {
+		if !inC && tfQuoteAt(body, i) {
 			inQ = !inQ
 			out.WriteByte(c)
 			continue
@@ -687,198 +1103,41 @@ func stripHCLBlockComments(body string) string {
 	return out.String()
 }
 
-// --- Variable resolution (D6.4) ---
-
 var (
-	tfVariableRe = regexp.MustCompile(`^variable\s+"([A-Za-z_][A-Za-z0-9_-]*)"\s*\{`)
-	tfLocalsRe   = regexp.MustCompile(`^locals\s*\{`)
-	// A conservative literal RHS: a double-quoted string, a bool, or a number. Anything else (an
-	// expression, a reference, a list, a heredoc) is not a resolvable literal and is skipped.
-	tfLiteralRe = regexp.MustCompile(`^("(?:[^"\\]|\\.)*"|true|false|-?\d+(?:\.\d+)?)\s*$`)
-	tfAssignRe  = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(.+)$`)
+	tfHTTPTokens   = regexp.MustCompile(`^http_tokens\s*=\s*(.+)$`)
+	tfHTTPEndpoint = regexp.MustCompile(`^http_endpoint\s*=\s*(.+)$`)
 )
 
-// substituteTFVars replaces each var./local. reference for which resolved holds a literal with that
-// literal, so the rules see the effective value. It substitutes ONLY in a reference context: an unquoted
-// reference (cidr = var.cidr) or one inside a ${...} interpolation ("${var.cidr}"). A reference-looking
-// token inside a plain string literal ("var.cidr") is NOT a reference and is left untouched, so it cannot
-// manufacture a finding. Unresolved references are left as-is. A nil/empty map is a no-op.
-func substituteTFVars(text string, resolved map[string]string) string {
-	if len(resolved) == 0 {
-		return text
+// tfIMDSv1Reachable reports whether an instance or launch template leaves IMDSv1 reachable. No
+// metadata_options block leaves the provider default, which accepts IMDSv1. Inside the block, a
+// disabled endpoint turns the metadata service off, and http_tokens = "required" enforces IMDSv2. A
+// setting that did not resolve to a literal is not judged.
+func tfIMDSv1Reachable(body string) bool {
+	blocks := tfBodySubBlocks(body, "metadata_options")
+	if len(blocks) == 0 {
+		return true
 	}
-	var b strings.Builder
-	inStr := false // inside a double-quoted string
-	interp := 0    // ${...} nesting depth inside the current string
-	for i := 0; i < len(text); {
-		c := text[i]
+	for _, b := range blocks {
+		endpoint, tokens := "", ""
+		for _, l := range tfBlockLines(b.text) {
+			if m := tfHTTPEndpoint.FindStringSubmatch(l); m != nil {
+				endpoint = strings.TrimSpace(m[1])
+			}
+			if m := tfHTTPTokens.FindStringSubmatch(l); m != nil {
+				tokens = strings.TrimSpace(m[1])
+			}
+		}
 		switch {
-		case c == '"' && !tfEscaped(text, i):
-			inStr = !inStr
-			b.WriteByte(c)
-			i++
+		case endpoint == `"disabled"`:
 			continue
-		case inStr && c == '$' && i+1 < len(text) && text[i+1] == '{':
-			interp++
-			b.WriteString("${")
-			i += 2
+		case endpoint != "" && !tfQuotedValue.MatchString(endpoint):
+			continue // the endpoint did not resolve
+		case tokens == `"required"`:
 			continue
-		case inStr && interp > 0 && c == '}':
-			interp--
-			b.WriteByte(c)
-			i++
-			continue
+		case tokens != "" && !tfQuotedValue.MatchString(tokens):
+			continue // the token requirement did not resolve
 		}
-		// A reference is substitutable only when unquoted, or inside an interpolation, and only when it is a
-		// standalone var./local. reference: a preceding '.' (module.var.cidr, data.x.var.y) or a trailing '.'
-		// (a nested attribute access) means it is part of a longer traversal, not the variable itself.
-		leftOK := i == 0 || (text[i-1] != '.' && !isTFIdentByte(text[i-1]))
-		if (!inStr || interp > 0) && leftOK {
-			if ref := matchTFRef(text[i:]); ref != "" {
-				end := i + len(ref)
-				rightOK := end >= len(text) || (text[end] != '.' && !isTFIdentByte(text[end]))
-				if lit, ok := resolved[ref]; ok && rightOK {
-					b.WriteString(lit)
-					i = end
-					continue
-				}
-			}
-		}
-		b.WriteByte(c)
-		i++
+		return true
 	}
-	return b.String()
-}
-
-// matchTFRef returns the leading `var.NAME` / `local.NAME` reference in s, or "" if s does not start with
-// one.
-func matchTFRef(s string) string {
-	var prefix int
-	switch {
-	case strings.HasPrefix(s, "var."):
-		prefix = len("var.")
-	case strings.HasPrefix(s, "local."):
-		prefix = len("local.")
-	default:
-		return ""
-	}
-	j := prefix
-	for j < len(s) && isTFIdentByte(s[j]) {
-		j++
-	}
-	if j == prefix { // "var." with no name
-		return ""
-	}
-	return s[:j]
-}
-
-// isTFIdentByte reports whether b can continue a Terraform name. It includes '-' because HCL variable and
-// local names allow hyphens (and the collectors store them with hyphens), so matchTFRef must consume the
-// WHOLE name: matching only the prefix of `var.cidr-block` as `var.cidr` would substitute the wrong value.
-func isTFIdentByte(b byte) bool {
-	return b == '_' || b == '-' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-}
-
-// tfEscaped reports whether the character at index i is escaped, i.e. preceded by an ODD number of
-// consecutive backslashes. A quote after `\\` (an escaped backslash) is NOT escaped and does close a string.
-func tfEscaped(s string, i int) bool {
-	n := 0
-	for j := i - 1; j >= 0 && s[j] == '\\'; j-- {
-		n++
-	}
-	return n%2 == 1
-}
-
-// tfValueSet accumulates, per var./local. name, the distinct literal values seen across a workspace's .tf
-// and .tfvars files. A name with exactly one distinct literal resolves; a name whose sources disagree stays
-// ambiguous and is never substituted, so a wrong value can never produce a false positive.
-type tfValueSet map[string]map[string]bool
-
-func newTFValueSet() tfValueSet { return tfValueSet{} }
-
-func (s tfValueSet) add(key, literal string) {
-	if s[key] == nil {
-		s[key] = map[string]bool{}
-	}
-	s[key][literal] = true
-}
-
-// resolve returns the unambiguous subset: only names with a single distinct literal.
-func (s tfValueSet) resolve() map[string]string {
-	out := make(map[string]string, len(s))
-	for key, lits := range s {
-		if len(lits) == 1 {
-			for lit := range lits {
-				out[key] = lit
-			}
-		}
-	}
-	return out
-}
-
-// collectTFDefinitions parses a .tf file's `variable "x" { default = <lit> }` and `locals { y = <lit> }`
-// literal definitions into the set. It tracks brace depth to know whether an assignment sits inside a
-// variable default, a locals block, or elsewhere (which is ignored).
-func collectTFDefinitions(data []byte, set tfValueSet) {
-	depth := 0
-	inLocals := false
-	localsDepth := 0
-	curVar := ""
-	varDepth := 0
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := stripHCLComment(raw)
-		trimmed := strings.TrimSpace(line)
-		if m := tfVariableRe.FindStringSubmatch(trimmed); m != nil {
-			curVar, varDepth = m[1], depth
-		} else if tfLocalsRe.MatchString(trimmed) {
-			inLocals, localsDepth = true, depth
-		} else if curVar != "" && depth == varDepth+1 {
-			// The variable's scalar default sits directly in the variable block; a `default` key nested one
-			// level deeper (an object attribute) is not the variable's value and must not be collected.
-			if key, rhs, ok := tfAssignKV(trimmed); ok && key == "default" && tfLiteralRe.MatchString(rhs) {
-				set.add("var."+curVar, rhs)
-			}
-		} else if inLocals && depth == localsDepth+1 {
-			if key, rhs, ok := tfAssignKV(trimmed); ok && tfLiteralRe.MatchString(rhs) {
-				set.add("local."+key, rhs)
-			}
-		}
-		depth += strings.Count(line, "{") - strings.Count(line, "}")
-		if depth < 0 {
-			depth = 0
-		}
-		if curVar != "" && depth <= varDepth {
-			curVar = ""
-		}
-		if inLocals && depth <= localsDepth {
-			inLocals = false
-		}
-	}
-}
-
-// collectTFVarsFile parses a .tfvars file's top-level `name = <lit>` assignments into the set as var.name.
-func collectTFVarsFile(data []byte, set tfValueSet) {
-	depth := 0
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := stripHCLComment(raw)
-		trimmed := strings.TrimSpace(line)
-		if depth == 0 {
-			if key, rhs, ok := tfAssignKV(trimmed); ok && tfLiteralRe.MatchString(rhs) {
-				set.add("var."+key, rhs)
-			}
-		}
-		depth += strings.Count(line, "{") - strings.Count(line, "}")
-		if depth < 0 {
-			depth = 0
-		}
-	}
-}
-
-// tfAssignKV splits a `key = value` line, returning the key and the trimmed RHS.
-func tfAssignKV(line string) (key, value string, ok bool) {
-	m := tfAssignRe.FindStringSubmatch(line)
-	if m == nil {
-		return "", "", false
-	}
-	return m[1], strings.TrimSpace(m[2]), true
+	return false
 }

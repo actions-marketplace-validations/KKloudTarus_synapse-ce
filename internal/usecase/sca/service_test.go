@@ -298,6 +298,46 @@ func (r *countingBuildResolver) ResolveEdges(context.Context, string, *sbom.SBOM
 	return 0, nil
 }
 
+type goModuleWorkspace struct{}
+
+func (goModuleWorkspace) Acquire(context.Context, ports.AcquireRequest) (*ports.Workspace, error) {
+	return &ports.Workspace{Dir: "/go-project", Lockfiles: []string{"go.sum"}, Cleanup: func() error { return nil }}, nil
+}
+
+func TestGoModuleGraphOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, want string
+		missing, disabled  bool
+	}{
+		{"disabled", sbom.GoGraphManifestOnly, sbom.GoGraphDisabled, false, false},
+		{"missing tool at startup", sbom.GoGraphManifestOnly, sbom.GoGraphUnavailable, true, false},
+		{"no execution", sbom.GoGraphManifestOnly, sbom.GoGraphDisabled, false, true},
+		{"partial cache", sbom.GoGraphIncomplete, sbom.GoGraphIncomplete, false, false},
+		{"complete without internal edges", sbom.GoGraphComplete, sbom.GoGraphComplete, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newSvc(&fakeEngRepo{eng: engagementWithScope(t, "myrepo")}, fakeClock{t: time.Unix(0, 0).UTC()}, goModuleWorkspace{}, &fakeAudit{}, &fakeDetector{})
+			svc.sbomGen = staticSBOM{doc: &sbom.SBOM{
+				GoModuleGraph: tc.status, Components: []sbom.Component{{Name: "example.org/leaf", Version: "v1.0.0", PURL: "pkg:golang/example.org/leaf@v1.0.0"}},
+			}}
+			if tc.missing {
+				svc.SetGoToolchainUnavailable()
+			}
+			if tc.disabled {
+				svc.SetGraphResolver(&countingBuildResolver{})
+			}
+			res, err := svc.ScanWithOptions(t.Context(), "operator", "e1", ports.AcquireRequest{Kind: "local", Value: "myrepo"}, ScanOptions{Mode: ScanModeLicenses, NoBuildExecution: tc.disabled})
+			if err != nil {
+				t.Fatal(err)
+			}
+			confident := tc.want == sbom.GoGraphComplete
+			if res.SBOM.GoModuleGraph != tc.want || res.Completeness.Confident != confident || len(res.SBOM.Components) != 1 || (!confident && !strings.Contains(strings.Join(res.SourceWarnings, " "), "Go module graph "+tc.want)) {
+				t.Fatalf("graph %q, completeness %+v, warnings %v", res.SBOM.GoModuleGraph, res.Completeness, res.SourceWarnings)
+			}
+		})
+	}
+}
+
 func TestNoBuildExecutionSkipsBuildSystemResolvers(t *testing.T) {
 	repo := &fakeEngRepo{eng: engagementWithScope(t, "myrepo")}
 	svc := newSvc(repo, fakeClock{t: time.Unix(0, 0).UTC()}, &fakeAcquirer{dir: "/tmp/ws"}, &fakeAudit{}, &fakeDetector{})
@@ -761,6 +801,10 @@ func (s comparisonSourceStub) FileChanges(context.Context, string, string, strin
 	return s.changes, s.err
 }
 
+func (s comparisonSourceStub) IsCodeFile(path string, data []byte) bool {
+	return strings.HasSuffix(path, ".go") && data != nil
+}
+
 func (s comparisonSourceStub) FileAtRevision(_ context.Context, _ string, _ string, path string) ([]byte, error) {
 	if s.fileErr != nil {
 		return nil, s.fileErr
@@ -830,6 +874,15 @@ func TestProjectCaptureFailureIsSafeAndNonFatal(t *testing.T) {
 	output := logs.String()
 	if !strings.Contains(output, "analysis") || !strings.Contains(output, "stage=head") || strings.Contains(output, "/secret/workspace") || strings.Contains(output, "main.go") {
 		t.Fatalf("unsafe capture log %q", output)
+	}
+	if !strings.Contains(output, "cause=other") {
+		t.Fatalf("capture log names no cause: %q", output)
+	}
+	logs.Reset()
+	svc.SetProjectSourceArtifactStore(failingSourceArtifacts{err: fmt.Errorf("%w: /secret/workspace", projectanalysis.ErrSourceTransient)})
+	svc.captureProjectSource(context.Background(), "engagement", "analysis", "/secret/workspace", &ScanResult{})
+	if output := logs.String(); !strings.Contains(output, "cause=transient") || strings.Contains(output, "/secret/workspace") {
+		t.Fatalf("transient capture log %q", output)
 	}
 }
 
@@ -2455,5 +2508,100 @@ func TestEngineOutcomePlanDistinguishesDisabledUnavailableAndTargetCapabilities(
 	history := lookup(t, svc.engineOutcomePlan(ScanOptions{Mode: ScanModeFull}, false, true), "secret_history")
 	if !history.Required || history.Coverage != scanrun.CoverageUnknown || history.Reason != scanrun.ReasonUnavailable {
 		t.Fatalf("history without scanner capability=%+v", history)
+	}
+}
+
+// TestProjectAnalysisWithoutRecorderFailsJob (#1559 section 2): a Project analysis whose publication has
+// no recorder must not succeed. The production worker ran every dispatched scan without one, so a Project
+// scan reported success and published nothing.
+func TestProjectAnalysisWithoutRecorderFailsJob(t *testing.T) {
+	repo := &fakeEngRepo{eng: engagementWithScope(t, "myrepo")}
+	jobs := newFakeJobStore()
+	svc := newAsyncSvc(repo, fakeClock{t: time.Unix(0, 0).UTC()}, &fakeAcquirer{dir: "/tmp/ws"}, &fakeAudit{}, &fakeDetector{}, jobs, fakeIDs{})
+	job := ports.ScanJob{ID: "job-1", EngagementID: "e1", Target: "myrepo", Kind: ports.TargetLocal, Status: ports.ScanRunning, StartedAt: time.Unix(0, 0).UTC()}
+
+	svc.runScanJob(shared.WithTenant(context.Background(), shared.DefaultTenant), "operator", "e1", time.Unix(0, 0).UTC(), ports.AcquireRequest{Kind: "local", Value: "myrepo"}, ScanOptions{Mode: ScanModeFull, ProjectAnalysis: true}, job)
+
+	final, err := jobs.LatestForEngagement(context.Background(), "e1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.Status != ports.ScanFailed || !strings.Contains(final.Error, "project analysis publication is not configured") {
+		t.Fatalf("status=%q err=%q, want a failed scan naming the missing publication", final.Status, final.Error)
+	}
+}
+
+func (failingSourceArtifacts) Backend() string { return "local" }
+
+func (*recordingSourceArtifacts) Backend() string { return "local" }
+
+type storedReasonRuns struct {
+	ports.ScanRunProvenanceStore
+	run scanrun.ScanRun
+}
+
+func (s storedReasonRuns) GetScanRun(context.Context, shared.ID, string) (scanrun.ScanRun, error) {
+	return s.run, nil
+}
+
+func TestStrandedScanReasonFromStoredRun(t *testing.T) {
+	sealed := time.Unix(100, 0).UTC()
+	license := scanrun.Lane{LaneKey: "license", Producer: "license", SealedAt: &sealed}
+	sca := scanrun.Lane{LaneKey: "sca", Producer: "sca", SealedAt: &sealed}
+	inventory := sca
+	inventory.EngineOutcomes = []scanrun.EngineOutcome{{Engine: "inventory"}, {Engine: "dependency_resolution"}}
+	required := []scanrun.EngineOutcome{{Engine: "sca", Required: true}}
+	mixed := sca
+	mixed.EngineOutcomes = required
+	withOutcome := license
+	withOutcome.EngineOutcomes = []scanrun.EngineOutcome{{Engine: "license", Required: true}}
+	conflictingLicense := license
+	conflictingLicense.EngineOutcomes = required
+	record := func(lanes ...scanrun.Lane) scanrun.ScanRun {
+		return scanrun.ScanRun{
+			ID: "job", TenantID: "tenant", EngagementID: "engagement", SealedAt: &sealed,
+			Provenance: scanrun.ProvenanceNative, TerminalStatus: scanrun.StatusPartial, Lanes: lanes,
+		}
+	}
+	imported := ports.ScanJob{ID: "job", EngagementID: "engagement", Kind: importedSBOMKind}
+	full := imported
+	full.EngineOutcomes = required
+	repo := imported
+	repo.Kind = "repository"
+	other := record(license)
+	other.ID = "another-job"
+	legacy := record(license)
+	legacy.Provenance = scanrun.ProvenanceLegacy
+
+	for _, tc := range []struct {
+		name string
+		job  ports.ScanJob
+		run  scanrun.ScanRun
+		want string
+	}{
+		{"license", imported, record(license), strandedScanReasonSealedRun},
+		{"license with outcome", imported, record(withOutcome), strandedScanReasonSealedRun},
+		{"license with inventory", imported, record(inventory, license), strandedScanReasonSealedRun},
+		{"sca", imported, record(sca), strandedScanReasonSealedScanRun},
+		{"mixed", imported, record(license, mixed), strandedScanReasonSealedScanRun},
+		{"unknown sca outcomes", imported, record(sca, license), strandedScanReasonSealedScanRun},
+		{"required sca plan", full, record(license), strandedScanReasonSealedScanRun},
+		{"required sca in license lane", imported, record(conflictingLicense), strandedScanReasonSealedScanRun},
+		{"missing lanes", imported, record(), strandedScanReasonSealedScanRun},
+		{"inventory only", imported, record(inventory), strandedScanReasonSealedScanRun},
+		{"duplicate license", imported, record(license, license), strandedScanReasonSealedScanRun},
+		{"duplicate inventory", imported, record(license, inventory, inventory), strandedScanReasonSealedScanRun},
+		{"unsealed lane", imported, record(scanrun.Lane{LaneKey: "license", Producer: "license"}), strandedScanReasonSealedScanRun},
+		{"conflicting key", imported, record(scanrun.Lane{LaneKey: "sca", Producer: "license", SealedAt: &sealed}), strandedScanReasonSealedScanRun},
+		{"repository", repo, record(license), strandedScanReasonSealedScanRun},
+		{"other job", imported, other, strandedScanReasonDefault},
+		{"legacy", imported, legacy, strandedScanReasonDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := Service{runProvenance: storedReasonRuns{run: tc.run}}
+			if got := svc.strandedScanReason(t.Context(), "tenant", tc.job); got != tc.want {
+				t.Errorf("reason = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

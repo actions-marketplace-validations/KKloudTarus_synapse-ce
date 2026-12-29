@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/asset"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/cloudposture"
@@ -208,6 +209,15 @@ func awsEmulator(t *testing.T, deny, unreachable bool) (*httptest.Server, *emula
 		if action == "" && r.URL.Query().Has("encryption") {
 			action = "GetBucketEncryption"
 		}
+		if action == "" && r.URL.Query().Has("publicAccessBlock") {
+			action = "GetPublicAccessBlock"
+		}
+		if action == "" && r.URL.Query().Has("acl") {
+			action = "GetBucketAcl"
+		}
+		if action == "" && r.URL.Path == accountBlockPath {
+			action = "GetAccountPublicAccessBlock"
+		}
 		if action == "" {
 			action = r.Header.Get("X-Amz-Target")
 			if i := strings.LastIndex(action, "."); i >= 0 {
@@ -262,6 +272,14 @@ func awsEmulator(t *testing.T, deny, unreachable bool) (*httptest.Server, *emula
 		case "GetBucketPolicyStatus":
 			w.Header().Set("Content-Type", "application/xml")
 			fmt.Fprint(w, `<PolicyStatus xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsPublic>true</IsPublic></PolicyStatus>`)
+		case "GetPublicAccessBlock":
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `<Error><Code>NoSuchPublicAccessBlockConfiguration</Code><Message>absent</Message></Error>`)
+		case "GetBucketAcl":
+			fmt.Fprint(w, `<AccessControlPolicy><Owner><ID>owner</ID></Owner><AccessControlList/></AccessControlPolicy>`)
+		case "GetAccountPublicAccessBlock":
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `<ErrorResponse><Error><Code>NoSuchPublicAccessBlockConfiguration</Code><Message>absent</Message></Error></ErrorResponse>`)
 		case "GetBucketEncryption":
 			w.Header().Set("Content-Type", "application/xml")
 			fmt.Fprint(w, `<ServerSideEncryptionConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>`)
@@ -383,6 +401,14 @@ func TestAbsentBucketConfigIsAnObservedNegative(t *testing.T) {
 		case strings.Contains(r.URL.RawQuery, "policyStatus"):
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `<Error><Code>NoSuchBucketPolicy</Code><Message>The bucket policy does not exist</Message></Error>`)
+		case strings.Contains(r.URL.RawQuery, "publicAccessBlock"):
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `<Error><Code>NoSuchPublicAccessBlockConfiguration</Code><Message>absent</Message></Error>`)
+		case r.URL.Path == accountBlockPath:
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `<ErrorResponse><Error><Code>NoSuchPublicAccessBlockConfiguration</Code><Message>absent</Message></Error></ErrorResponse>`)
+		case r.URL.Query().Has("acl"):
+			fmt.Fprint(w, `<AccessControlPolicy><Owner><ID>owner</ID></Owner><AccessControlList/></AccessControlPolicy>`)
 		case strings.Contains(r.URL.RawQuery, "encryption"):
 			w.WriteHeader(http.StatusNotFound)
 			fmt.Fprint(w, `<Error><Code>ServerSideEncryptionConfigurationNotFoundError</Code><Message>absent</Message></Error>`)
@@ -421,7 +447,7 @@ func TestAbsentBucketConfigIsAnObservedNegative(t *testing.T) {
 		t.Errorf("Encrypted = %q, want %q (absent configuration means NOT encrypted)", bucket.Encrypted, cloudposture.StateDisabled)
 	}
 	if bucket.Public != cloudposture.StateDisabled {
-		t.Errorf("Public = %q, want %q (no bucket policy means not public by policy)", bucket.Public, cloudposture.StateDisabled)
+		t.Errorf("Public = %q, want %q (no bucket policy, no public access block and a private ACL mean not public)", bucket.Public, cloudposture.StateDisabled)
 	}
 }
 
@@ -492,5 +518,50 @@ func TestSuccessfulCallWithNilConfigStaysUnknown(t *testing.T) {
 	}
 	if bucket.Public != cloudposture.StateUnknown {
 		t.Errorf("Public = %q, want %q (a nil policy-status field on a 200 is not evidence of absence)", bucket.Public, cloudposture.StateUnknown)
+	}
+}
+
+// coverageGap decides whether a failed call reads as a reachability problem, a permission problem
+// or a fault in the request. It used to lean on the SDK synthesizing smithy.GenericAPIError with
+// code "UnknownError" for an error body it could not deserialize, and when schema-based
+// deserialization stopped doing that, a 504 with an empty body silently became provider_error.
+// These cases pin the classification to the status and the error code, which no SDK release decides
+// for us.
+func TestCoverageGapClassification(t *testing.T) {
+	response := func(status int) error {
+		return &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+			Err:      errors.New("deserialization failed, EOF"),
+		}
+	}
+	apiBehind := func(status int, code string) error {
+		return &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+			Err:      &smithy.GenericAPIError{Code: code, Message: code},
+		}
+	}
+	for name, tc := range map[string]struct {
+		err  error
+		want string
+	}{
+		"unparseable gateway timeout": {err: response(http.StatusGatewayTimeout), want: "unreachable_account"},
+		"unparseable server error":    {err: response(http.StatusInternalServerError), want: "unreachable_account"},
+		"unparseable bad gateway":     {err: response(http.StatusBadGateway), want: "unreachable_account"},
+		"forbidden":                   {err: response(http.StatusForbidden), want: "permission_denied"},
+		"access denied code":          {err: apiBehind(http.StatusBadRequest, "AccessDeniedException"), want: "permission_denied"},
+		"service unavailable code":    {err: apiBehind(http.StatusServiceUnavailable, "ServiceUnavailable"), want: "unreachable_account"},
+		"unknown error code":          {err: apiBehind(http.StatusBadGateway, "UnknownError"), want: "unreachable_account"},
+		// A parseable 4xx names a fault in the request, so it must not be excused as unreachable.
+		"validation code": {err: apiBehind(http.StatusBadRequest, "ValidationException"), want: "provider_error"},
+		"plain error":     {err: errors.New("something else"), want: "provider_error"},
+		"deadline":        {err: context.DeadlineExceeded, want: "unreachable_account"},
+		"cancelled":       {err: context.Canceled, want: "unreachable_account"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := coverageGap(context.Background(), "scope", "account", tc.err)
+			if got.Code != tc.want {
+				t.Fatalf("code = %q, want %q", got.Code, tc.want)
+			}
+		})
 	}
 }

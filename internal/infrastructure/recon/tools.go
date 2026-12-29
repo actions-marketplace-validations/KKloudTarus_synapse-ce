@@ -11,7 +11,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/engagement"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/recon"
@@ -24,6 +28,8 @@ var (
 	_ ports.ReconTool = Subfinder{}
 	_ ports.ReconTool = HTTPX{}
 	_ ports.ReconTool = Naabu{}
+
+	_ ports.SourceQueryTool = Subfinder{}
 )
 
 // Registry returns the built-in recon tools, keyed by name.
@@ -51,7 +57,75 @@ func (Subfinder) BuildArgs(t engagement.Target) (ports.ToolSpec, error) {
 	if err != nil {
 		return ports.ToolSpec{}, err
 	}
-	return ports.ToolSpec{Name: "subfinder", Args: []string{"-silent", "-json", "-d", host}}, nil
+	// -stats prints a table of the queried sources, which SourcesAnswered reads from stderr. -silent would
+	// suppress that table. -duc skips the update check, the one request that goes to no source.
+	return ports.ToolSpec{Name: "subfinder", Args: []string{"-json", "-stats", "-nc", "-duc", "-d", host}}, nil
+}
+
+// subfinderSourceName bounds what a statistics row may name, so tool output cannot put an arbitrary
+// string into the run error.
+var subfinderSourceName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
+
+// subfinderEmptyAnswer reports whether a row with no results and no errors shows that the source answered.
+// The exceptions are the sources of subfinder v2.6.6 that print such a row without an answer.
+func subfinderEmptyAnswer(source string, took time.Duration) bool {
+	switch source {
+	case "builtwith", "dnsdb", "virustotal":
+		// Without an API key they ask nothing and are not listed as skipped. That takes microseconds; an
+		// HTTPS answer from their public API takes longer than this.
+		return took >= 100*time.Millisecond
+	case "bevigil", "c99", "gitlab", "hunter", "shodan":
+		return false // they do not count some or all of their request errors
+	}
+	return true
+}
+
+// subfinderReasonSources caps how many failed sources the reason lists by name.
+const subfinderReasonSources = 5
+
+// SourcesAnswered reads the -stats table subfinder writes to stderr after its results: one row per source,
+// " <source> <duration> <results> <errors>". A source answered when it returned a result or finished
+// without an error (see subfinderEmptyAnswer). Sources listed as skipped have no row and never count. No
+// row that shows a request means the output does not show that any source answered.
+func (Subfinder) SourcesAnswered(stderr []byte) (bool, string) {
+	var failed []string
+	sc := bufio.NewScanner(bytes.NewReader(stderr))
+	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) != 4 || !subfinderSourceName.MatchString(f[0]) {
+			continue
+		}
+		took, err := time.ParseDuration(f[1])
+		if err != nil {
+			continue
+		}
+		results, rerr := strconv.Atoi(f[2])
+		errs, eerr := strconv.Atoi(f[3])
+		if rerr != nil || eerr != nil || results < 0 || errs < 0 {
+			continue
+		}
+		if results == 0 && errs == 0 && !subfinderEmptyAnswer(f[0], took) {
+			continue
+		}
+		// crtsh asks the crt.sh database and then its HTTPS API, so one error leaves one empty answer.
+		if results > 0 || errs == 0 || (f[0] == "crtsh" && errs == 1) {
+			return true, ""
+		}
+		failed = append(failed, f[0])
+	}
+	if len(failed) == 0 {
+		return false, "the source statistics of subfinder show no source that is known to have been asked"
+	}
+	named := failed
+	if len(named) > subfinderReasonSources {
+		named = named[:subfinderReasonSources]
+	}
+	list := strings.Join(named, ", ")
+	if len(failed) > len(named) {
+		list += fmt.Sprintf(" and %d more", len(failed)-len(named))
+	}
+	return false, fmt.Sprintf("none of the %d passive source(s) subfinder queried answered; each ended in an error (%s)", len(failed), list)
 }
 
 func (Subfinder) Parse(stdout []byte) ([]recon.Result, error) {
@@ -92,11 +166,24 @@ func (HTTPX) BuildArgs(t engagement.Target) (ports.ToolSpec, error) {
 	return ports.ToolSpec{Name: "httpx", Args: []string{"-silent", "-json", "-u", value}}, nil
 }
 
+// httpxTLS is the certificate section httpx writes when TLS data was grabbed (tlsx field names). Only
+// the failure flags are read: tlsx has no field that states verification succeeded, so a recorded
+// section without failures stays unchecked.
+type httpxTLS struct {
+	Expired    bool `json:"expired"`
+	Revoked    bool `json:"revoked"`
+	SelfSigned bool `json:"self_signed"`
+	Mismatched bool `json:"mismatched"`
+	Untrusted  bool `json:"untrusted"`
+}
+
 func (HTTPX) Parse(stdout []byte) ([]recon.Result, error) {
 	type rec struct {
-		URL    string `json:"url"`
-		Status int    `json:"status_code"`
-		Title  string `json:"title"`
+		URL    string          `json:"url"`
+		Scheme string          `json:"scheme"`
+		Status int             `json:"status_code"`
+		Title  string          `json:"title"`
+		TLS    json.RawMessage `json:"tls"`
 	}
 	return parseJSONLines(stdout, func(r rec) (recon.Result, bool) {
 		identity, err := engagement.NormalizeURL(r.URL)
@@ -107,7 +194,23 @@ func (HTTPX) Parse(stdout []byte) ([]recon.Result, error) {
 		if r.Title != "" {
 			detail += " · " + r.Title
 		}
-		return recon.Result{Kind: recon.ResultURL, Value: identity.URL, Detail: detail}, true
+		scheme := r.Scheme
+		if scheme == "" {
+			if u, perr := url.Parse(identity.URL); perr == nil {
+				scheme = u.Scheme
+			}
+		}
+		// A flag of an unexpected type stays false, so it reads as unchecked and the observed response is
+		// kept. The line already parsed, so only a type mismatch can fail here.
+		var tls *httpxTLS
+		_ = json.Unmarshal(r.TLS, &tls)
+		ev := recon.CertificateEvidence{}
+		if tls != nil {
+			ev = recon.CertificateEvidence{Recorded: true, Expired: tls.Expired, Revoked: tls.Revoked,
+				SelfSigned: tls.SelfSigned, Mismatched: tls.Mismatched, Untrusted: tls.Untrusted}
+		}
+		cert := recon.AssessCertificate(scheme, ev)
+		return recon.Result{Kind: recon.ResultURL, Value: identity.URL, Detail: detail, HTTPStatus: r.Status, Certificate: &cert}, true
 	})
 }
 

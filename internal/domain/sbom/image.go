@@ -1,5 +1,7 @@
 package sbom
 
+import "strings"
+
 // Container-image layer attribution (Epic D). For an image scan, every package
 // lives in a specific filesystem layer; ImageInfo carries the image's ordered
 // layer stack (recovered from the OCI image config) so a vulnerability can be
@@ -49,6 +51,35 @@ type ImageInfo struct {
 	// entry whose key indicates a credential is REDACTED at read time, so a baked-in secret never reaches
 	// persisted data; the key is preserved so a "secret in ENV" hardening finding can still name it.
 	Env []string `json:"env,omitempty"`
+	// Variant is the image config's CPU variant ("v8" for linux/arm64/v8). Empty when the config has none.
+	Variant string `json:"variant,omitempty"`
+	// IndexDigest is the digest of the multi-platform image index the reference resolved to. Empty when
+	// the reference named a single-platform manifest. Digest stays the scanned platform's own manifest.
+	IndexDigest string `json:"index_digest,omitempty"`
+	// IndexPlatform is the platform (os/arch[/variant]) that the index gives this image, set only when the
+	// image config names another one. OS, Architecture and Variant stay the config's.
+	IndexPlatform string `json:"index_platform,omitempty"`
+	// UnscannedPlatforms lists the other runnable platforms of that index (os/arch[/variant]) that this
+	// scan did not pull, so a single-platform result never reads as coverage of the whole image.
+	UnscannedPlatforms []string `json:"unscanned_platforms,omitempty"`
+}
+
+// PlatformString returns the image platform as os/arch or os/arch/variant. It is
+// empty when the image or its OS/architecture is unknown.
+func (i *ImageInfo) PlatformString() string {
+	if i == nil {
+		return ""
+	}
+	osName := strings.TrimSpace(i.OS)
+	arch := strings.TrimSpace(i.Architecture)
+	if osName == "" || arch == "" {
+		return ""
+	}
+	platform := osName + "/" + arch
+	if variant := strings.TrimSpace(i.Variant); variant != "" {
+		platform += "/" + variant
+	}
+	return platform
 }
 
 // LayerIndexByDiffID returns the stack index of the layer with the given diff_id,

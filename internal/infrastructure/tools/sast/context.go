@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
@@ -42,8 +44,10 @@ type routeContext struct {
 const maxCallerEvidenceFiles = 150
 
 type projectContext struct {
-	Files     []projectFile
-	Summaries map[string]functionSummary
+	Files          []projectFile
+	Summaries      map[string]functionSummary
+	jsServerFiles  map[string]bool
+	jsBrowserFiles map[string]bool
 	// callerEvidence memoises projectCallerToCurrentWrapperEvidence by the enclosing function it was
 	// asked about. Without it that walk runs once per FINDING, and it reads every other file in the
 	// project line by line, so a tree with many findings does files x findings x lines of regex work.
@@ -68,6 +72,64 @@ type frameworkSourceParam struct {
 var sourceAssignmentPattern = regexp.MustCompile(`(?i)\b(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*(?::=|=)\s*.*(req\.(body|query|params)|request\.(args|form|data|GET|POST)|r\.URL\.Query|FormValue|PostFormValue|c\.(Query|Param|PostForm)|\$_(GET|POST|REQUEST)|params\[|args\.|input\.|context\.(args|params)|ctx\.(args|params)|url\b|filename\b|originalname\b)`)
 
 var assignmentPattern = regexp.MustCompile(`(?i)\b(?:const|let|var)?\s*([A-Za-z_$][\w$]*)\s*(?::=|=)\s*(.+)$`)
+
+// openArrowBody returns the start of the innermost arrow body still open at the
+// line break. Match closing braces from the right so a later block cannot reopen
+// a callback whose declarations have already gone out of scope.
+func openArrowBody(line string) int {
+	var lex jsLexState
+	masked := maskQuotedText(lex.codeOnly(line))
+	closed := 0
+	for i := len(masked) - 1; i >= 0; i-- {
+		switch masked[i] {
+		case '}':
+			closed++
+		case '{':
+			if closed > 0 {
+				closed--
+			} else if strings.HasSuffix(strings.TrimRight(masked[:i], " \t\r\f"), "=>") {
+				return i + 1
+			}
+		}
+	}
+	return 0
+}
+
+// assignmentMatch returns the assignmentPattern match for line, or nil when the matched name is a
+// keyword argument inside a call (validate(name=debug)) or a default parameter: those bind nothing in
+// the enclosing scope. An assignment expression (check(name := value)) still binds the name.
+func assignmentMatch(line string) []string {
+	// In router.get(..., (req, res) => { const q = req.query, the call's open parenthesis
+	// belongs outside the handler. A callback closed on this line keeps its locals to itself.
+	if strings.Contains(line, "=>") {
+		line = line[openArrowBody(line):]
+	}
+	loc := assignmentPattern.FindStringSubmatchIndex(line)
+	if loc == nil {
+		return nil
+	}
+	masked := maskQuotedText(line)
+	depth := 0
+	for _, c := range masked[:loc[2]] {
+		switch c {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+	}
+	if depth > 0 && !strings.HasPrefix(strings.TrimLeft(line[loc[3]:], " \t"), ":=") {
+		return nil
+	}
+	m := make([]string, len(loc)/2)
+	for i := range m {
+		if loc[2*i] >= 0 {
+			m[i] = line[loc[2*i]:loc[2*i+1]]
+		}
+	}
+	return m
+}
+
 var destructuringAssignmentPattern = regexp.MustCompile(`(?i)\b(?:const|let|var)\s*\{(.+)}\s*=\s*(.+)$`)
 var memberAssignmentPattern = regexp.MustCompile(`(?i)\b([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[['"][^'"]+['"]\]))\s*(?::=|=)\s*(.+)$`)
 
@@ -77,6 +139,21 @@ var functionHeaderPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\(\s*([A-Za-z_$][\w$]*)`),
 	regexp.MustCompile(`(?i)\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?([A-Za-z_$][\w$]*)\s*=>`),
 }
+
+// assignedResultPattern captures a leading "const r =", "r, err :=" or "Response r =".
+var assignedResultPattern = regexp.MustCompile(`^([\w$\s,.:<>\[\]*&?|]*=)[^=>~]`)
+
+// quotedTextPattern matches string literals, and a regular expression literal first, because a quote inside one
+// would otherwise pair with the next quote on the line.
+var quotedTextPattern = regexp.MustCompile("[(!=,&|?:]\\s*/(?:[^/\\\\[]|\\\\.|\\[(?:[^\\]\\\\]|\\\\.)*\\])+/|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|`(?:[^`\\\\]|\\\\.)*`")
+var interpolationPattern = regexp.MustCompile(`\{[^{}]*\}|\$[A-Za-z_]\w*`)
+
+// labelSuffixPattern matches what follows an object key or a named argument: ":" or a single "=".
+var labelSuffixPattern = regexp.MustCompile(`^(?::|=(?:[^=>~]|$))`)
+
+// requestFieldPattern matches the text up to a field name in a direct request read, such as
+// "req.query.", `request.args.get("` or "params[:".
+var requestFieldPattern = regexp.MustCompile(`(?i)(?:\b(?:req|request|ctx|context|c|r)\.\w[\w.()?]*[.(\[]|\bparams\[:?)["']?$`)
 
 var simpleCallPattern = regexp.MustCompile(`(?i)\b([A-Za-z_$][\w$]*)\s*\(([^)]*)\)`)
 
@@ -95,10 +172,16 @@ var sanitizerTokens = []string{
 }
 
 func buildProjectContext(ctx context.Context, files []sourceFile) (projectContext, error) {
+	jsRuntime, err := buildJSRuntimeContext(ctx, files, maxJSContextEdges)
+	if err != nil {
+		return projectContext{}, err
+	}
 	project := projectContext{
 		Files:          make([]projectFile, 0, len(files)),
 		Summaries:      map[string]functionSummary{},
 		callerEvidence: map[string]string{},
+		jsServerFiles:  jsRuntime.server,
+		jsBrowserFiles: jsRuntime.browser,
 	}
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
@@ -503,7 +586,8 @@ func dataFlowEvidence(lines []string, firstLine, sinkLine int, source, cwe, rel 
 	if sanitizes(sinkText) {
 		return fmt.Sprintf("sanitized: sink line %d contains sanitizer/validator cue near %s", sinkLine, source), "sanitized"
 	}
-	if ev, conf := propagatedDataFlowEvidence(lines, firstLine, sinkIdx, project.Summaries); ev != "" {
+	jsRequest := cwe == "CWE-918" && jsExts[sastSourceExt(rel)]
+	if ev, conf := propagatedDataFlowEvidence(lines, firstLine, sinkIdx, project.Summaries, jsRequest); ev != "" {
 		return ev, conf
 	}
 	if ev := callerToCurrentWrapperEvidence(lines, firstLine, sinkIdx); ev != "" {
@@ -566,7 +650,7 @@ func callerToCurrentWrapperEvidence(lines []string, firstLine, sinkIdx int) stri
 		if trackMemberTaint(line, lower, lineNo, tainted, sanitized) {
 			continue
 		}
-		m := assignmentPattern.FindStringSubmatch(line)
+		m := assignmentMatch(line)
 		if len(m) >= 3 {
 			lhs := strings.TrimSpace(m[1])
 			rhs := strings.TrimSpace(m[2])
@@ -686,7 +770,7 @@ func trackTaintAssignment(raw, lower string, lineNo int, tainted, sanitized map[
 	if trackMemberTaint(line, lower, lineNo, tainted, sanitized) {
 		return
 	}
-	m := assignmentPattern.FindStringSubmatch(line)
+	m := assignmentMatch(line)
 	if len(m) < 3 {
 		return
 	}
@@ -738,8 +822,13 @@ func trackDestructuringTaint(line, lower string, lineNo int, tainted, sanitized 
 		return false
 	}
 	if hasSourceCue(lower) {
+		// Looked up before the loop: a binding added for this line must not become its sibling's parent.
+		v, prev, derived := firstCodeUse(tainted, rhs)
 		for _, name := range names {
 			st := taintState{SourceLine: lineNo, LastLine: lineNo, Steps: []string{fmt.Sprintf("%s<-destructured-source@%d", name, lineNo)}}
+			if derived {
+				st = appendStep(prev, fmt.Sprintf("%s<-destructure(%s)@%d", name, v, lineNo))
+			}
 			if sanitizes(lower) {
 				sanitized[name] = appendStep(st, fmt.Sprintf("%s sanitized@%d", name, lineNo))
 				delete(tainted, name)
@@ -786,6 +875,9 @@ func trackMemberTaint(line, lower string, lineNo int, tainted, sanitized map[str
 	base := accessPathBase(lhs)
 	if hasSourceCue(lower) {
 		st := taintState{SourceLine: lineNo, LastLine: lineNo, Steps: []string{fmt.Sprintf("%s<-member-source@%d", lhs, lineNo)}}
+		if v, prev, ok := firstCodeUse(tainted, rhs); ok {
+			st = appendStep(prev, fmt.Sprintf("%s<-member(%s)@%d", lhs, v, lineNo))
+		}
 		if sanitizes(lower) {
 			sanitized[lhs] = appendStep(st, fmt.Sprintf("%s sanitized@%d", lhs, lineNo))
 			if base != "" {
@@ -1043,7 +1135,9 @@ type taintState struct {
 	Steps      []string
 }
 
-func propagatedDataFlowEvidence(lines []string, firstLine, sinkIdx int, projectSummaries map[string]functionSummary) (evidence, confidence string) {
+// propagatedDataFlowEvidence follows request values through lines to the sink line. jsRequest says that the
+// sink is a JavaScript request, whose address alone decides where it goes.
+func propagatedDataFlowEvidence(lines []string, firstLine, sinkIdx int, projectSummaries map[string]functionSummary, jsRequest bool) (evidence, confidence string) {
 	tainted := map[string]taintState{}
 	sanitized := map[string]taintState{}
 	summaries := summarizeLocalFunctions(lines, firstLine, sinkIdx)
@@ -1061,7 +1155,8 @@ func propagatedDataFlowEvidence(lines []string, firstLine, sinkIdx int, projectS
 		}
 		lower := strings.ToLower(line)
 		for _, param := range decoratedSourceParams(line) {
-			if _, exists := tainted[param]; !exists {
+			// A later handler that declares the same parameter name starts a new definition.
+			if st, exists := tainted[param]; !exists || st.SourceLine != lineNo {
 				tainted[param] = taintState{
 					SourceLine: lineNo,
 					LastLine:   lineNo,
@@ -1070,7 +1165,7 @@ func propagatedDataFlowEvidence(lines []string, firstLine, sinkIdx int, projectS
 			}
 		}
 		for _, param := range frameworkSourceParamsAt(lines, i, firstLine) {
-			if _, exists := tainted[param.Name]; !exists {
+			if st, exists := tainted[param.Name]; !exists || st.SourceLine != lineNo {
 				tainted[param.Name] = taintState{
 					SourceLine: lineNo,
 					LastLine:   lineNo,
@@ -1085,11 +1180,54 @@ func propagatedDataFlowEvidence(lines []string, firstLine, sinkIdx int, projectS
 			continue
 		}
 		if i == sinkIdx {
+			// The assigned variable receives the sink's result; it does not reach the sink. It is only
+			// reported when nothing else on the line is tracked, and its guards never count.
+			resultOnly := false
+			if m := assignedResultPattern.FindStringSubmatch(raw); m != nil {
+				value := raw[len(m[1]):]
+				_, _, clean := firstVariableUse(sanitized, value)
+				_, _, dirty := firstVariableUse(tainted, value)
+				if resultOnly = !clean && !dirty; !resultOnly {
+					raw = value
+				}
+			}
 			if v, st, ok := firstVariableUse(sanitized, raw); ok {
 				return fmt.Sprintf("sanitized: %s reaches sink line %d after sanitizer/validator cue; path=%s", v, lineNo, strings.Join(st.Steps, " -> ")), "sanitized"
 			}
-			if v, st, ok := firstVariableUse(tainted, raw); ok {
-				if ev := guardedTaintEvidence(lines[:i+1], firstLine, tainted); ev != "" {
+			window, address := lines[:i+1], ""
+			if jsRequest {
+				if expr, text, ok := jsRequestAddress(lines[i]); ok {
+					// Without a tracked value in the address, the other values stay the best evidence there is.
+					if _, _, ok := firstCodeUse(tainted, expr); ok {
+						address = expr
+						raw, line = text[len(text)-len(raw):], strings.TrimSpace(text)
+						window = append(slices.Clone(lines[:i]), line)
+					}
+				}
+			}
+			if v, st, ok := firstVariableUse(tainted, raw); ok && !resultOnly {
+				ev := guardedTaintEvidence(window, firstLine, line, tainted, v, st)
+				if ev != "" {
+					// The line can test one variable and pass another one to the sink.
+					rest := uncheckedText(raw)
+					open, used := unguardedVariables(window, firstLine, rest, tainted)
+					if len(open) == 0 {
+						// Another argument can read a checked member of the container that the address comes from.
+						if open, _ = unguardedVariables(window, firstLine, address, tainted); len(open) > 0 {
+							rest = address
+						}
+					}
+					if len(open) > 0 {
+						raw, tainted = rest, open
+					}
+					if len(open) > 0 || !used && rest != raw {
+						ev = ""
+					}
+				}
+				if own := fmt.Sprintf("line %d: ", lineNo); strings.HasPrefix(ev, own) {
+					ev = own + clampContext(strings.TrimSpace(lines[i]), 140) // quote the line as written
+				}
+				if ev != "" {
 					return fmt.Sprintf("guarded: %s assigned from request/source at line %d reaches sink line %d after guard cue; guard=%s; path=%s", v, st.SourceLine, lineNo, ev, strings.Join(st.Steps, " -> ")), "guarded"
 				}
 			}
@@ -1101,7 +1239,7 @@ func propagatedDataFlowEvidence(lines []string, firstLine, sinkIdx int, projectS
 			}
 			continue
 		}
-		m := assignmentPattern.FindStringSubmatch(line)
+		m := assignmentMatch(line)
 		if len(m) < 3 {
 			continue
 		}
@@ -1118,6 +1256,11 @@ func propagatedDataFlowEvidence(lines []string, firstLine, sinkIdx int, projectS
 				SourceLine: lineNo,
 				LastLine:   lineNo,
 				Steps:      []string{fmt.Sprintf("%s<-source@%d", lhs, lineNo)},
+			}
+			// A source cue such as "url" also matches lines that derive from a tainted variable
+			// (new URL(target)); keep that variable's lineage so its guards stay attributable.
+			if v, prev, ok := firstCodeUse(tainted, rhs); ok {
+				st = appendStep(prev, fmt.Sprintf("%s<-%s@%d", lhs, v, lineNo))
 			}
 			if sanitizes(lower) {
 				sanitized[lhs] = appendStep(st, fmt.Sprintf("%s sanitized@%d", lhs, lineNo))
@@ -1158,35 +1301,865 @@ func propagatedDataFlowEvidence(lines []string, firstLine, sinkIdx int, projectS
 	return "", ""
 }
 
-func guardedTaintEvidence(lines []string, firstLine int, tainted map[string]taintState) string {
-	for v := range tainted {
-		if ev := guardedVariableEvidence(lines, firstLine, v); ev != "" {
-			return ev
+// guardedTaintEvidence returns the guard line for the tainted variable whose guard sits closest to
+// the sink (the latest line in the window), ties broken by variable name. Only the sink variable
+// and the variables it was derived from, or that were derived from it, count. When the sink reads
+// members of a container (fetch(q.url)), a guard on that container counts only when it checks one of
+// those members or the whole container (validate(q.url), validate(q)), not a sibling (validate(q.debug)).
+// Ranging over the map and returning the first hit let Go's randomized iteration order pick the
+// reported guard. sinkText is the part of the last line that reaches the sink.
+func guardedTaintEvidence(lines []string, firstLine int, sinkText string, tainted map[string]taintState, sinkName string, sink taintState) string {
+	// A sink that reads the name only as a member of another value (config.debug) does not use the
+	// variable, so no guard on the variable can protect it.
+	if variableUsePosition(sinkName, sinkText) >= 0 && codeUsePosition(sinkName, maskQuotedText(sinkText)) < 0 {
+		return ""
+	}
+	sinkProps := memberReads(sinkName, sinkText)
+	if len(sinkProps) == 0 {
+		sinkProps = nil // the sink reads the whole value
+	}
+	best, bestIdx, bestName := "", -1, ""
+	for v, st := range tainted {
+		props := sinkProps
+		if v != sinkName {
+			switch {
+			case sharedDefinition(v, st, sink):
+				props = derivationReads(lines, firstLine, v, sink)
+			case sharedDefinition(sinkName, st, sink) && membersOverlap(derivationReads(lines, firstLine, sinkName, st), sinkProps):
+				props = nil
+			default:
+				continue
+			}
+		}
+		ev, idx := guardedVariableEvidenceAt(lines, firstLine, v, definitionLine(v, st), props)
+		if ev == "" {
+			continue
+		}
+		if idx > bestIdx || (idx == bestIdx && v < bestName) {
+			best, bestIdx, bestName = ev, idx, v
 		}
 	}
-	return ""
+	return best
 }
 
-func guardedVariableEvidence(lines []string, firstLine int, variable string) string {
+// unguardedVariables returns the variables without a guard that text, the sink line without its checks,
+// uses, and whether it uses a tracked variable at all.
+func unguardedVariables(lines []string, firstLine int, text string, tainted map[string]taintState) (open map[string]taintState, used bool) {
+	masked, open := maskQuotedText(text), map[string]taintState{}
+	for name, st := range tainted {
+		if codeUsePosition(name, masked) < 0 {
+			continue
+		}
+		used = true
+		if guardedTaintEvidence(lines, firstLine, text, tainted, name, st) == "" {
+			open[name] = st
+		}
+	}
+	return open, used
+}
+
+// urlObjectPattern matches the parse call that returns a URL object. Its members describe one value, so
+// a check on the host counts for the whole.
+var urlObjectPattern = regexp.MustCompile(`(?i)\b(?:URL|urlparse|urlsplit|url\.parse|URI\.parse)\s*\(`)
+
+// derivationReads returns the members of name that the step after its definition in st reads
+// (target = q.url, const { url: target } = q): nil when that step uses name whole, and none when the step
+// is not known.
+func derivationReads(lines []string, firstLine int, name string, st taintState) []string {
+	at := slices.IndexFunc(st.Steps, func(step string) bool { return strings.HasPrefix(step, name+"<-") })
+	if at < 0 || at+1 >= len(st.Steps) {
+		return nil
+	}
+	lineOf := func(step string) string {
+		no, _ := strconv.Atoi(step[strings.LastIndex(step, "@")+1:])
+		if no < firstLine || no-firstLine >= len(lines) {
+			return ""
+		}
+		return lines[no-firstLine]
+	}
+	if urlObjectPattern.MatchString(lineOf(st.Steps[at])) {
+		return nil
+	}
+	if _, source, _ := strings.Cut(st.Steps[at+1], "<-"); codeUsePosition(name, source) < 0 {
+		return []string{} // a long path drops steps in the middle, so the member is unknown
+	}
+	line := lineOf(st.Steps[at+1])
+	if reads := memberReads(name, line); len(reads) > 0 {
+		return reads
+	}
+	m := destructuringAssignmentPattern.FindStringSubmatch(line)
+	if m == nil || strings.Trim(m[2], " \t;") != name {
+		return nil
+	}
+	bound, _, _ := strings.Cut(st.Steps[at+1], "<-")
+	for _, part := range splitTopLevel(m[1], ',') {
+		if destructuredBindingName(part) == bound {
+			return []string{strings.ToLower(strings.Trim(part[:strings.IndexAny(part+":", ":=")], " \t\"'"))}
+		}
+	}
+	return nil
+}
+
+// membersOverlap reports whether two member lists can name the same member; nil is the whole value.
+func membersOverlap(a, b []string) bool {
+	return a == nil || b == nil || slices.ContainsFunc(a, func(p string) bool { return slices.Contains(b, p) })
+}
+
+// sharedDefinition reports whether a and b both passed through the same definition of name. Comparing
+// the step, which carries the line, keeps a reused name from linking two unrelated definitions.
+func sharedDefinition(name string, a, b taintState) bool {
+	for _, step := range a.Steps {
+		if strings.HasPrefix(step, name+"<-") && slices.Contains(b.Steps, step) {
+			return true
+		}
+	}
+	return false
+}
+
+// definitionLine returns the line where st first defines name, so that a guard on an earlier value of
+// a reused name does not count. It returns 0, no lower bound, for a container: assigning one more
+// member (opts.b = ...) leaves the members that were checked before it unchanged.
+func definitionLine(name string, st taintState) int {
+	for _, step := range st.Steps {
+		if strings.HasPrefix(step, name+"<-") {
+			if strings.HasPrefix(step, name+"<-container(") {
+				return 0
+			}
+			line, _ := strconv.Atoi(step[strings.LastIndex(step, "@")+1:])
+			return line
+		}
+	}
+	return 0
+}
+
+// guardedVariableEvidenceAt returns the last guard on variable, whose value is defined at
+// definedAt, and the guard's index in lines, or -1 when there is none.
+func guardedVariableEvidenceAt(lines []string, firstLine int, variable string, definedAt int, sinkProps []string) (string, int) {
 	if variable == "" {
-		return ""
+		return "", -1
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		raw := strings.TrimSpace(lines[i])
-		if commentOnlyLine(raw) || !variableUsedInLine(variable, raw) {
+		if commentOnlyLine(raw) {
 			continue
 		}
-		lower := strings.ToLower(raw)
+		info := guardConditionInfo(raw)
+		code, checked := info.code, info.checked
+		defined := firstLine+i >= definedAt
+		if !guardUsesVariable(variable, checked, defined) {
+			continue
+		}
+		if !defined && definitionReadsOtherField(lines, firstLine, definedAt, variable) {
+			continue
+		}
+		if info.keyword != "" {
+			if !guardConditionEnforces(checked, variable, defined, sinkProps, guardSinkOnTrue(lines, i, info)) {
+				continue
+			}
+		} else if !slices.ContainsFunc(guardOperands(checked), func(operand string) bool {
+			return hasGuardCue(strings.ToLower(operand)) && guardUsesVariable(variable, operand, defined) &&
+				membersOverlap(memberReads(variable, operand), sinkProps)
+		}) {
+			continue
+		}
+		lower := strings.ToLower(code)
 		if strings.Contains(lower, "if ") || strings.Contains(lower, "if(") ||
 			strings.Contains(lower, "unless ") || strings.Contains(lower, "return") ||
 			strings.Contains(lower, "throw") || strings.Contains(lower, "abort") ||
 			strings.Contains(lower, "reject") || strings.Contains(lower, "forbidden") {
 			if hasGuardCue(lower) {
-				return fmt.Sprintf("line %d: %s", firstLine+i, clampContext(raw, 140))
+				return fmt.Sprintf("line %d: %s", firstLine+i, clampContext(raw, 140)), i
 			}
 		}
 	}
-	return ""
+	return "", -1
+}
+
+// memberReads returns the members of name that line reads (q.url, q?.url, q["url"], q[:url],
+// q.get("url"), q.Get("url")): none when line does not use name, and nil when it uses name whole, which
+// is bare, indexed by a non-literal, or through another method. A guard on a member checks that member
+// only, while a guard on the whole value checks every member.
+func memberReads(name, line string) []string {
+	props := []string{}
+	masked := maskQuotedText(line)
+	for i := 0; name != "" && i+len(name) <= len(masked); i++ {
+		next := strings.Index(masked[i:], name)
+		if next < 0 {
+			break
+		}
+		i += next
+		end := i + len(name)
+		if i > 0 && (variableIdentifierByte(masked[i-1]) || masked[i-1] == '.') || end < len(masked) && variableIdentifierByte(masked[end]) {
+			continue
+		}
+		m := memberReadPattern.FindStringSubmatch(line[end:])
+		if m == nil {
+			return nil
+		}
+		props = append(props, strings.ToLower(m[1]+m[2]+m[3]+m[4]))
+	}
+	return props
+}
+
+// memberReadPattern matches a member read right after a name: .url or ?.url (not a method call),
+// ["url"] or ['url'], the Ruby symbol [:url], and .get("url") or .Get("url"), the dictionary and map lookup.
+var memberReadPattern = regexp.MustCompile(`^(?:\??\.([A-Za-z_$][\w$]*)\b(?:\s*[^\s(\w$]|\s*$)|\[\s*["']([^"']+)["']\s*\]|\[\s*:(\w+)\s*\]|\.[gG]et\(\s*["']([^"']+)["']\s*[,)])`)
+
+// definitionReadsOtherField reports whether variable, defined at definedAt, is read from a request field
+// with another name (url = req.query.other). A guard on req.query.url before that line then checks a
+// different value than the one the variable holds.
+func definitionReadsOtherField(lines []string, firstLine, definedAt int, variable string) bool {
+	idx := definedAt - firstLine
+	if idx < 0 || idx >= len(lines) {
+		return false
+	}
+	m := assignmentMatch(strings.TrimSpace(lines[idx]))
+	if len(m) < 3 || strings.TrimSpace(m[1]) != variable || !requestAccessPattern.MatchString(m[2]) {
+		return false
+	}
+	lower, name := strings.ToLower(m[2]), strings.ToLower(variable)
+	for _, same := range []string{"." + name, "\"" + name + "\"", "'" + name + "'"} {
+		if i := strings.Index(lower, same); i >= 0 && (i+len(same) == len(lower) || !variableIdentifierByte(lower[i+len(same)])) {
+			return false
+		}
+	}
+	return true
+}
+
+var requestAccessPattern = regexp.MustCompile(`(?i)\b(?:req|request|ctx|context|c|r)\.\w`)
+
+// guardUsesVariable reports whether line uses name as a variable that is already defined there, or
+// reads the request field of that name (req.query.url for url), which may be checked before name is
+// assigned. The same word in an error message or on another object is not a use.
+func guardUsesVariable(name, line string, defined bool) bool {
+	pos := variableUsePosition(name, line)
+	if pos < 0 {
+		return false
+	}
+	return defined && codeUsePosition(name, maskQuotedText(line)) >= 0 || requestFieldPattern.MatchString(line[:pos])
+}
+
+// guardConditionKeyword finds the keyword that opens a guard's condition: a leading if, elif, elsif or
+// unless, or the postfix form that Python and Ruby put after the rejected statement
+// (abort(400) unless ok?(x)).
+var guardConditionKeyword = regexp.MustCompile(`(?i)(?:^|[^\w$.])(if|elif|elsif|unless)\b`)
+
+type guardCondition struct {
+	code, checked string
+	keyword       string
+	leading       bool
+	inlineBody    bool
+	terminator    int
+}
+
+// guardLineParts splits a guard line into its code without comments and the expression the guard
+// checks. A comment on the guard line or the statement it runs when it rejects the request can name a
+// variable without checking it, so only the checked expression says which variable is guarded. A line
+// without a condition keyword (the rest of a condition split over two lines) is checked whole.
+func guardLineParts(line string) (code, checked string) {
+	info := guardConditionInfo(line)
+	return info.code, info.checked
+}
+
+func guardConditionInfo(line string) guardCondition {
+	masked := maskQuotedText(line)
+	end := guardCommentStart(masked)
+	code, masked := line[:end], masked[:end]
+	if block := strings.Index(masked, "/*"); block >= 0 {
+		closeAt := strings.Index(masked[block+2:], "*/")
+		blank := len(masked) - block
+		if closeAt >= 0 {
+			blank = closeAt + 4
+		}
+		code = code[:block] + strings.Repeat(" ", blank) + code[block+blank:]
+		masked = masked[:block] + strings.Repeat(" ", blank) + masked[block+blank:]
+	}
+	info := guardCondition{code: code, checked: code, terminator: -1}
+	loc := guardConditionKeyword.FindStringSubmatchIndex(masked)
+	if loc == nil {
+		return info
+	}
+	info.keyword = strings.ToLower(masked[loc[2]:loc[3]])
+	info.leading = true
+	if fields := strings.Fields(masked[:loc[2]]); len(fields) > 0 {
+		if last := strings.ToLower(fields[len(fields)-1]); last != "else" && last != "elsif" {
+			info.leading = false
+		}
+	}
+	start := loc[3]
+	for start < len(masked) && (masked[start] == ' ' || masked[start] == '\t') {
+		start++
+	}
+	if start < len(masked) && masked[start] == '(' {
+		if closeAt := matchingParen(masked, start); closeAt >= 0 {
+			if !guardConditionContinues(masked[closeAt+1:]) {
+				info.checked = code[start : closeAt+1]
+				rest := masked[closeAt+1:]
+				trimmed := strings.TrimLeft(rest, " \t")
+				at := closeAt + 1 + len(rest) - len(trimmed)
+				if strings.HasPrefix(trimmed, ":") && !strings.HasPrefix(trimmed, ":=") {
+					info.terminator = at
+					info.inlineBody = strings.TrimSpace(code[at+1:]) != ""
+				} else if strings.HasPrefix(trimmed, "{") {
+					// a brace block, checked by its closing line
+				} else if trimmed != "" {
+					if strings.HasPrefix(strings.ToLower(trimmed), "then") {
+						afterThen := code[at+4:]
+						info.inlineBody = strings.TrimSpace(afterThen) != ""
+					} else {
+						info.inlineBody = true
+					}
+				}
+				return info
+			}
+		}
+	}
+	depth, ternary := 0, 0
+	for i := start; i < len(masked); i++ {
+		switch masked[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case '?':
+			if depth == 0 && (i+1 >= len(masked) || masked[i+1] != '.' && masked[i+1] != '?') {
+				ternary++
+			}
+		case ':':
+			if depth != 0 {
+				continue
+			}
+			if (i+1 < len(masked) && (masked[i+1] == '=' || masked[i+1] == ':')) || i > 0 && masked[i-1] == ':' {
+				continue
+			}
+			if ternary > 0 {
+				ternary--
+				continue
+			}
+			if isRubySymbolColon(masked, i) || isNamedArgColon(masked, i) {
+				continue
+			}
+			if info.leading && (info.keyword == "if" || info.keyword == "elif") {
+				info.terminator = i
+				info.checked = code[start:i]
+				info.inlineBody = strings.TrimSpace(code[i+1:]) != ""
+				return info
+			}
+		}
+	}
+	info.checked = code[start:]
+	return info
+}
+
+func matchingParen(masked string, start int) int {
+	depth := 0
+	for i := start; i < len(masked); i++ {
+		switch masked[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth--; depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// guardConditionContinues reports whether what follows a parenthesized group keeps the condition going,
+// so ") && validate(x)" is one condition while ") return x" or ") {" just closes it.
+func guardConditionContinues(after string) bool {
+	rest := strings.TrimLeft(after, " \t")
+	if rest == "" {
+		return false
+	}
+	if strings.IndexByte("&|=!<>?./%+^-*~", rest[0]) >= 0 {
+		return true
+	}
+	word := rest
+	for i := 0; i < len(word); i++ {
+		if !isIdentifierByte(word[i]) {
+			word = word[:i]
+			break
+		}
+	}
+	switch strings.ToLower(word) {
+	case "and", "or", "is", "in", "not":
+		return true
+	}
+	return false
+}
+
+func isConditionKeywordWord(word string) bool {
+	switch strings.ToLower(word) {
+	case "if", "elif", "elsif", "unless", "then", "else", "do", "while", "case", "when",
+		"and", "or", "not", "is", "in", "return", "await", "yield":
+		return true
+	}
+	return false
+}
+
+// isRubySymbolColon reports whether the ':' at i opens a symbol literal such as ":strict" rather than
+// separating a statement or a named argument.
+func isRubySymbolColon(masked string, i int) bool {
+	if i+1 >= len(masked) || !isIdentifierByte(masked[i+1]) || masked[i+1] == '$' {
+		return false
+	}
+	if i > 0 && (variableIdentifierByte(masked[i-1]) || strings.IndexByte(")]\"'", masked[i-1]) >= 0) {
+		return false
+	}
+	return true
+}
+
+// isNamedArgColon reports whether the ':' at i follows an argument label, as in validate(value: x) or
+// validate value: x, rather than ending a Python condition or joining a ternary branch.
+func isNamedArgColon(masked string, i int) bool {
+	if i <= 0 || !variableIdentifierByte(masked[i-1]) {
+		return false
+	}
+	if i+1 < len(masked) && (masked[i+1] == '=' || masked[i+1] == ':') {
+		return false
+	}
+	start := i
+	for start > 0 && variableIdentifierByte(masked[start-1]) {
+		start--
+	}
+	if start == i || isConditionKeywordWord(masked[start:i]) {
+		return false
+	}
+	j := start - 1
+	for j >= 0 && (masked[j] == ' ' || masked[j] == '\t') {
+		j--
+	}
+	if j < 0 {
+		return false
+	}
+	if masked[j] == '(' || masked[j] == ',' {
+		return true
+	}
+	if !variableIdentifierByte(masked[j]) {
+		return false
+	}
+	end := j + 1
+	for j >= 0 && variableIdentifierByte(masked[j]) {
+		j--
+	}
+	return !isConditionKeywordWord(masked[j+1 : end])
+}
+
+func isGuardNonSeparatorColon(masked string, i int) bool {
+	if i+1 < len(masked) && (masked[i+1] == ':' || masked[i+1] == '=') || i > 0 && masked[i-1] == ':' {
+		return true
+	}
+	return isRubySymbolColon(masked, i) || isNamedArgColon(masked, i)
+}
+
+// guardSinkOnTrue reports whether the code guarded by the condition runs when the condition is true.
+func guardSinkOnTrue(lines []string, i int, info guardCondition) bool {
+	if i >= len(lines)-1 {
+		return info.keyword != "unless"
+	}
+	if !info.leading {
+		// The statement before a postfix condition runs when that condition holds; a return or abort
+		// there puts the sink after it on the opposite branch.
+		return info.keyword == "unless"
+	}
+	if guardBodyContainsSink(lines, i, info) {
+		return info.keyword != "unless"
+	}
+	return info.keyword == "unless"
+}
+
+func guardBodyContainsSink(lines []string, i int, info guardCondition) bool {
+	raw := lines[i]
+	masked := maskQuotedText(raw)
+	depth := braceDelta(masked)
+	if depth > 0 {
+		for j := i + 1; j < len(lines)-1; j++ {
+			line := maskQuotedText(lines[j])
+			for k := 0; k < len(line); k++ {
+				switch line[k] {
+				case '{':
+					depth++
+				case '}':
+					if depth--; depth <= 0 {
+						return false
+					}
+				}
+			}
+		}
+		return depth > 0
+	}
+	if strings.Contains(masked, "{") || info.inlineBody {
+		return false
+	}
+	if containsTopWord(info.checked, "then") || containsTopWord(info.checked, "do") {
+		return false
+	}
+	base := lineIndent(raw)
+	if info.terminator >= 0 {
+		for j := i + 1; j < len(lines); j++ {
+			if strings.TrimSpace(lines[j]) == "" {
+				continue
+			}
+			if lineIndent(lines[j]) <= base {
+				return false
+			}
+			if j == len(lines)-1 {
+				return true
+			}
+		}
+		return false
+	}
+	for j := i + 1; j < len(lines); j++ {
+		trimmed := strings.TrimSpace(lines[j])
+		if (trimmed == "end" || strings.HasPrefix(trimmed, "end ") || strings.HasPrefix(trimmed, "end;")) &&
+			lineIndent(lines[j]) <= base {
+			return false
+		}
+		if j == len(lines)-1 {
+			return true
+		}
+	}
+	return false
+}
+
+func lineIndent(s string) int {
+	return len(s) - len(strings.TrimLeft(s, " \t"))
+}
+
+func containsTopWord(code, word string) bool {
+	masked := maskQuotedText(code)
+	depth := 0
+	for i := 0; i < len(masked); i++ {
+		switch masked[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 && i+len(word) <= len(masked) && strings.EqualFold(masked[i:i+len(word)], word) &&
+				(i == 0 || !variableIdentifierByte(masked[i-1]) && masked[i-1] != '.' && masked[i-1] != ':') &&
+				(i+len(word) >= len(masked) || !variableIdentifierByte(masked[i+len(word)])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var goGuardNilCheck = regexp.MustCompile(`^([a-zA-Z_]\w*)\s*([!=]=)\s*nil$`)
+
+// A Go if initializer only binds a result. Count validation when the branch
+// reaching the sink requires that same result to be nil.
+func guardConditionEnforces(checked, variable string, defined bool, sinkProps []string, sinkOnTrue bool) bool {
+	clauses := splitGuardClauses(checked)
+	if len(clauses) > 1 {
+		if name, call, ok := strings.Cut(clauses[0], ":="); ok {
+			check := goGuardNilCheck.FindStringSubmatch(guardConditionExpression(clauses[1]))
+			if check != nil && check[1] == strings.TrimSpace(name) && (check[2] == "==") == sinkOnTrue {
+				validated, _ := guardExprEnforces(call, variable, defined, sinkProps)
+				return validated
+			}
+			clauses = clauses[1:]
+		}
+		for _, clause := range clauses {
+			if guardConditionEnforces(clause, variable, defined, sinkProps, sinkOnTrue) {
+				return true
+			}
+		}
+		return false
+	}
+	expr := guardConditionExpression(checked)
+	if strings.TrimSpace(expr) == "" {
+		return false
+	}
+	t, f := guardExprEnforces(expr, variable, defined, sinkProps)
+	if sinkOnTrue {
+		return t
+	}
+	return f
+}
+
+func splitGuardClauses(code string) []string {
+	if !strings.Contains(maskQuotedText(code), "{") {
+		return []string{code}
+	}
+	return splitGuardTop(code, ';')
+}
+
+func guardConditionExpression(checked string) string {
+	masked := maskQuotedText(checked)
+	depth := 0
+	for i := 0; i < len(masked); i++ {
+		switch masked[i] {
+		case '(', '[':
+			depth++
+		case ')', ']':
+			if depth > 0 {
+				depth--
+			}
+		case '{':
+			if depth == 0 {
+				return strings.TrimSpace(checked[:i])
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		case ';':
+			if depth == 0 {
+				return strings.TrimSpace(checked[:i])
+			}
+		default:
+			if depth != 0 || !isIdentifierByte(masked[i]) || masked[i] == '$' {
+				continue
+			}
+			end := i + 1
+			for end < len(masked) && variableIdentifierByte(masked[end]) {
+				end++
+			}
+			if i > 0 && (variableIdentifierByte(masked[i-1]) || masked[i-1] == '.' || masked[i-1] == ':') {
+				i = end - 1
+				continue
+			}
+			switch strings.ToLower(masked[i:end]) {
+			case "then", "do", "return", "throw", "raise", "abort", "end", "else", "elsif", "elif":
+				return strings.TrimSpace(checked[:i])
+			}
+			i = end - 1
+		}
+	}
+	return strings.TrimSpace(checked)
+}
+
+func splitGuardTop(code string, sep byte) []string {
+	masked := maskQuotedText(code)
+	var out []string
+	depth, start := 0, 0
+	for i := 0; i < len(masked); i++ {
+		switch masked[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+		if depth == 0 && masked[i] == sep {
+			out = append(out, code[start:i])
+			start = i + 1
+		}
+	}
+	out = append(out, code[start:])
+	return out
+}
+
+func splitGuardLogical(expr, masked, sym, word string) []string {
+	var out []string
+	depth, start := 0, 0
+	for i := 0; i < len(masked); i++ {
+		switch masked[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+		if depth != 0 {
+			continue
+		}
+		if sym != "" && strings.HasPrefix(masked[i:], sym) {
+			out = append(out, expr[start:i])
+			i += len(sym) - 1
+			start = i + 1
+			continue
+		}
+		if word != "" && i+len(word) <= len(masked) && strings.EqualFold(masked[i:i+len(word)], word) {
+			if i > 0 && (variableIdentifierByte(masked[i-1]) || masked[i-1] == '.' || masked[i-1] == ':') {
+				continue
+			}
+			end := i + len(word)
+			if end < len(masked) && variableIdentifierByte(masked[end]) {
+				continue
+			}
+			out = append(out, expr[start:i])
+			i = end - 1
+			start = end
+		}
+	}
+	out = append(out, expr[start:])
+	return out
+}
+
+// A validator in a ternary arm may be skipped. Ignore nested delimiters,
+// namespaced calls and the question mark on Ruby predicates such as ok?(x).
+func hasGuardTernary(masked string) bool {
+	if !strings.Contains(masked, "?") {
+		return false
+	}
+	depth, question := 0, false
+	for i := 0; i < len(masked); i++ {
+		switch masked[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		case '?':
+			if depth == 0 && i+1 < len(masked) && masked[i+1] != '.' && masked[i+1] != '?' {
+				question = true
+			}
+		case ':':
+			if depth == 0 && question && masked[i-1] != ':' && !strings.HasPrefix(masked[i:], "::") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// guardExprEnforces reports whether the true and false branches respectively enforce the check.
+func guardExprEnforces(expr, variable string, defined bool, sinkProps []string) (bool, bool) {
+	expr = strings.TrimSpace(expr)
+	for len(expr) >= 2 && expr[0] == '(' {
+		masked := maskQuotedText(expr)
+		if matchingParen(masked, 0) != len(masked)-1 {
+			break
+		}
+		expr = strings.TrimSpace(expr[1 : len(expr)-1])
+	}
+	if expr == "" {
+		return false, false
+	}
+	masked := maskQuotedText(expr)
+	if hasGuardTernary(masked) {
+		return false, false
+	}
+	if parts := splitGuardLogical(expr, masked, "||", "or"); len(parts) > 1 {
+		t, f := true, false
+		for _, part := range parts {
+			pt, pf := guardExprEnforces(part, variable, defined, sinkProps)
+			t = t && pt
+			f = f || pf
+		}
+		return t, f
+	}
+	if parts := splitGuardLogical(expr, masked, "&&", "and"); len(parts) > 1 {
+		t, f := false, true
+		for _, part := range parts {
+			pt, pf := guardExprEnforces(part, variable, defined, sinkProps)
+			t = t || pt
+			f = f && pf
+		}
+		return t, f
+	}
+	if strings.HasPrefix(expr, "!") && !strings.HasPrefix(expr, "!=") {
+		t, f := guardExprEnforces(strings.TrimSpace(expr[1:]), variable, defined, sinkProps)
+		return f, t
+	}
+	if len(expr) > 3 && strings.EqualFold(expr[:3], "not") && strings.IndexByte(" \t(", expr[3]) >= 0 {
+		t, f := guardExprEnforces(strings.TrimSpace(expr[3:]), variable, defined, sinkProps)
+		return f, t
+	}
+	lower := strings.ToLower(expr)
+	ok := hasGuardCue(lower) && guardUsesVariable(variable, expr, defined) &&
+		membersOverlap(memberReads(variable, expr), sinkProps)
+	if !ok {
+		return false, false
+	}
+	if isPositiveGuardCue(lower) {
+		return true, false
+	}
+	return true, true
+}
+
+// isPositiveGuardCue reports whether the cue enforces a condition that holds true for a safe value,
+// as validate(x) and allowedHosts.has(x) do, rather than for a dangerous pattern or destination.
+func isPositiveGuardCue(lower string) bool {
+	for _, token := range []string{
+		"validate", "validator", "allowlist", "whitelist", "allowedhost", "allowedhosts",
+		".includes(", ".has(", "safejoin", "startswith(basedir", "filepath.clean", "path.normalize",
+		"ownerid", "tenantid", "organizationid", "userid", "permission", "authorize(",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// guardSeparatorPattern matches what stands between the operands of a check, or between a check and the
+// code that runs on its result. "?.", "??", a predicate such as ok?(x) and a Ruby block { |x| are no
+// separators.
+var guardSeparatorPattern = regexp.MustCompile(`(?i)[;}:]|\{(?:\s*\|)?|\?[.?(]?|&&|\|\||\b(?:and|or|if|elsif|unless|while|then|else|do|return|throw|raise)\b`)
+
+// guardOperands splits code into the operands of its checks and the code that runs on their result, so
+// that a guard cue counts only for a variable in the same operand. Inside brackets, which can hold an
+// object or a callback, only a logical operator separates.
+func guardOperands(code string) []string {
+	masked := maskQuotedText(code)
+	var operands []string
+	start, scanned, depth := 0, 0, 0
+	for _, loc := range append(guardSeparatorPattern.FindAllStringIndex(masked, -1), []int{len(masked), len(masked)}) {
+		if loc[0] > 0 && loc[0] < len(masked) && variableIdentifierByte(masked[loc[0]]) && strings.IndexByte(".:$@", masked[loc[0]-1]) >= 0 {
+			continue // a name, such as q.or or q[:and]
+		}
+		for ; scanned < loc[0]; scanned++ {
+			switch masked[scanned] {
+			case '(', '[':
+				depth++
+			case ')', ']':
+				depth--
+			}
+		}
+		separator := strings.ToLower(masked[loc[0]:loc[1]])
+		if separator == ":" && isGuardNonSeparatorColon(masked, loc[0]) {
+			continue
+		}
+		logical := separator == "&&" || separator == "||" || separator == "and" || separator == "or"
+		if !logical && (depth > 0 && separator != "" || len(separator) > 1 && (separator[0] == '?' || separator[0] == '{')) {
+			continue
+		}
+		operands, start = append(operands, code[start:loc[0]]), loc[1]
+	}
+	return operands
+}
+
+// uncheckedText returns line without the operands that check something, or line itself when it is one
+// operand (fetch(validate(url))).
+func uncheckedText(line string) string {
+	code, checked := guardLineParts(line)
+	if checked != code {
+		code = strings.Replace(code, checked, ";"+checked+";", 1)
+	}
+	operands := slices.DeleteFunc(guardOperands(code), func(operand string) bool { return strings.TrimSpace(operand) == "" })
+	if len(operands) < 2 {
+		return line
+	}
+	return strings.Join(slices.DeleteFunc(operands, func(operand string) bool { return hasGuardCue(strings.ToLower(operand)) }), "; ")
+}
+
+// guardCommentStart returns the offset where a trailing comment starts in masked, or len(masked). A
+// "//" or "#" counts only after a space or at the start, so a regular expression that ends in an
+// escaped slash, a URL scheme and a private member (this.#x) are left alone.
+func guardCommentStart(masked string) int {
+	for i := 0; i < len(masked); i++ {
+		if i > 0 && masked[i-1] != ' ' && masked[i-1] != '\t' {
+			continue
+		}
+		if masked[i] == '#' || strings.HasPrefix(masked[i:], "//") {
+			return i
+		}
+	}
+	return len(masked)
 }
 
 func hasGuardCue(line string) bool {
@@ -1337,13 +2310,86 @@ func appendStep(st taintState, step string) taintState {
 	return st
 }
 
+// firstVariableUse returns the variable from vars that occurs first in line, ties broken by name. A
+// use in code wins over a property, key, label or string that only shares a variable's name.
+// The order is defined by the line, never by Go's randomized map iteration, so the reported
+// variable, source line, steps and guard are the same on every scan of the same input.
 func firstVariableUse(vars map[string]taintState, line string) (name string, state taintState, ok bool) {
+	if name, state, ok = firstCodeUse(vars, line); ok {
+		return name, state, ok
+	}
+	bestPos := -1
 	for v, st := range vars {
-		if variableUsedInLine(v, line) {
-			return v, st, true
+		pos := variableUsePosition(v, line)
+		if pos < 0 {
+			continue
+		}
+		if !ok || pos < bestPos || (pos == bestPos && v < name) {
+			name, state, bestPos, ok = v, st, pos, true
 		}
 	}
-	return "", taintState{}, false
+	return name, state, ok
+}
+
+// firstCodeUse is firstVariableUse limited to uses that codeUsePosition accepts.
+func firstCodeUse(vars map[string]taintState, line string) (name string, state taintState, ok bool) {
+	bestPos, masked := -1, ""
+	for v, st := range vars {
+		if v == "" || !strings.Contains(line, v) {
+			continue
+		}
+		if masked == "" {
+			masked = maskQuotedText(line)
+		}
+		pos := codeUsePosition(v, masked)
+		if pos >= 0 && (!ok || pos < bestPos || pos == bestPos && v < name) {
+			name, state, bestPos, ok = v, st, pos, true
+		}
+	}
+	return name, state, ok
+}
+
+// codeUsePosition returns the byte offset of the first case-sensitive, whole-word use of name in
+// masked that is not a property (x.name), an object key or a named argument, or -1.
+func codeUsePosition(name, masked string) int {
+	for i := 0; name != "" && i+len(name) <= len(masked); i++ {
+		next := strings.Index(masked[i:], name)
+		if next < 0 {
+			return -1
+		}
+		i += next
+		before, after := masked[:i], masked[i+len(name):]
+		if before != "" && variableIdentifierByte(before[len(before)-1]) || after != "" && variableIdentifierByte(after[0]) {
+			continue
+		}
+		// "...name" spreads the variable, and PHP joins strings with "." before "$name".
+		if strings.HasSuffix(before, ".") && !strings.HasSuffix(before, "..") && name[0] != '$' {
+			continue
+		}
+		before, after = strings.TrimSpace(before), strings.TrimSpace(after)
+		// Python binds and uses a name at once in "check(name := value)"; Go only assigns err in "x, err := f()".
+		if (before == "" || strings.ContainsAny(before[len(before)-1:], "{,(")) && labelSuffixPattern.MatchString(after) &&
+			!(strings.HasSuffix(before, "(") && strings.HasPrefix(after, ":=")) {
+			continue
+		}
+		if idx := i + len(name); idx < len(masked) && masked[idx] == ':' && isNamedArgColon(masked, idx) {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// maskQuotedText overwrites string contents in line, except interpolated expressions, and keeps every
+// other byte offset.
+func maskQuotedText(line string) string {
+	return quotedTextPattern.ReplaceAllStringFunc(line, func(quoted string) string {
+		masked := []byte(strings.Repeat(`"`, len(quoted)))
+		for _, loc := range interpolationPattern.FindAllStringIndex(quoted, -1) {
+			copy(masked[loc[0]:], maskQuotedText(quoted[loc[0]:loc[1]]))
+		}
+		return string(masked)
+	})
 }
 
 func hasSourceCue(line string) bool {
@@ -1549,8 +2595,31 @@ func variableUsedInLine(name, line string) bool {
 	if name == "" {
 		return false
 	}
-	re := regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_$])` + regexp.QuoteMeta(name) + `([^A-Za-z0-9_$]|$)`)
-	return re.MatchString(line)
+	return variableUsePosition(name, line) >= 0
+}
+
+// variableUsePosition returns the byte offset of the first case-insensitive, whole-word use of name
+// in line, or -1 when name does not occur. Identifier bytes are ASCII letters, digits, '_' and '$';
+// every other byte, including each byte of a non-ASCII rune, is a word boundary (a (?i) regex class
+// would also count KELVIN SIGN and LONG S as letters).
+func variableUsePosition(name, line string) int {
+	if name == "" {
+		return -1
+	}
+	for i, end := 0, len(name); end <= len(line); i, end = i+1, end+1 {
+		if i > 0 && variableIdentifierByte(line[i-1]) || end < len(line) && variableIdentifierByte(line[end]) {
+			continue
+		}
+		// Unlike (?i), a fold that changes UTF-8 width (KELVIN SIGN for k) never matches here.
+		if strings.EqualFold(line[i:end], name) {
+			return i
+		}
+	}
+	return -1
+}
+
+func variableIdentifierByte(c byte) bool {
+	return c == '$' || isIdentifierByte(c)
 }
 
 func inferSink(ruleID, cwe string) string {

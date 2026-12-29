@@ -9,18 +9,27 @@ import type {
   ReachabilityClaim,
   RiskNarrativeClaim,
 } from '../../../lib/types'
+import { currentJudgments, unresolvedReasons } from '../../../lib/reachability'
 
-export function JudgmentStateBadge({ state }: { state: string }) {
+export function JudgmentStateBadge({ judgment }: { judgment: Judgment }) {
+  const state = judgment.presentedState?.trim() || judgment.state
+  const reason = judgment.presentationReason?.trim()
   const tone =
     state === 'confirmed'
       ? 'text-success-primary border-utility-green-300 bg-success-primary'
       : state === 'refuted'
         ? 'text-warning-primary border-utility-orange-300 bg-warning-primary'
-        : 'text-tertiary border-secondary bg-secondary'
+        : state === 'unsupported'
+          ? 'text-error-primary border-utility-red-300 bg-error-primary'
+          : 'text-tertiary border-secondary bg-secondary'
   return (
-    <span className={cn('rounded border px-1.5 py-0.2 text-[10px] font-bold uppercase tracking-wide', tone)}>
-      {state}
-    </span>
+    <>
+      <span className={cn('rounded border px-1.5 py-0.2 text-[10px] font-bold uppercase tracking-wide', tone)}>
+        {state}
+      </span>
+      {state !== judgment.state && <span className="text-xs text-secondary">Stored as {judgment.state}</span>}
+      {reason && <span className="wrap-anywhere text-xs text-secondary">{reason}</span>}
+    </>
   )
 }
 
@@ -30,7 +39,7 @@ export function RiskNarrative({ j }: { j: Judgment }) {
     <div className="space-y-1">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-semibold text-primary">Risk narrative</span>
-        <JudgmentStateBadge state={j.state} />
+        <JudgmentStateBadge judgment={j} />
         {typeof c.priority === 'number' && (
           <span className="font-mono text-xs font-bold tabular-nums text-secondary">priority {c.priority}/5</span>
         )}
@@ -63,7 +72,7 @@ export function Critique({ j }: { j: Judgment }) {
     <div className="space-y-1">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-semibold text-primary">Critique</span>
-        <JudgmentStateBadge state={j.state} />
+        <JudgmentStateBadge judgment={j} />
         {c.verdict && <span className={cn('text-xs font-bold', verdictTone)}>{c.verdict}</span>}
         {typeof c.confidence === 'number' && (
           <span className="font-mono text-xs tabular-nums text-tertiary">{c.confidence}% confidence</span>
@@ -76,6 +85,7 @@ export function Critique({ j }: { j: Judgment }) {
 
 export function Reachability({ j }: { j: Judgment }) {
   const c = j.claim as Partial<ReachabilityClaim>
+  const reasons = unresolvedReasons(c)
   const tone =
     c.reachable === 'reachable'
       ? 'text-error-primary border-error bg-error-primary'
@@ -86,17 +96,21 @@ export function Reachability({ j }: { j: Judgment }) {
     <div className="space-y-1">
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-xs font-semibold text-primary">Reachability</span>
-        <JudgmentStateBadge state={j.state} />
+        {/* A confirmed "undecided" would read as a confirmed result. */}
+        {(reasons.length === 0 || j.state !== 'confirmed') && <JudgmentStateBadge judgment={j} />}
         {c.reachable && (
           <span className={cn('rounded border px-1.5 py-0.2 text-[10px] font-bold uppercase tracking-wide', tone)}>
-            {c.reachable.replace('_', ' ')}
+            {reasons.length > 0 ? 'undecided' : c.reachable.replace('_', ' ')}
           </span>
         )}
         {c.tier && <span className="font-mono text-[11px] font-bold tabular-nums text-secondary">{c.tier}</span>}
-        {typeof c.confidence === 'number' && (
+        {typeof c.confidence === 'number' && reasons.length === 0 && (
           <span className="font-mono text-xs tabular-nums text-tertiary">{c.confidence}% confidence</span>
         )}
       </div>
+      {reasons.map((reason) => (
+        <p key={reason} className="text-xs text-secondary">{reason}</p>
+      ))}
       {(c.path?.length ?? 0) > 0 && (
         <div className="flex flex-wrap items-center gap-1 font-mono text-[11px] tabular-nums text-secondary">
           {c.path!.map((sym, i) => (
@@ -128,11 +142,11 @@ export function ExplainJudgments({ engagementId, findingId }: { engagementId: st
     )
   }
 
-  const relevant = (judgments ?? []).filter(
+  const relevant = currentJudgments((judgments ?? []).filter(
     (j) =>
       j.subjectId === findingId &&
       (j.capability === 'risk_narrative' || j.capability === 'critique' || j.capability === 'reachability'),
-  )
+  ))
   if (relevant.length === 0) return null
 
   return (

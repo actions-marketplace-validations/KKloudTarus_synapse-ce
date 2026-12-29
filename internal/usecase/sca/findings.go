@@ -136,6 +136,8 @@ func buildFindings(engagementID shared.ID, res *ScanResult, now time.Time, minSe
 		desc := v.Description
 		if v.FixedVersion != "" {
 			desc = strings.TrimSpace(desc + "\nFixed in: " + v.FixedVersion)
+		} else if len(v.UnresolvedFixedVersions) > 0 {
+			desc = strings.TrimSpace(desc + "\nA fix is published (" + strings.Join(v.UnresolvedFixedVersions, ", ") + "), but it cannot be confirmed for the installed build.")
 		} else if note := noFixNote(v.FixState); note != "" {
 			desc = strings.TrimSpace(desc + "\n" + note)
 		}
@@ -154,7 +156,7 @@ func buildFindings(engagementID shared.ID, res *ScanResult, now time.Time, minSe
 			EPSSPercentile:    v.EPSSPercentile, // D1.3: the EPSS rank, a triage aid beside RiskScore
 			RiskScore:         v.RiskScore(),
 			FixedVersion:      v.FixedVersion,
-			DirectBumps:       v.Introducers, // the minimal-upgrade set (D3.8), computed via remediation.Solve in attachDependencyPaths
+			DirectBumps:       v.Introducers, // the minimal-upgrade set (D3.8), computed by PackageGraph.Reach in attachDependencyPaths
 			Sources:           v.Sources,
 			Confidence:        v.Confidence,
 			AdvisoryID:        v.ID,
@@ -202,7 +204,7 @@ func buildFindings(engagementID shared.ID, res *ScanResult, now time.Time, minSe
 		// Dedup on rule+file+line so a re-scan updates in place (1:1). The same helper keys
 		// deterministic AI-triage evidence, preventing context/finding identity drift.
 		dedup := sastFindingDedupKey(sr)
-		scope := sbom.ClassifyScope(sr.File, "")
+		scope := rootRelativeFileScope(sr.File)
 		confidence := sr.Confidence
 		if confidence == "" {
 			confidence = vulnerability.ConfidenceForSources(1)
@@ -303,7 +305,7 @@ func buildSecretFindings(engagementID shared.ID, raws []ports.SecretRawFinding, 
 				dedup += ":" + sr.Commit
 			}
 		}
-		scope := sbom.ClassifyScope(sr.File, "")
+		scope := rootRelativeFileScope(sr.File)
 		out = append(out, finding.Finding{
 			ID:           findingID(engagementID, dedup),
 			EngagementID: engagementID,
@@ -374,15 +376,11 @@ func groupHistorySightings(kept []ports.SecretRawFinding) (map[int]secretSpread,
 		best := idx[0]
 		files := make(map[string]struct{}, len(idx))
 		commits := make(map[string]struct{}, len(idx))
-		earliest := ""
 		for _, i := range idx {
 			sr := kept[i]
 			files[sr.File] = struct{}{}
 			if sr.Commit != "" {
 				commits[sr.Commit] = struct{}{}
-			}
-			if sr.FirstSeen != "" && (earliest == "" || sr.FirstSeen < earliest) {
-				earliest = sr.FirstSeen
 			}
 			if earlierSighting(sr, kept[best]) {
 				best = i
@@ -393,19 +391,25 @@ func groupHistorySightings(kept []ports.SecretRawFinding) (map[int]secretSpread,
 				skip[i] = true
 			}
 		}
-		spreads[best] = secretSpread{occurrences: len(idx), files: len(files), commits: len(commits), firstSeen: earliest}
+		// The earliest date shown is the representative's own, so the sentence and the dedup key name the
+		// same sighting. A dated sighting always outranks an undated one, so this is empty only when no
+		// sighting of the credential has a date.
+		spreads[best] = secretSpread{occurrences: len(idx), files: len(files), commits: len(commits), firstSeen: kept[best].FirstSeen}
 	}
 	return spreads, skip
 }
 
 // earlierSighting orders two sightings of one credential so the representative is canonical. A sighting with
-// a resolved date wins over one without, because an unattributed hit cannot be placed in time.
+// a resolved date wins over one without, because an unattributed hit cannot be placed in time. Dates are
+// compared as instants: FirstSeen keeps the author's UTC offset, so 2026-01-01T01:00:00+03:00 is earlier
+// than 2025-12-31T23:00:00Z even though it sorts later as a string. Sightings at the same instant fall
+// through to commit, file and line, then to the raw date text, so the order never depends on scan order.
 func earlierSighting(a, b ports.SecretRawFinding) bool {
 	if (a.FirstSeen == "") != (b.FirstSeen == "") {
 		return a.FirstSeen != ""
 	}
-	if a.FirstSeen != b.FirstSeen {
-		return a.FirstSeen < b.FirstSeen
+	if c := compareFirstSeen(a.FirstSeen, b.FirstSeen); c != 0 {
+		return c < 0
 	}
 	if a.Commit != b.Commit {
 		return a.Commit < b.Commit
@@ -413,7 +417,28 @@ func earlierSighting(a, b ports.SecretRawFinding) bool {
 	if a.File != b.File {
 		return a.File < b.File
 	}
-	return a.Line < b.Line
+	if a.Line != b.Line {
+		return a.Line < b.Line
+	}
+	return a.FirstSeen < b.FirstSeen
+}
+
+// compareFirstSeen orders two RFC 3339 dates by the instant they name: -1 when a is earlier, 1 when b is
+// earlier, 0 when they name the same instant. A date that parses outranks one that does not, and two
+// unparseable dates compare as text, so the order stays total and deterministic.
+func compareFirstSeen(a, b string) int {
+	ta, errA := time.Parse(time.RFC3339Nano, a)
+	tb, errB := time.Parse(time.RFC3339Nano, b)
+	switch {
+	case errA == nil && errB == nil:
+		return ta.Compare(tb)
+	case errA == nil:
+		return -1
+	case errB == nil:
+		return 1
+	default:
+		return strings.Compare(a, b)
+	}
 }
 
 // secretSpreadSentence states how widely one leaked credential appears, so an operator sees the one rotation
@@ -453,6 +478,11 @@ var lowSignalSecretRules = map[string]bool{
 	"aws-secret-access-key": true, // entropy-only 40-char base64, no distinctive prefix
 	"db-connection-string":  true, // credential embedded in an otherwise ordinary URL
 	"jwt":                   true, // JWTs are common and frequently non-secret
+	// A password read from a JDBC URL or a Spring datasource key: the key is the anchor, the value has no
+	// distinctive shape, which is db-connection-string's case.
+	"jdbc-connection-string":        true,
+	"jdbc-oracle-connection-string": true,
+	"spring-datasource-password":    true,
 }
 
 // keywordFreeEntropyRule is the D6.7 detector whose keyword-free hits are always routed to needs-verify.
@@ -548,7 +578,19 @@ func buildMisconfigFindings(engagementID shared.ID, raws []ports.MisconfigRawFin
 		}
 		// Dedup on rule+file+line so a re-scan updates in place (1:1).
 		dedup := "misconfig:" + mr.RuleID + ":" + mr.File + ":" + strconv.Itoa(mr.Line)
-		scope := sbom.ClassifyScope(mr.File, "")
+		if mr.Rendered != "" {
+			// A rendered finding's authored File:Line can be shared by several rendered resources: two
+			// overlays over one base, or two containers that both fall back to the resource declaration.
+			// The render and the resource keep each its own stored row; the display keeps the shared line.
+			dedup += ":" + mr.Rendered + ":" + mr.Resource
+		} else if mr.ListItem != "" {
+			dedup += ":" + mr.ListItem + ":" + mr.Resource
+		}
+		scope := rootRelativeFileScope(mr.File)
+		location := sourceLocation(mr.File, mr.Line)
+		if location != nil {
+			location.Origin = mr.Location
+		}
 		out = append(out, finding.Finding{
 			ID:           findingID(engagementID, dedup),
 			EngagementID: engagementID,
@@ -567,7 +609,7 @@ func buildMisconfigFindings(engagementID shared.ID, raws []ports.MisconfigRawFin
 			Kind:           finding.KindMisconfig,
 			RuleKey:        mr.RuleID,
 			DedupKey:       dedup,
-			SourceLocation: sourceLocation(mr.File, mr.Line),
+			SourceLocation: location,
 			Audit:          shared.Audit{CreatedAt: now, UpdatedAt: now},
 		})
 	}
@@ -576,10 +618,57 @@ func buildMisconfigFindings(engagementID shared.ID, raws []ports.MisconfigRawFin
 
 func misconfigDescription(mr ports.MisconfigRawFinding) string {
 	res := strings.TrimSpace(mr.Resource)
+	out := fmt.Sprintf("[%s] %s", mr.RuleID, mr.Description)
 	if res != "" {
-		return fmt.Sprintf("%s [%s]. %s", res, mr.RuleID, mr.Description)
+		out = fmt.Sprintf("%s [%s]. %s", res, mr.RuleID, mr.Description)
 	}
-	return fmt.Sprintf("[%s] %s", mr.RuleID, mr.Description)
+	if mr.ListItem != "" {
+		out += " List item: " + mr.ListItem + "."
+	}
+	if note := misconfigLocationNote(mr.Location); note != "" {
+		out += " " + note
+	}
+	if note := misconfigRenderNote(mr.Rendered); note != "" {
+		out += " " + note
+	}
+	return out
+}
+
+// misconfigRenderNote names the render and the namespace of a finding evaluated on rendered manifests.
+// Rendered resources that differ only in namespace share File:Line, rule and resource label, so without
+// this their expanded records read the same. rendered is "kustomization|namespace", empty for a file
+// scanned as written.
+func misconfigRenderNote(rendered string) string {
+	if rendered == "" {
+		return ""
+	}
+	render, namespace := rendered, ""
+	if i := strings.LastIndex(rendered, "|"); i >= 0 {
+		render, namespace = rendered[:i], rendered[i+1:]
+	}
+	switch {
+	case render != "" && namespace != "":
+		return fmt.Sprintf("Rendered by %s in namespace %s.", render, namespace)
+	case render != "":
+		return fmt.Sprintf("Rendered by %s.", render)
+	case namespace != "":
+		return fmt.Sprintf("Rendered in namespace %s.", namespace)
+	}
+	return ""
+}
+
+// misconfigLocationNote says what File:Line points at when the finding was evaluated on a rendered manifest
+// and the location is not the authored line of the reported field.
+func misconfigLocationNote(location string) string {
+	switch location {
+	case ports.MisconfigLocationResource:
+		return "Location: the resource declaration. The rule describes the resource as a whole or a field it lacks, or no single authored line supplied the rendered value."
+	case ports.MisconfigLocationPatch:
+		return "Location: the kustomization entry of the inline patch that set this field. The patch is a folded scalar, so the field's own line inside it is not known; the resource is declared elsewhere."
+	case ports.MisconfigLocationRender:
+		return "Location: the kustomization that produced the resource. No scanned file declares it, so it was generated or renamed during the build."
+	}
+	return ""
 }
 
 func sastDescription(sr ports.SASTRawFinding) string {
@@ -698,7 +787,7 @@ func sastPriority(sev shared.Severity) int {
 func buildCodeQualityFindings(engagementID shared.ID, items []finding.Finding, now time.Time) []finding.Finding {
 	out := make([]finding.Finding, 0, len(items))
 	for _, item := range items {
-		scope := sbom.ClassifyScope(codeQualityFile(item.DedupKey), "")
+		scope := rootRelativeFileScope(codeQualityFile(item.DedupKey))
 		item.ID = findingID(engagementID, item.DedupKey)
 		item.EngagementID = engagementID
 		item.Scope = scope
@@ -709,6 +798,15 @@ func buildCodeQualityFindings(engagementID shared.ID, items []finding.Finding, n
 		out = append(out, item)
 	}
 	return out
+}
+
+// rootRelativeFileScope classifies a SAST, secret, misconfig or code-quality finding by its file. The ports
+// contract makes that file relative to the scanned source root, so the directory heuristics see only the
+// project's own directories. A producer that breaks the contract with an absolute path gets the file name
+// alone classified (sbom.ClassifyScope with no root), so a demo/ or test/ above the checkout never demotes
+// the finding out of the gate.
+func rootRelativeFileScope(file string) string {
+	return sbom.ClassifyScope("", file, "")
 }
 
 func codeQualityFile(dedupKey string) string {
@@ -748,23 +846,16 @@ type SuppressedFinding struct {
 
 // applySuppressions ANNOTATES findings matched by the .synapseignore policy as accepted-risk (in
 // SuppressedFindings) without removing them from res.Findings, and records expired + malformed rule ids so
-// they get fixed. A finding matches on its PRIMARY advisory id (its vuln's CVE/GHSA, as printed in the
-// report) or its exact dedup key, so a team can suppress by CVE (the common case) or pin a specific
-// finding. Non-primary aliases are not retained on the vuln, so a rule should list the id as reported.
-// Deterministic; nothing is removed, so nothing can be hidden – only the CI gate is exempted.
+// they get fixed. A finding matches on its exact dedup key, its advisory id as printed in the report, or any
+// alias of that advisory, so a rule naming CVE-2023-4863 still matches the finding reported as the GHSA that
+// aliases it. Deterministic; nothing is removed, so nothing can be hidden – only the CI gate is exempted.
 func applySuppressions(res *ScanResult, set ignore.Set, now time.Time) {
 	if res == nil || len(set) == 0 {
 		return
 	}
-	byVuln := make(map[string]vulnerability.Vulnerability, len(res.Vulnerabilities))
-	for _, v := range res.Vulnerabilities {
-		byVuln[vulnDedupKey(v)] = v
-	}
+	advisoryIDs := vulnerability.MatchIDsByDedupKey(res.Vulnerabilities)
 	for _, f := range res.Findings {
-		ids := []string{f.DedupKey}
-		if v, ok := byVuln[f.DedupKey]; ok && v.ID != "" {
-			ids = append(ids, v.ID)
-		}
+		ids := append([]string{f.DedupKey}, advisoryIDs[f.DedupKey]...)
 		if rule, matched := set.Match(ids, now); matched {
 			res.SuppressedFindings = append(res.SuppressedFindings, SuppressedFinding{DedupKey: f.DedupKey, Title: f.Title, RuleID: rule.ID, Reason: rule.Reason})
 		}
@@ -780,10 +871,25 @@ func applySuppressions(res *ScanResult, set ignore.Set, now time.Time) {
 // applyVEX annotates findings that an in-repo OpenVEX not_affected/fixed statement targets as accepted-risk
 // on the SAME retain-and-mark surface as .synapseignore: the finding STAYS in res.Findings (reported +
 // sealed), only exempted from the --fail-on gate, with the VEX justification as the reason. A statement
-// matches by advisory id + component (+ version) via the shared domain/vex matcher. Nothing is removed.
+// matches by advisory id or any alias of it, plus component (+ version), via the shared domain/vex
+// matcher. Nothing is removed.
 func applyVEX(res *ScanResult, doc vex.Document) {
 	if res == nil || len(doc.Statements) == 0 {
 		return
+	}
+	// Index the findings by every id a statement may name, so each statement reaches its candidates with one
+	// map read: the advisory id parsed from the dedup key, plus the vuln's MatchIDs.
+	advisoryIDs := vulnerability.MatchIDsByDedupKey(res.Vulnerabilities)
+	type productKey struct{ component, version string }
+	keys := make([]productKey, len(res.Findings))
+	index := vex.AdvisoryIndex{}
+	for i, f := range res.Findings {
+		a, comp, ver, ok := vulnerability.ParseDedupKey(f.DedupKey)
+		if !ok {
+			continue
+		}
+		keys[i] = productKey{comp, ver}
+		index.Add(i, append([]string{a}, advisoryIDs[f.DedupKey]...)...)
 	}
 	accepted := make(map[string]bool, len(res.SuppressedFindings))
 	for _, sf := range res.SuppressedFindings {
@@ -796,12 +902,12 @@ func applyVEX(res *ScanResult, doc vex.Document) {
 		// A `not_affected` asserts "not exploitable" (a reachability claim); `fixed` asserts remediation
 		// (orthogonal to reachability). Only the former is reconciled against Synapse's own reachability.
 		notAffected := strings.EqualFold(strings.TrimSpace(st.Status), "not_affected")
-		for _, f := range res.Findings {
+		for _, i := range st.Candidates(index) {
+			f := res.Findings[i]
 			if accepted[f.DedupKey] {
 				continue
 			}
-			a, comp, ver, ok := vulnerability.ParseDedupKey(f.DedupKey)
-			if !ok || !st.MatchesFinding(a, comp, ver) {
+			if !st.TargetsProduct(keys[i].component, keys[i].version) {
 				continue
 			}
 			// Reachability reconciliation (EPIC #1042, #1-bar): a not_affected must not exempt the CI gate for a
@@ -888,13 +994,23 @@ func (r *ScanResult) SuppressedKeys() map[string]bool {
 // FindingID matches a persisted finding, and only advisories with symbols (the Go vuln DB form) are worth
 // a symbol-level reachability query – non-symbol findings are skipped.
 func reachabilitySubjects(findings []finding.Finding, vulns []vulnerability.Vulnerability) []ports.ReachabilitySubject {
+	return matchedReachabilitySubjects(findings, vulns, false)
+}
+
+// goReachabilitySubjects also has the findings without symbols and of other ecosystems, so that the recorder can withdraw
+// what earlier scans said about them.
+func goReachabilitySubjects(findings []finding.Finding, vulns []vulnerability.Vulnerability) []ports.ReachabilitySubject {
+	return matchedReachabilitySubjects(findings, vulns, true)
+}
+
+func matchedReachabilitySubjects(findings []finding.Finding, vulns []vulnerability.Vulnerability, withoutSymbols bool) []ports.ReachabilitySubject {
 	byDedup := make(map[string]vulnerability.Vulnerability, len(vulns))
 	for _, v := range vulns {
 		byDedup[vulnDedupKey(v)] = v
 	}
 	var subs []ports.ReachabilitySubject
 	for _, f := range findings {
-		if v, ok := byDedup[f.DedupKey]; ok && len(v.AffectedSymbols) > 0 {
+		if v, ok := byDedup[f.DedupKey]; ok && (withoutSymbols || len(v.AffectedSymbols) > 0) {
 			subs = append(subs, ports.ReachabilitySubject{
 				FindingID:   f.ID,
 				Symbols:     v.AffectedSymbols,
@@ -903,6 +1019,22 @@ func reachabilitySubjects(findings []finding.Finding, vulns []vulnerability.Vuln
 		}
 	}
 	return subs
+}
+
+// jsCallgraphSubjects retains npm findings without symbols so prior call graph negatives can be withdrawn.
+func jsCallgraphSubjects(findings []finding.Finding, vulns []vulnerability.Vulnerability) []ports.ReachabilitySubject {
+	byDedup := make(map[string]vulnerability.Vulnerability, len(vulns))
+	for _, v := range vulns {
+		byDedup[vulnDedupKey(v)] = v
+	}
+	var subjects []ports.ReachabilitySubject
+	for _, f := range findings {
+		v, ok := byDedup[f.DedupKey]
+		if ok && importEcosystem(v.PackagePURL) == "npm" {
+			subjects = append(subjects, ports.ReachabilitySubject{FindingID: f.ID, PackagePURL: v.PackagePURL, Symbols: v.AffectedSymbols})
+		}
+	}
+	return subjects
 }
 
 // goBinaryReachabilitySubjects narrows the raise-only binary analyzer to Go components whose advisory
@@ -1029,44 +1161,18 @@ func goIdentity(component, version, purl string) (goPackageIdentity, bool) {
 // — the "is this package imported at all" question is package-level. Findings without a PyPI component are
 // skipped (they get no Python reachability judgment).
 func pyReachabilitySubjects(findings []finding.Finding, vulns []vulnerability.Vulnerability, doc *sbom.SBOM) []ports.ReachabilitySubject {
-	if doc == nil {
-		return nil
-	}
-	pypi := map[string]bool{} // lowercased PyPI component name → true
-	for _, c := range doc.Components {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.PURL)), "pkg:pypi/") {
-			pypi[strings.ToLower(c.Name)] = true
-		}
-	}
-	if len(pypi) == 0 {
-		return nil
-	}
-	byDedup := make(map[string]vulnerability.Vulnerability, len(vulns))
-	for _, v := range vulns {
-		byDedup[vulnDedupKey(v)] = v
-	}
-	var subs []ports.ReachabilitySubject
-	for _, f := range findings {
-		v, ok := byDedup[f.DedupKey]
-		if !ok || !pypi[strings.ToLower(v.Component)] {
-			continue
-		}
-		subs = append(subs, ports.ReachabilitySubject{FindingID: f.ID, Symbols: []string{v.Component}})
-	}
-	return subs
+	return ecosystemReachabilitySubjects(findings, vulns, doc, "pkg:pypi/")
 }
 
 // pySymbolReachabilitySubjects builds Tier-2 Python subjects from the exact PyPI component identity and
-// advisory-provided affected symbols. A missing or malformed symbol drops the entire finding: Tier-2 must
-// never invent a callable or decide a negative from only the subset it happened to understand.
+// advisory-provided affected symbols. Unanswerable findings retain their ID so earlier negatives can be withdrawn.
 func pySymbolReachabilitySubjects(findings []finding.Finding, vulns []vulnerability.Vulnerability, doc *sbom.SBOM) []ports.ReachabilitySubject {
-	if doc == nil {
-		return nil
-	}
 	purlByComponent := map[string]string{}
-	for _, component := range doc.Components {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(component.PURL)), "pkg:pypi/") {
-			purlByComponent[strings.ToLower(component.Name)+"\x00"+component.Version] = component.PURL
+	if doc != nil {
+		for _, component := range doc.Components {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(component.PURL)), "pkg:pypi/") {
+				purlByComponent[strings.ToLower(component.Name)+"\x00"+component.Version] = component.PURL
+			}
 		}
 	}
 	byDedup := make(map[string]vulnerability.Vulnerability, len(vulns))
@@ -1076,11 +1182,15 @@ func pySymbolReachabilitySubjects(findings []finding.Finding, vulns []vulnerabil
 	var subjects []ports.ReachabilitySubject
 	for _, item := range findings {
 		vulnerability, ok := byDedup[item.DedupKey]
-		if !ok || len(vulnerability.AffectedSymbols) == 0 {
+		if !ok || !matchesReachabilityEcosystem(vulnerability.PackagePURL, "pypi") {
 			continue
 		}
 		purl := purlByComponent[strings.ToLower(vulnerability.Component)+"\x00"+vulnerability.Version]
-		if purl == "" {
+		if purl == "" && importEcosystem(vulnerability.PackagePURL) != "pypi" {
+			continue
+		}
+		if purl == "" || len(vulnerability.AffectedSymbols) == 0 {
+			subjects = append(subjects, ports.ReachabilitySubject{FindingID: item.ID})
 			continue
 		}
 		seen := map[string]bool{}
@@ -1097,9 +1207,10 @@ func pySymbolReachabilitySubjects(findings []finding.Finding, vulns []vulnerabil
 				encoded = append(encoded, subject)
 			}
 		}
-		if placeable && len(encoded) > 0 {
-			subjects = append(subjects, ports.ReachabilitySubject{FindingID: item.ID, Symbols: encoded})
+		if !placeable {
+			encoded = nil
 		}
+		subjects = append(subjects, ports.ReachabilitySubject{FindingID: item.ID, Symbols: encoded})
 	}
 	return subjects
 }
@@ -1118,63 +1229,21 @@ func detectionSourceNames(sources []ports.DetectionSource) []string {
 // symbol is the EXACT component purl rather than the package name: npm routinely installs several
 // versions of one package, so a name alone would not say which one a reachability verdict is about.
 func jsReachabilitySubjects(findings []finding.Finding, vulns []vulnerability.Vulnerability, doc *sbom.SBOM) []ports.ReachabilitySubject {
-	if doc == nil {
-		return nil
-	}
-	// component name + version -> exact purl, for the npm slice of the document.
-	purlByComponent := map[string]string{}
-	for _, c := range doc.Components {
-		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.PURL)), "pkg:npm/") {
-			continue
-		}
-		purlByComponent[strings.ToLower(c.Name)+"\x00"+c.Version] = c.PURL
-	}
-	if len(purlByComponent) == 0 {
-		return nil
-	}
-	byDedup := make(map[string]vulnerability.Vulnerability, len(vulns))
-	for _, v := range vulns {
-		byDedup[vulnDedupKey(v)] = v
-	}
-	var subs []ports.ReachabilitySubject
-	for _, f := range findings {
-		v, ok := byDedup[f.DedupKey]
-		if !ok {
-			continue
-		}
-		purl, ok := purlByComponent[strings.ToLower(v.Component)+"\x00"+v.Version]
-		if !ok {
-			// Without an exact component identity there is no subject to answer for; saying nothing is
-			// the honest outcome.
-			continue
-		}
-		subs = append(subs, ports.ReachabilitySubject{FindingID: f.ID, Symbols: []string{purl}})
-	}
-	return subs
+	return ecosystemReachabilitySubjects(findings, vulns, doc, "pkg:npm/")
 }
 
 // jsSymbolReachabilitySubjects builds TIER-2 JavaScript subjects: one per (component, affected export)
 // pair, encoded as `pkg:npm/name@version#export`.
 //
-// It runs only for findings whose advisory names affected symbols. A vulnerability with no symbol has no
-// Tier-2 question to ask — "which export" is the whole point — and asking it anyway would compare the
-// package name against export names and come back not-reached for everything.
-//
-// A symbol the domain cannot place onto an export name (a deep import path, a nested member) is DROPPED
-// rather than passed through, for the same reason: it could never match, so it would be sealed as a
-// false negative at full confidence.
+// Unanswerable findings retain their ID so earlier negatives can be withdrawn.
 func jsSymbolReachabilitySubjects(findings []finding.Finding, vulns []vulnerability.Vulnerability, doc *sbom.SBOM) []ports.ReachabilitySubject {
-	if doc == nil {
-		return nil
-	}
 	purlByComponent := map[string]string{}
-	for _, c := range doc.Components {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.PURL)), "pkg:npm/") {
-			purlByComponent[strings.ToLower(c.Name)+"\x00"+c.Version] = c.PURL
+	if doc != nil {
+		for _, c := range doc.Components {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.PURL)), "pkg:npm/") {
+				purlByComponent[strings.ToLower(c.Name)+"\x00"+c.Version] = c.PURL
+			}
 		}
-	}
-	if len(purlByComponent) == 0 {
-		return nil
 	}
 	byDedup := make(map[string]vulnerability.Vulnerability, len(vulns))
 	for _, v := range vulns {
@@ -1184,11 +1253,15 @@ func jsSymbolReachabilitySubjects(findings []finding.Finding, vulns []vulnerabil
 	var subs []ports.ReachabilitySubject
 	for _, f := range findings {
 		v, ok := byDedup[f.DedupKey]
-		if !ok || len(v.AffectedSymbols) == 0 {
+		if !ok || !matchesReachabilityEcosystem(v.PackagePURL, "npm") {
 			continue
 		}
 		purl, ok := purlByComponent[strings.ToLower(v.Component)+"\x00"+v.Version]
-		if !ok {
+		if !ok && importEcosystem(v.PackagePURL) != "npm" {
+			continue
+		}
+		if !ok || len(v.AffectedSymbols) == 0 {
+			subs = append(subs, ports.ReachabilitySubject{FindingID: f.ID})
 			continue
 		}
 		// Every affected symbol must be placeable, or the finding gets NO tier-2 subject at all.
@@ -1217,29 +1290,31 @@ func jsSymbolReachabilitySubjects(findings []finding.Finding, vulns []vulnerabil
 			seen[export] = true
 			symbols = append(symbols, subject)
 		}
-		if placeable && len(symbols) > 0 {
-			subs = append(subs, ports.ReachabilitySubject{FindingID: f.ID, Symbols: symbols})
+		if !placeable {
+			symbols = nil
 		}
+		subs = append(subs, ports.ReachabilitySubject{FindingID: f.ID, Symbols: symbols})
 	}
 	return subs
 }
 
-// ecosystemReachabilitySubjects builds Tier-1 subjects for a package-URL ecosystem whose reachability is
-// answered by NAME (Rust crates, Composer packages, Ruby gems), mirroring the Python builder. The
-// JavaScript ecosystem is deliberately not built this way: it installs several versions of one package,
-// so its subjects carry the exact component purl instead.
+// Keep the ID of a known-ecosystem finding even when its inventory entry disappears.
+// Without a symbol the recorder can withdraw an old negative but cannot issue a new one.
 func ecosystemReachabilitySubjects(findings []finding.Finding, vulns []vulnerability.Vulnerability, doc *sbom.SBOM, purlPrefix string) []ports.ReachabilitySubject {
-	if doc == nil {
-		return nil
-	}
-	names := map[string]bool{}
-	for _, c := range doc.Components {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.PURL)), purlPrefix) {
-			names[strings.ToLower(c.Name)] = true
+	eco := purlType(purlPrefix)
+	key := func(name, version string) string {
+		if eco == "npm" {
+			return strings.ToLower(name) + "\x00" + version
 		}
+		return strings.ToLower(name)
 	}
-	if len(names) == 0 {
-		return nil
+	purls := map[string]string{}
+	if doc != nil {
+		for _, c := range doc.Components {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.PURL)), purlPrefix) {
+				purls[key(c.Name, c.Version)] = c.PURL
+			}
+		}
 	}
 	byDedup := make(map[string]vulnerability.Vulnerability, len(vulns))
 	for _, v := range vulns {
@@ -1248,10 +1323,20 @@ func ecosystemReachabilitySubjects(findings []finding.Finding, vulns []vulnerabi
 	var subs []ports.ReachabilitySubject
 	for _, f := range findings {
 		v, ok := byDedup[f.DedupKey]
-		if !ok || !names[strings.ToLower(v.Component)] {
+		if !ok || !matchesReachabilityEcosystem(v.PackagePURL, eco) {
 			continue
 		}
-		subs = append(subs, ports.ReachabilitySubject{FindingID: f.ID, Symbols: []string{v.Component}})
+		sub := ports.ReachabilitySubject{FindingID: f.ID}
+		if purl, found := purls[key(v.Component, v.Version)]; found {
+			symbol := v.Component
+			if eco == "npm" {
+				symbol = purl
+			}
+			sub.Symbols = []string{symbol}
+		} else if v.PackagePURL == "" {
+			continue
+		}
+		subs = append(subs, sub)
 	}
 	return subs
 }
@@ -1421,7 +1506,7 @@ func rustSymbolReachabilitySubjects(findings []finding.Finding, vulns []vulnerab
 	var subs []ports.ReachabilitySubject
 	for _, f := range findings {
 		v, ok := byDedup[f.DedupKey]
-		if !ok || len(v.AffectedSymbols) == 0 {
+		if !ok || !matchesReachabilityEcosystem(v.PackagePURL, "cargo") || len(v.AffectedSymbols) == 0 {
 			continue
 		}
 		if !cargo[strings.ToLower(v.Component)+"\x00"+v.Version] {
@@ -1457,7 +1542,7 @@ func sourceSymbolReachabilitySubjects(findings []finding.Finding, vulns []vulner
 	var subs []ports.ReachabilitySubject
 	for _, f := range findings {
 		v, ok := byDedup[f.DedupKey]
-		if !ok || len(v.AffectedSymbols) == 0 {
+		if !ok || !matchesReachabilityEcosystem(v.PackagePURL, purlType(purlPrefix)) || len(v.AffectedSymbols) == 0 {
 			continue
 		}
 		if !match[strings.ToLower(v.Component)+"\x00"+v.Version] {
@@ -1466,4 +1551,8 @@ func sourceSymbolReachabilitySubjects(findings []finding.Finding, vulns []vulner
 		subs = append(subs, ports.ReachabilitySubject{FindingID: f.ID, Symbols: v.AffectedSymbols})
 	}
 	return subs
+}
+
+func matchesReachabilityEcosystem(purl, ecosystem string) bool {
+	return purl == "" || importEcosystem(purl) == ecosystem
 }

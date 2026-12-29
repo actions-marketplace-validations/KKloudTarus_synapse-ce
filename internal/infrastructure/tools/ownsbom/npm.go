@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
+	"path"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -23,12 +27,10 @@ const maxNPMNestDepth = 1000
 // as a fallback (COMPONENTS ONLY – v1 edge resolution over the nested tree is a legacy-format follow-up;
 // v1 is npm <7, pre-2020). Resolved versions AND the dev/prod scope come straight from the lock, so no
 // companion package.json read is needed. Pure JSON parsing, no third-party library, vendor-neutral.
-//
-// Limitation (honest deferral): a LOCAL workspace/`link` package in a monorepo (a bare non-node_modules
-// path like "packages/lib", plus its versionless "link": true symlink entry under node_modules) is not
-// emitted as a component – so its outgoing edges are omitted too. This matches the workspace-blind
-// convention of the yarn parser + the Syft path; precise monorepo workspace edges are a follow-up.
 type NPM struct{}
+
+// A package with the same name and version elsewhere is not evidence of a workspace link.
+type npmWorkspace struct{ dir, ref string }
 
 // Ecosystem identifies this parser's package ecosystem.
 func (NPM) Ecosystem() string { return "npm" }
@@ -48,6 +50,10 @@ type npmV1Dep struct {
 // dependency-range maps name this package's direct deps; the RESOLVED version of each is found by walking
 // the install path (npm's hoisting – see resolveNpmDep), not from these ranges.
 type npmV3Pkg struct {
+	License              json.RawMessage   `json:"license"`
+	Name                 string            `json:"name"`
+	Link                 bool              `json:"link"`
+	Resolved             string            `json:"resolved"`
 	Version              string            `json:"version"`
 	Dev                  bool              `json:"dev"`
 	Integrity            string            `json:"integrity"`
@@ -77,7 +83,7 @@ func (NPM) Parse(_ context.Context, in ParseInput) ([]sbom.Component, []sbom.Dep
 	if err := json.Unmarshal(in.Content, &lock); err != nil {
 		return nil, nil, fmt.Errorf("parse package-lock.json: %w", err)
 	}
-	prodScope := sbom.ClassifyScope(in.Path, "") // production, unless the lock sits under examples/test/etc.
+	prodScope := in.PathScope() // production, unless the lock sits under examples/test/etc.
 	set := newComponentSet()
 	npmPURL := func(name, version string) string {
 		// PURL spec: a scoped package @scope/name carries the leading @ percent-encoded as %40 (matches the
@@ -86,48 +92,92 @@ func (NPM) Parse(_ context.Context, in ParseInput) ([]sbom.Component, []sbom.Dep
 		if strings.HasPrefix(purlName, "@") {
 			purlName = "%40" + purlName[1:] // PURL spec: scoped @ → %40 (matches the npm/yarn parsers)
 		}
+		if version == "" {
+			return "pkg:npm/" + purlName
+		}
 		return "pkg:npm/" + purlName + "@" + version
 	}
-	add := func(name, version, integrity string, dev bool) string {
+	manifest := relToTarget(in.Root, in.Path)
+	add := func(name, version, integrity string, dev bool, slot string, license json.RawMessage) string {
 		name = strings.TrimSpace(name)
 		scope := prodScope
 		if dev {
 			scope = sbom.ScopeDevelopment
 		}
 		purl := npmPURL(name, version)
-		set.add(sbom.Component{Name: name, Version: version, PURL: purl, Location: in.Path, Scope: scope, Checksums: parseSubresourceIntegrity(integrity)})
+		c := sbom.Component{Name: name, Version: version, PURL: purl, Location: in.Path, Scope: scope, Checksums: parseSubresourceIntegrity(integrity)}
+		if slot != "" {
+			c.NPMInstallPaths = []string{path.Join(path.Dir(manifest), slot)}
+			var value string
+			if len(license) > 0 && json.Unmarshal(license, &value) == nil {
+				c.DeclareLicense(sbom.LicenseSourceManifest, manifest, value)
+			}
+		}
+		set.add(c)
 		return purl
 	}
 
 	if len(lock.Packages) > 0 { // lockfileVersion 2/3 – flat + complete
-		// Pass 1: emit components + index install-path -> PURL (the root project, path "", is not a dep).
+		// Bound the initial reservation because install slots can alias the same package.
+		set.comps = make([]sbom.Component, 0, min(len(lock.Packages), 1024))
+		paths := make([]string, 0, len(lock.Packages))
+		for slot := range lock.Packages {
+			paths = append(paths, slot)
+		}
+		sort.Strings(paths)
+
+		// A link is an install slot. Only its locked target owns dependencies.
 		pathPURL := make(map[string]string, len(lock.Packages))
-		for path, p := range lock.Packages {
-			if name := npmNameFromPath(path); name != "" {
-				pathPURL[path] = add(name, p.Version, p.Integrity, p.Dev)
+		for _, slot := range paths {
+			name := npmNameFromPath(slot)
+			if name == "" {
+				continue
+			}
+			p := lock.Packages[slot]
+			owner := slot
+			if p.Link {
+				owner = strings.TrimPrefix(p.Resolved, "./")
+				if !fs.ValidPath(owner) || owner == "." || strings.ContainsAny(owner, ":\\") || npmNameFromPath(owner) != "" {
+					continue
+				}
+				p = lock.Packages[owner]
+			}
+			// The dependency name of an alias identifies its slot, not the installed package.
+			if owner != slot || p.Name != "" {
+				name = strings.TrimSpace(p.Name)
+				if !validNPMName(name) {
+					continue
+				}
+			}
+			if p.Link || name == "" || strings.TrimSpace(p.Version) == "" {
+				continue
+			}
+			ref := add(name, p.Version, p.Integrity, p.Dev, owner, p.License)
+			pathPURL[owner], pathPURL[slot] = ref, ref
+			if slot != owner && in.workspaces != nil {
+				in.workspaces[npmWorkspace{filepath.Join(in.Dir, owner), ref}] = true
 			}
 		}
 		// Pass 2: resolve each package's direct deps to PURLs via npm's nearest-wins hoisting. Edge scope and
 		// optionality stay attached to the relationship; records are split when one source has mixed metadata.
-		paths := make([]string, 0, len(lock.Packages))
-		for path := range lock.Packages {
-			paths = append(paths, path)
-		}
-		sort.Strings(paths)
 		var edges []sbom.Dependency
 		for _, path := range paths {
-			ref, ok := pathPURL[path]
-			if !ok {
-				continue // root project / unnamed – not a component, so no edges from it
+			pkg := lock.Packages[path]
+			ref := pathPURL[path]
+			if path == "" && strings.TrimSpace(pkg.Name) != "" {
+				ref = npmPURL(strings.TrimSpace(pkg.Name), strings.TrimSpace(pkg.Version))
+			}
+			if ref == "" || pkg.Link {
+				continue
 			}
 			sourceScope := prodScope
-			if lock.Packages[path].Dev {
+			if pkg.Dev {
 				sourceScope = sbom.ScopeDevelopment
 			}
 			targetMeta := make(map[string]npmEdgeMeta)
 			targetRange := make(map[string]string)
 			targetRangePrio := make(map[string]int)
-			for _, dep := range npmEdgeSpecs(lock.Packages[path], sourceScope) {
+			for _, dep := range npmEdgeSpecs(pkg, sourceScope) {
 				tp := resolveNpmDep(path, dep.name, lock.Packages)
 				if tp == "" {
 					continue
@@ -145,7 +195,8 @@ func (NPM) Parse(_ context.Context, in ParseInput) ([]sbom.Component, []sbom.Dep
 				// come from the declaration that wins the edge (runtime over dev, required over optional),
 				// matching mergeNPMEdgeMeta, so the emitted edge never reports a lower-priority declaration's
 				// range. Ties keep the first (deterministic: npmEdgeSpecs is name-sorted).
-				if dep.rangeStr != "" {
+				// Resolved slot ownership does not depend on a file path or authenticated URL.
+				if dep.rangeStr != "" && !strings.ContainsAny(dep.rangeStr, "/\\:") {
 					if p, ok := targetRangePrio[t]; !ok || npmEdgeRangePrio(dep) > p {
 						targetRange[t] = dep.rangeStr
 						targetRangePrio[t] = npmEdgeRangePrio(dep)
@@ -174,7 +225,7 @@ func (NPM) Parse(_ context.Context, in ParseInput) ([]sbom.Component, []sbom.Dep
 			for _, key := range keys {
 				on := groups[key]
 				sort.Strings(on)
-				edges = append(edges, sbom.Dependency{Ref: ref, DependsOn: on, Scope: key.scope, Optional: key.optional, RequestedRanges: rangesFor(on, targetRange)})
+				edges = append(edges, sbom.Dependency{Ref: ref, ProjectRoot: path == "", DependsOn: on, Scope: key.scope, Optional: key.optional, RequestedRanges: rangesFor(on, targetRange)})
 			}
 		}
 		return set.components(), edges, nil
@@ -187,7 +238,7 @@ func (NPM) Parse(_ context.Context, in ParseInput) ([]sbom.Component, []sbom.Dep
 			return fmt.Errorf("%w: package-lock.json nesting exceeds %d levels", shared.ErrValidation, maxNPMNestDepth)
 		}
 		for name, d := range deps {
-			add(name, d.Version, d.Integrity, d.Dev)
+			add(name, d.Version, d.Integrity, d.Dev, "", nil)
 			if err := walk(d.Dependencies, depth+1); err != nil {
 				return err
 			}
@@ -298,11 +349,28 @@ func resolveNpmDep(fromPath, depName string, packages map[string]npmV3Pkg) strin
 		}
 		if idx := strings.LastIndex(cur, "/node_modules/"); idx >= 0 {
 			cur = cur[:idx] // step out to the parent install context
+		} else if strings.HasPrefix(cur, "node_modules/") {
+			cur = ""
+		} else if i := strings.LastIndexByte(cur, '/'); i >= 0 {
+			cur = cur[:i] // also check slots hoisted to a workspace's parent directory
 		} else {
-			cur = "" // cur was a root-level node_modules/<pkg>; next iteration tries the root
+			cur = ""
 		}
 	}
 }
+
+func validNPMName(name string) bool {
+	if strings.HasPrefix(name, "@") {
+		scope, base, ok := strings.Cut(name[1:], "/")
+		if !ok || !packageName.MatchString(scope) {
+			return false
+		}
+		name = base
+	}
+	return packageName.MatchString(name)
+}
+
+var packageName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 // npmNameFromPath turns a lockfileVersion-2/3 `packages` key into a package name: "node_modules/foo" ->
 // "foo", "node_modules/@scope/bar" -> "@scope/bar", a nested ".../node_modules/b" -> "b" (the last
@@ -310,8 +378,17 @@ func resolveNpmDep(fromPath, depName string, packages map[string]npmV3Pkg) strin
 func npmNameFromPath(p string) string {
 	const nm = "node_modules/"
 	i := strings.LastIndex(p, nm)
-	if i < 0 {
+	if i < 0 || i > 0 && p[i-1] != '/' || !fs.ValidPath(p) || strings.ContainsAny(p, ":\\") {
 		return ""
 	}
-	return p[i+len(nm):]
+	name := p[i+len(nm):]
+	if strings.HasPrefix(name, "@") {
+		scope, base, ok := strings.Cut(name, "/")
+		if !ok || scope == "@" || strings.Contains(base, "/") {
+			return ""
+		}
+	} else if strings.Contains(name, "/") {
+		return ""
+	}
+	return name
 }

@@ -211,14 +211,12 @@ func dsnForMigrate(dsn string) string {
 	return u.String()
 }
 
-// Migrate applies all pending goose migrations (idempotent; tracked in goose_db_version).
+// Migrate applies all pending goose migrations (idempotent; tracked in goose_db_version) under the
+// migration lock, as MigrateLocked does. Test packages migrate one shared database in parallel; an
+// unlocked run kept transactions open beside a locked run's CREATE INDEX CONCURRENTLY, which then failed
+// with a lock timeout (SQLSTATE 55P03).
 func Migrate(ctx context.Context, dsn string) error {
-	db, err := sql.Open("pgx", dsnForMigrate(dsn))
-	if err != nil {
-		return fmt.Errorf("migrate open: %w", err)
-	}
-	defer func() { _ = db.Close() }()
-	return migrate(ctx, db)
+	return MigrateLocked(ctx, dsn)
 }
 
 // MigrateLocked applies the embedded migration set while holding a database-wide advisory lock.
@@ -233,8 +231,8 @@ func MigrateLocked(ctx context.Context, dsn string) error {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if _, err := db.ExecContext(ctx, "SELECT pg_advisory_lock($1)", migrationLockKey()); err != nil {
-		return fmt.Errorf("acquire migration advisory lock: %w", err)
+	if err := acquireMigrationLock(ctx, db); err != nil {
+		return err
 	}
 	defer func() {
 		// A network failure during cleanup must not turn a bounded migration startup
@@ -244,7 +242,40 @@ func MigrateLocked(ctx context.Context, dsn string) error {
 		defer cancel()
 		_, _ = db.ExecContext(releaseCtx, "SELECT pg_advisory_unlock($1)", migrationLockKey())
 	}()
-	return migrate(ctx, db)
+	if err := migrate(ctx, db); err != nil {
+		return err
+	}
+	if err := backfillProjectLists(ctx, dsn); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migrationLockPoll is how often a waiting migrator retries the migration lock.
+const migrationLockPoll = 200 * time.Millisecond
+
+// acquireMigrationLock takes the session-level migration lock by polling pg_try_advisory_lock rather than
+// blocking in pg_advisory_lock. A blocked pg_advisory_lock is a running statement with a snapshot, and a
+// migration such as CREATE INDEX CONCURRENTLY waits for every older snapshot to end: the lock holder
+// would wait for the waiter while the waiter waits for the lock, which PostgreSQL reports as a deadlock.
+// Between polls the waiter runs no statement, so it holds no snapshot.
+func acquireMigrationLock(ctx context.Context, db *sql.DB) error {
+	for {
+		var acquired bool
+		if err := db.QueryRowContext(ctx, "SELECT pg_try_advisory_lock($1)", migrationLockKey()).Scan(&acquired); err != nil {
+			return fmt.Errorf("acquire migration advisory lock: %w", err)
+		}
+		if acquired {
+			return nil
+		}
+		timer := time.NewTimer(migrationLockPoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("acquire migration advisory lock: %w", ctx.Err())
+		case <-timer.C:
+		}
+	}
 }
 
 func migrate(ctx context.Context, db *sql.DB) error {
@@ -281,7 +312,17 @@ func checkDatabaseReady(ctx context.Context, queryer readinessQueryer) error {
 // CheckMigrationsReady verifies the latest state of every embedded migration is applied. Goose
 // retains down records, so the query considers only the newest row for each migration version.
 func CheckMigrationsReady(ctx context.Context, pool *pgxpool.Pool) error {
-	return checkMigrationsReady(ctx, pool)
+	if err := checkMigrationsReady(ctx, pool); err != nil {
+		return err
+	}
+	var ready bool
+	if err := pool.QueryRow(ctx, `SELECT ready FROM project_list_backfill WHERE singleton`).Scan(&ready); err != nil {
+		return fmt.Errorf("project list backfill readiness: %w", err)
+	}
+	if !ready {
+		return fmt.Errorf("project list backfill is incomplete")
+	}
+	return nil
 }
 
 type migrationReadinessQueryer interface {
@@ -507,6 +548,16 @@ func GrantRuntimePrivileges(ctx context.Context, adminDSN, runtimeDSN string, ha
 		if haltRole == "" {
 			return fmt.Errorf("halt-writer dsn has no user")
 		}
+		// The halt-writer branch revokes every table privilege from its role before granting the three
+		// halt tables back. Run against the runtime user it would undo the runtime grant above, and run
+		// against the migration user it would strip the schema owner, so refuse before any statement.
+		adminConfig, err := pgxpool.ParseConfig(adminDSN)
+		if err != nil {
+			return fmt.Errorf("parse admin dsn: %w", err)
+		}
+		if haltRole == role || haltRole == adminConfig.ConnConfig.User {
+			return fmt.Errorf("halt-writer dsn must use a database user distinct from the runtime and migration users")
+		}
 		quotedHaltRole := quoteIdentifier(haltRole)
 		statements = append(statements,
 			"ALTER ROLE "+quotedHaltRole+" NOINHERIT",
@@ -530,6 +581,13 @@ func GrantRuntimePrivileges(ctx context.Context, adminDSN, runtimeDSN string, ha
 	if err := adminDB.QueryRowContext(ctx, "SELECT to_regclass('public.notification_capture_policy') IS NOT NULL").Scan(&capturePolicyInstalled); err != nil {
 		return fmt.Errorf("inspect notification capture policy: %w", err)
 	}
+	var projectListInstalled bool
+	if err := adminDB.QueryRowContext(ctx, "SELECT to_regclass('public.project_list_backfill') IS NOT NULL").Scan(&projectListInstalled); err != nil {
+		return fmt.Errorf("inspect project list backfill: %w", err)
+	}
+	if projectListInstalled {
+		statements = append(statements, "REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE project_list_backfill FROM "+quotedRole)
+	}
 	if capturePolicyInstalled {
 		statements = append(statements,
 			"REVOKE ALL ON TABLE notification_capture_policy FROM "+quotedRole,
@@ -538,6 +596,32 @@ func GrantRuntimePrivileges(ctx context.Context, adminDSN, runtimeDSN string, ha
 	}
 	if err := adminDB.QueryRowContext(ctx, "SELECT to_regclass('public.inbound_webhook_endpoints') IS NOT NULL").Scan(&inboundInstalled); err != nil {
 		return fmt.Errorf("inspect inbound webhook registry: %w", err)
+	}
+	// A recorded binding decision is append-only in place: migration 0271's trigger refuses to rewrite the
+	// actor or the reason. It deliberately leaves DELETE alone, because a BEFORE DELETE trigger fires for
+	// a cascade too and would make an engagement carrying any binding impossible to delete. Revoking the
+	// privilege draws the line where it belongs: the runtime role cannot erase a decision directly, while
+	// the cascade still runs, because a referential action executes as the table owner and not as the
+	// caller. Measured both ways before choosing it.
+	var observationBindingsInstalled bool
+	if err := adminDB.QueryRowContext(ctx, "SELECT to_regclass('public.observation_finding_bindings') IS NOT NULL").Scan(&observationBindingsInstalled); err != nil {
+		return fmt.Errorf("inspect observation binding store: %w", err)
+	}
+	if observationBindingsInstalled {
+		statements = append(statements, "REVOKE DELETE ON TABLE observation_finding_bindings FROM "+quotedRole)
+	}
+	var scanRunBridgeInstalled bool
+	if err := adminDB.QueryRowContext(ctx, "SELECT to_regclass('public.scan_run_engagement_tenants') IS NOT NULL").Scan(&scanRunBridgeInstalled); err != nil {
+		return fmt.Errorf("inspect scan run tenant bridge: %w", err)
+	}
+	if scanRunBridgeInstalled {
+		// Migration 0144 revokes this bridge from PUBLIC and says runtime roles must reach it only
+		// through the SECURITY DEFINER trigger functions, never by direct cross-tenant reads. The
+		// blanket GRANT above hands it back to the runtime role by name. It maps every engagement
+		// to its tenant and has no tenant column of its own to carry RLS, so a direct SELECT is the
+		// whole engagement-to-tenant map and a direct UPDATE re-points new scan runs at another
+		// tenant. The triggers that need it are SECURITY DEFINER and run as the owner.
+		statements = append(statements, "REVOKE ALL ON TABLE scan_run_engagement_tenants FROM "+quotedRole)
 	}
 	if inboundInstalled {
 		statements = append(statements,
@@ -560,6 +644,22 @@ func GrantRuntimePrivileges(ctx context.Context, adminDSN, runtimeDSN string, ha
 			"GRANT EXECUTE ON FUNCTION synapse_provision_bitbucket_inbound_webhook(TEXT,TEXT,TEXT,TEXT,INT) TO "+quotedRole,
 			"GRANT EXECUTE ON FUNCTION synapse_rotate_bitbucket_inbound_webhook(TEXT,TEXT,TEXT,INT,TEXT,TIMESTAMPTZ) TO "+quotedRole,
 		)
+	}
+	var userKeyLookupInstalled bool
+	if err := adminDB.QueryRowContext(ctx, "SELECT to_regprocedure('public.synapse_user_by_api_key_hash(text)') IS NOT NULL").Scan(&userKeyLookupInstalled); err != nil {
+		return fmt.Errorf("inspect user key lookup: %w", err)
+	}
+	if userKeyLookupInstalled {
+		// Migration 0278 revokes it from PUBLIC; the authentication path calls it by name.
+		statements = append(statements, "GRANT EXECUTE ON FUNCTION synapse_user_by_api_key_hash(TEXT) TO "+quotedRole)
+	}
+	var userHashCountsInstalled bool
+	if err := adminDB.QueryRowContext(ctx, "SELECT to_regprocedure('public.synapse_users_api_key_hash_counts(text[])') IS NOT NULL").Scan(&userHashCountsInstalled); err != nil {
+		return fmt.Errorf("inspect user key hash counts: %w", err)
+	}
+	if userHashCountsInstalled {
+		// Migration 0282 revokes it from PUBLIC; the identity backfill calls it by name under users RLS.
+		statements = append(statements, "GRANT EXECUTE ON FUNCTION synapse_users_api_key_hash_counts(TEXT[]) TO "+quotedRole)
 	}
 	var jiraInstalled bool
 	if err := adminDB.QueryRowContext(ctx, "SELECT to_regprocedure('public.synapse_provision_jira_inbound_webhook(text,text,text,text,integer)') IS NOT NULL").Scan(&jiraInstalled); err != nil {
@@ -633,6 +733,13 @@ func GrantRuntimePrivileges(ctx context.Context, adminDSN, runtimeDSN string, ha
 		statements = append(statements,
 			"GRANT EXECUTE ON FUNCTION synapse_identity_recovery_activation_tenant(TEXT) TO "+quotedRole,
 			"GRANT EXECUTE ON FUNCTION synapse_identity_recovery_person_epoch(TEXT,TEXT) TO "+quotedRole,
+			// Migration 0211 calls this table "the sole global recovery lookup surface" and revokes
+			// it from PUBLIC, but the blanket GRANT above hands it back to the runtime role by name.
+			// The role reaches it through the SECURITY DEFINER locator, which takes an exact digest;
+			// direct SELECT would list every recovery digest with its tenant and expiry, and direct
+			// UPDATE would re-point an activation at another tenant. The sibling retry table is
+			// revoked the same way below.
+			"REVOKE ALL ON TABLE identity_recovery_activation_routes FROM "+quotedRole,
 		)
 	}
 	var identityWriterFenceInstalled bool
@@ -667,9 +774,14 @@ func GrantRuntimePrivileges(ctx context.Context, adminDSN, runtimeDSN string, ha
 			"GRANT EXECUTE ON FUNCTION synapse_identity_admission_source(TEXT,TEXT,TEXT,TIMESTAMPTZ) TO "+quotedRole,
 			"GRANT EXECUTE ON FUNCTION synapse_identity_revoke_admission_source(TEXT,TEXT,TEXT,TIMESTAMPTZ) TO "+quotedRole)
 	}
+	tx, err := adminDB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin runtime privilege grant: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
 	for _, statement := range statements {
 		// #nosec G701 -- SQL is fixed apart from quoteIdentifier-escaped DSN identifiers; PostgreSQL cannot bind identifiers as parameters.
-		if _, err := adminDB.ExecContext(ctx, statement); err != nil {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			// ALTER ROLE and REVOKE on another role need more than schema ownership. PostgreSQL 16 lets a
 			// non-superuser alter a role only when it holds CREATEROLE and ADMIN OPTION on that role, and
 			// following the documented setup (owner role for migrations, separate runtime role, both created
@@ -680,11 +792,34 @@ func GrantRuntimePrivileges(ctx context.Context, adminDSN, runtimeDSN string, ha
 				return fmt.Errorf("grant runtime privileges: %w: the migration role must hold CREATEROLE and "+
 					"ADMIN OPTION on the runtime role. Run, as the database superuser: "+
 					"ALTER ROLE <migration_role> CREATEROLE; GRANT <runtime_role> TO <migration_role> WITH ADMIN OPTION; "+
-					"and the same GRANT for the halt-writer role when response execution is enabled. "+
+					"and the same GRANT for the halt-writer role whenever SYNAPSE_DB_HALT_WRITER_DSN is set. "+
 					"The schema is already applied at this point; only the role grants are missing", err)
 			}
 			return fmt.Errorf("grant runtime privileges: %w", err)
 		}
+	}
+	// Check after the blanket grant, so a concurrently created table cannot retain DML.
+	// PostgreSQL quotes the role as an identifier. Both tables can be absent during a phased upgrade.
+	for _, query := range []string{
+		`SELECT format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.correlation_pending_detections FROM %I', $1::text)
+		 WHERE to_regclass('public.correlation_pending_detections') IS NOT NULL`,
+		`SELECT format('REVOKE ALL ON public.correlation_pending_backfill_progress FROM %I', $1::text)
+		 WHERE to_regclass('public.correlation_pending_backfill_progress') IS NOT NULL`,
+	} {
+		var revoke string
+		err := tx.QueryRowContext(ctx, query, role).Scan(&revoke)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("prepare correlation privileges: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, revoke); err != nil {
+			return fmt.Errorf("restrict correlation privileges: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit runtime privileges: %w", err)
 	}
 	return nil
 }

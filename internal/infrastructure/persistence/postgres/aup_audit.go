@@ -82,6 +82,19 @@ var (
 // TestAuditIsTheLastStatementInABoundTransaction guards the rule.
 const auditChainLock = 0x5359_4E41 // "SYNA"
 
+// globalChainHeadSQL reads the head of the global (hash_version = 1) chain. The table also holds one
+// chain per tenant (hash_version = 2), and its rows interleave with global ones by id, so the newest
+// hashed row overall can belong to a tenant chain. Linking a global row to it would make
+// VerifyGlobal, which checks the global chain on its own, report a break that append-only storage
+// cannot repair. With no global row yet, the query returns nothing and the next global row starts the
+// chain with an empty previous hash.
+//
+// The read walks audit_log backwards by id until it meets a global row, so its cost grows with the
+// number of tenant rows written after the newest global one. Global appends only happen on a
+// connection that bypasses row-level security, which the services refuse to start on, so the path
+// is rare; the shared advisory lock still serializes it against tenant appends.
+const globalChainHeadSQL = `SELECT hash FROM audit_log WHERE hash_version = 1 AND hash IS NOT NULL ORDER BY id DESC LIMIT 1`
+
 // scanEntries reads audit rows in result order into entries.
 func scanEntries(rows pgx.Rows) ([]ports.AuditEntry, error) {
 	defer rows.Close()
@@ -93,7 +106,7 @@ func scanEntries(rows pgx.Rows) ([]ports.AuditEntry, error) {
 			hash     *string
 			prevHash *string
 		)
-		if err := rows.Scan(&e.Actor, &e.Action, &e.Target, &meta, &e.At, &hash, &prevHash); err != nil {
+		if err := rows.Scan(&e.Actor, &e.Action, &e.Target, &meta, &e.At, &hash, &prevHash, &e.HashScheme); err != nil {
 			return nil, fmt.Errorf("scan audit: %w", err)
 		}
 		if len(meta) > 0 {
@@ -117,7 +130,7 @@ func (l *AuditLog) List(ctx context.Context, limit int) (out []ports.AuditEntry,
 	}
 	err = WithContextTenant(ctx, l.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx,
-			`SELECT actor, action, target, metadata, created_at, hash, previous_hash
+			`SELECT actor, action, target, metadata, created_at, hash, previous_hash, hash_scheme
 			   FROM audit_log ORDER BY id DESC LIMIT $1`, limit)
 		if err != nil {
 			return fmt.Errorf("list audit: %w", err)
@@ -162,20 +175,54 @@ func (l *AuditLog) VerifyGlobal(ctx context.Context) (audit.Report, error) {
 		return audit.Report{}, fmt.Errorf("global audit verify: begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "SELECT set_config('app.audit_global_read', 'on', true)"); err != nil {
-		return audit.Report{}, fmt.Errorf("global audit verify: enable read: %w", err)
+	// audit_log forces row-level security, and its only policy admits the bound tenant's v2 rows.
+	// A role that does not bypass RLS would therefore read zero rows here, and an empty chain
+	// verifies as intact: a false pass. With row_security off Postgres raises an error instead of
+	// applying a policy, so such a role fails loudly and only an identity that genuinely sees every
+	// row can produce a report.
+	if _, err := tx.Exec(ctx, "SELECT set_config('row_security', 'off', true)"); err != nil {
+		return audit.Report{}, fmt.Errorf("global audit verify: require unfiltered read: %w", err)
 	}
+	// Read the chain each row belongs to alongside it. The table holds the legacy global chain
+	// written before tenancy and, since migration 0085, one chain per tenant: audit_chain_link_v2_uniq
+	// is (tenant_id, previous_hash), and appendTenantAudit reads its head per tenant. Every one of
+	// those starts at an empty previous_hash, so verifying the rows as a single sequence reported a
+	// break at the first row of the second tenant on every healthy multi-tenant restore.
 	rows, err := tx.Query(ctx,
-		`SELECT actor, action, target, metadata, created_at, hash, previous_hash
+		`SELECT CASE WHEN hash_version = 2 THEN 'tenant ' || COALESCE(tenant_id, '') ELSE 'legacy global chain' END AS chain,
+		        actor, action, target, metadata, created_at, hash, previous_hash, hash_scheme
 		   FROM audit_log ORDER BY id ASC`)
 	if err != nil {
 		return audit.Report{}, fmt.Errorf("global audit verify: query: %w", err)
 	}
-	entries, err := scanEntries(rows)
-	if err != nil {
-		return audit.Report{}, err
+	defer rows.Close()
+	chains := map[string][]audit.Record{}
+	for rows.Next() {
+		var chain string
+		var e ports.AuditEntry
+		var meta []byte
+		var hash, previous *string
+		if err := rows.Scan(&chain, &e.Actor, &e.Action, &e.Target, &meta, &e.At, &hash, &previous, &e.HashScheme); err != nil {
+			return audit.Report{}, fmt.Errorf("global audit verify: scan: %w", err)
+		}
+		if len(meta) > 0 {
+			if err := json.Unmarshal(meta, &e.Metadata); err != nil {
+				return audit.Report{}, fmt.Errorf("global audit verify: metadata: %w", err)
+			}
+		}
+		record := audit.Record{Actor: e.Actor, Action: e.Action, Target: e.Target, Metadata: e.Metadata, At: e.At, Scheme: e.HashScheme}
+		if hash != nil {
+			record.Hash = *hash
+		}
+		if previous != nil {
+			record.PreviousHash = *previous
+		}
+		chains[chain] = append(chains[chain], record)
 	}
-	return audit.Verify(toRecords(entries)), nil
+	if err := rows.Err(); err != nil {
+		return audit.Report{}, fmt.Errorf("global audit verify: rows: %w", err)
+	}
+	return audit.VerifyChains(chains), nil
 }
 
 // MigrationMetadata returns each migration's latest recorded state in version order.
@@ -213,7 +260,7 @@ var _ ports.RestoreMigrationReader = (*AuditLog)(nil)
 func (l *AuditLog) tenantEntries(ctx context.Context) (out []ports.AuditEntry, err error) {
 	err = WithContextTenant(ctx, l.pool, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx,
-			`SELECT actor, action, target, metadata, created_at, hash, previous_hash
+			`SELECT actor, action, target, metadata, created_at, hash, previous_hash, hash_scheme
 			   FROM audit_log ORDER BY id ASC`)
 		if err != nil {
 			return fmt.Errorf("verify audit: %w", err)
@@ -380,14 +427,18 @@ func appendOnWithFirstObservation(ctx context.Context, tx pgx.Tx, tenantID share
 	if tenantBound && rlsEnforced {
 		return appendTenantAuditWithFirstObservation(ctx, tx, tenantID.String(), e, firstObservation)
 	}
-	if firstObservation && tenantBound {
-		return appendGlobalAuditWithFirstObservation(ctx, tx, tenantID.String(), e)
+	if tenantBound && (firstObservation || e.Metadata["idempotency_key"] != "") {
+		return appendGlobalAuditIdempotent(ctx, tx, tenantID.String(), e, firstObservation)
 	}
 	return appendAudit(ctx, tx, e)
 }
 
 // appendAudit extends the audit chain within an existing transaction.
 func appendAudit(ctx context.Context, tx pgx.Tx, e ports.AuditEntry) error {
+	e, err := normalizeAuditEntry(e)
+	if err != nil {
+		return err
+	}
 	meta, err := json.Marshal(e.Metadata)
 	if err != nil {
 		return fmt.Errorf("marshal audit metadata: %w", err)
@@ -397,28 +448,33 @@ func appendAudit(ctx context.Context, tx pgx.Tx, e ports.AuditEntry) error {
 	}
 	var prev *string
 	if err := tx.QueryRow(ctx,
-		`SELECT hash FROM audit_log WHERE hash IS NOT NULL ORDER BY id DESC LIMIT 1`).Scan(&prev); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		globalChainHeadSQL).Scan(&prev); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("audit head: %w", err)
 	}
 	prevHash := ""
 	if prev != nil {
 		prevHash = *prev
 	}
-	hash := audit.ComputeHash(prevHash, e.Actor, e.Action, e.Target, e.Metadata, e.At)
+	hash := audit.ComputeHash(audit.CurrentHashScheme, prevHash, e.Actor, e.Action, e.Target, e.Metadata, e.At)
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO audit_log (tenant_id, actor, action, target, metadata, created_at, hash, previous_hash)
-		 VALUES ('', $1, $2, $3, $4, $5, $6, $7)`,
-		e.Actor, e.Action, e.Target, string(meta), e.At, hash, prevHash); err != nil {
+		`INSERT INTO audit_log (tenant_id, actor, action, target, metadata, hash_version, created_at, hash, previous_hash, hash_scheme)
+		 VALUES ('', $1, $2, $3, $4, 1, $5, $6, $7, $8)`,
+		e.Actor, e.Action, e.Target, string(meta), e.At, hash, prevHash, audit.CurrentHashScheme); err != nil {
 		return fmt.Errorf("insert audit: %w", err)
 	}
 	return nil
 }
 
-// appendGlobalAuditWithFirstObservation preserves first-observation dedupe when
-// a server-side role bypasses RLS. The row remains in the historical v1 global
-// chain; tenant_id only scopes the immutable idempotency key and is not a chain
-// selector in this mode.
-func appendGlobalAuditWithFirstObservation(ctx context.Context, tx pgx.Tx, tenantID string, e ports.AuditEntry) error {
+// appendGlobalAuditIdempotent preserves idempotent dedupe when a server-side
+// role bypasses RLS. The row remains in the historical v1 global chain;
+// tenant_id only scopes the immutable idempotency key and is not a chain
+// selector in this mode. firstObservation keeps RecordFirstObservation's later
+// clock tolerance while RecordOnce keeps exact timestamp comparison.
+func appendGlobalAuditIdempotent(ctx context.Context, tx pgx.Tx, tenantID string, e ports.AuditEntry, firstObservation bool) error {
+	e, err := normalizeAuditEntry(e)
+	if err != nil {
+		return err
+	}
 	meta, err := json.Marshal(e.Metadata)
 	if err != nil {
 		return fmt.Errorf("marshal audit metadata: %w", err)
@@ -426,7 +482,7 @@ func appendGlobalAuditWithFirstObservation(ctx context.Context, tx pgx.Tx, tenan
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(auditChainLock)); err != nil {
 		return fmt.Errorf("audit lock: %w", err)
 	}
-	matched, err := sameIdempotentAuditPayload(ctx, tx, tenantID, e, true)
+	matched, err := sameIdempotentAuditPayload(ctx, tx, tenantID, e, firstObservation)
 	if err != nil {
 		return err
 	}
@@ -435,18 +491,18 @@ func appendGlobalAuditWithFirstObservation(ctx context.Context, tx pgx.Tx, tenan
 	}
 	var prev *string
 	if err := tx.QueryRow(ctx,
-		`SELECT hash FROM audit_log WHERE hash IS NOT NULL ORDER BY id DESC LIMIT 1`).Scan(&prev); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		globalChainHeadSQL).Scan(&prev); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("audit head: %w", err)
 	}
 	prevHash := ""
 	if prev != nil {
 		prevHash = *prev
 	}
-	hash := audit.ComputeHash(prevHash, e.Actor, e.Action, e.Target, e.Metadata, e.At)
+	hash := audit.ComputeHash(audit.CurrentHashScheme, prevHash, e.Actor, e.Action, e.Target, e.Metadata, e.At)
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO audit_log (tenant_id, actor, action, target, metadata, idempotency_key, hash_version, created_at, hash, previous_hash)
-		 VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), 1, $7, $8, $9)`,
-		tenantID, e.Actor, e.Action, e.Target, string(meta), e.Metadata["idempotency_key"], e.At, hash, prevHash); err != nil {
+		`INSERT INTO audit_log (tenant_id, actor, action, target, metadata, idempotency_key, hash_version, created_at, hash, previous_hash, hash_scheme)
+		 VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), 1, $7, $8, $9, $10)`,
+		tenantID, e.Actor, e.Action, e.Target, string(meta), e.Metadata["idempotency_key"], e.At, hash, prevHash, audit.CurrentHashScheme); err != nil {
 		return fmt.Errorf("insert audit: %w", err)
 	}
 	return nil
@@ -475,6 +531,10 @@ func appendTenantAudit(ctx context.Context, tx pgx.Tx, tenantID string, e ports.
 }
 
 func appendTenantAuditWithFirstObservation(ctx context.Context, tx pgx.Tx, tenantID string, e ports.AuditEntry, firstObservation bool) error {
+	e, err := normalizeAuditEntry(e)
+	if err != nil {
+		return err
+	}
 	meta, err := json.Marshal(e.Metadata)
 	if err != nil {
 		return fmt.Errorf("marshal audit metadata: %w", err)
@@ -498,11 +558,11 @@ func appendTenantAuditWithFirstObservation(ctx context.Context, tx pgx.Tx, tenan
 	if prev != nil {
 		prevHash = *prev
 	}
-	hash := audit.ComputeHash(prevHash, e.Actor, e.Action, e.Target, e.Metadata, e.At)
+	hash := audit.ComputeHash(audit.CurrentHashScheme, prevHash, e.Actor, e.Action, e.Target, e.Metadata, e.At)
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO audit_log (tenant_id, actor, action, target, metadata, idempotency_key, hash_version, created_at, hash, previous_hash)
-		 VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), 2, $7, $8, $9)`,
-		tenantID, e.Actor, e.Action, e.Target, string(meta), e.Metadata["idempotency_key"], e.At, hash, prevHash); err != nil {
+		`INSERT INTO audit_log (tenant_id, actor, action, target, metadata, idempotency_key, hash_version, created_at, hash, previous_hash, hash_scheme)
+		 VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), 2, $7, $8, $9, $10)`,
+		tenantID, e.Actor, e.Action, e.Target, string(meta), e.Metadata["idempotency_key"], e.At, hash, prevHash, audit.CurrentHashScheme); err != nil {
 		return fmt.Errorf("insert audit: %w", err) // 23505 propagates for Record's retry
 	}
 	return nil
@@ -539,6 +599,20 @@ func sameIdempotentAuditPayload(ctx context.Context, tx pgx.Tx, tenantID string,
 	}
 }
 
+// normalizeAuditEntry replaces invalid UTF-8 in every hashed field before the entry is compared, hashed or
+// stored (#1723). JSON encoding turns an invalid byte in metadata into U+FFFD, so a hash over the raw bytes
+// never recomputes from the stored row; a text column refuses the bytes outright. Normalizing first makes
+// the hashed and the stored entry one value.
+func normalizeAuditEntry(e ports.AuditEntry) (ports.AuditEntry, error) {
+	metadata, err := audit.NormalizeMetadata(e.Metadata)
+	if err != nil {
+		return ports.AuditEntry{}, fmt.Errorf("normalize audit metadata: %w", err)
+	}
+	e.Metadata = metadata
+	e.Actor, e.Action, e.Target = audit.NormalizeText(e.Actor), audit.NormalizeText(e.Action), audit.NormalizeText(e.Target)
+	return e, nil
+}
+
 // toRecords maps oldest-first audit entries to chain records for verification.
 func toRecords(entries []ports.AuditEntry) []audit.Record {
 	recs := make([]audit.Record, len(entries))
@@ -546,6 +620,7 @@ func toRecords(entries []ports.AuditEntry) []audit.Record {
 		recs[i] = audit.Record{
 			Actor: e.Actor, Action: e.Action, Target: e.Target,
 			Metadata: e.Metadata, At: e.At, Hash: e.Hash, PreviousHash: e.PreviousHash,
+			Scheme: e.HashScheme,
 		}
 	}
 	return recs

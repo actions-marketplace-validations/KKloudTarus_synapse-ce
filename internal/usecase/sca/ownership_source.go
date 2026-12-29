@@ -85,12 +85,25 @@ func (s *Service) ownershipFindingContext(ctx context.Context, source *ports.Own
 
 type ownershipManifestIndex struct {
 	doc           *sbom.SBOM
+	graph         *sbom.DependencyIndex
+	packages      sbom.PackageGraph
 	components    map[string][]sbom.Component
 	byNameVersion map[string][]string
+	// projectRoots are a manifest's synthetic parents. They have no component, and the lockfile that declares
+	// one is already a location of every package it pins.
+	projectRoots map[string]bool
 }
 
+// newOwnershipManifestIndex keys components by package. A package version split into several graph nodes
+// (one per installed copy) is one package here, and graph reads go through the package graph over the shared
+// dependency index so every copy's introducers count.
 func newOwnershipManifestIndex(doc *sbom.SBOM) ownershipManifestIndex {
-	index := ownershipManifestIndex{doc: doc, components: map[string][]sbom.Component{}, byNameVersion: map[string][]string{}}
+	index := ownershipManifestIndex{doc: doc, graph: sbom.NewDependencyIndex(doc.Dependencies), packages: sbom.NewPackageGraph(doc.Components), components: map[string][]sbom.Component{}, byNameVersion: map[string][]string{}, projectRoots: map[string]bool{}}
+	for _, row := range doc.Dependencies {
+		if row.ProjectRoot {
+			index.projectRoots[row.Ref] = true
+		}
+	}
 	for _, component := range doc.Components {
 		id := sbom.ComponentID(component.Name, component.Version, component.PURL)
 		index.components[id] = append(index.components[id], component)
@@ -118,7 +131,7 @@ func (s *Service) ownershipManifestPaths(root string, index ownershipManifestInd
 		return out
 	}
 	for _, id := range targets {
-		introducers := sbom.IntroducedBy(index.doc.Dependencies, id)
+		_, _, introducers := index.packages.ReachIndexed(index.graph, id)
 		ids := append([]string{id}, introducers...)
 		slices.Sort(ids)
 		for _, reference := range slices.Compact(ids) {
@@ -137,8 +150,9 @@ func (s *Service) ownershipManifestPaths(root string, index ownershipManifestInd
 					found = true
 				}
 			}
-			// Do not select only the known half of a multi-root dependency graph.
-			if reference != id && len(introducers) > 1 && !found {
+			// Do not select only the known half of a multi-root dependency graph. A project root is not an
+			// unknown half: its lockfile is one of the package's own locations, routed above.
+			if reference != id && len(introducers) > 1 && !found && !index.projectRoots[reference] {
 				out.Invalid = true
 			}
 		}
@@ -152,15 +166,26 @@ func (s *Service) ownershipManifestPaths(root string, index ownershipManifestInd
 	return out
 }
 
-func (s *Service) captureImportedOwnershipSource(ctx context.Context, actor string, eng shared.ID, target string) (*ports.OwnershipSourceRecord, error) {
+func (s *Service) captureImportedOwnershipSource(ctx context.Context, actor string, eng shared.ID, target, mode string, job *ports.ScanJob) (*ports.OwnershipSourceRecord, error) {
 	if s.ownershipSources == nil {
 		return nil, nil
 	}
 	if strings.TrimSpace(target) == "" {
 		target = "imported-sbom"
 	}
-	source := ports.OwnershipSourceRecord{ID: s.ids.NewID(), EngagementID: eng, Repository: target, Reason: "imported_sbom_without_source", CreatedBy: actor, CreatedAt: s.clock.Now().UTC()}
+	source := ports.OwnershipSourceRecord{EngagementID: eng, Repository: target, Reason: "imported_sbom_without_source", CreatedBy: actor}
+	licenseJob := mode == ScanModeLicenses && job.ID != ""
+	if licenseJob {
+		// Every delivery of the same license job binds to its original immutable source.
+		source.ID, source.CreatedAt = shared.ID(job.ID), job.StartedAt.UTC()
+	} else {
+		source.ID, source.CreatedAt = s.ids.NewID(), s.clock.Now().UTC()
+	}
 	if err := s.ownershipSources.SaveOwnershipSource(ctx, source); err != nil {
+		// A duplicate save checks the immutable source. A failed lookup can be replayed under the same job ID.
+		if claim, claimed := ports.QueueClaimFrom(ctx); licenseJob && claimed && claim.Fence > 1 {
+			err = importedLicenseReadError(err)
+		}
 		return nil, err
 	}
 	return &source, nil

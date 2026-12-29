@@ -5,11 +5,12 @@ import { useRequestIdempotency } from '../../../hooks/useRequestIdempotency'
 import { useRetestSource } from '../../../hooks/useRetestSource'
 import { RetestSourceChoice } from '../../../components/synapse/RetestSourceChoice'
 import { kindLabel } from '../../../lib/format'
+import { formatFileSize, isSourceArchiveName, isSourceArchiveSizeAllowed } from '../../../lib/sourceArchive'
+import { CREATE_SCOPE_KINDS, PROCESS_SCOPE_HINT, SERVER_PATH_HINT } from '../../../lib/scopeTargets'
+import { AUTHORIZATION_WINDOW_TOLERANCE_NOTE } from '../../../lib/authorizationWindow'
 import type { AssessmentCycleSummary, BusinessAsset, Engagement, Project, ScopeTarget } from '../../../lib/types'
 import { Select } from '../../../components/ui'
 
-const KINDS = ['repo', 'domain', 'host', 'url', 'image', 'cidr']
-const MAX_SOURCE_BYTES = 512 * 1024 * 1024
 type SourceMode = 'linked' | 'upload'
 type CreationKind = SourceMode | 'retest'
 
@@ -125,7 +126,7 @@ export const CreateEngagementForm: FC<CreateEngagementFormProps> = ({
     })),
   ], [assets])
 
-  const kindOptions = useMemo(() => KINDS.map((kind) => ({
+  const kindOptions = useMemo(() => CREATE_SCOPE_KINDS.map((kind) => ({
     value: kind,
     label: kindLabel(kind),
   })), [])
@@ -164,12 +165,12 @@ export const CreateEngagementForm: FC<CreateEngagementFormProps> = ({
 
   function chooseSource(file: File | undefined) {
     if (!file) return
-    if (!/\.(zip|tar|tar\.gz|tgz)$/i.test(file.name)) {
+    if (!isSourceArchiveName(file.name)) {
       setSourceFile(null)
       setError('Choose a .zip, .tar, .tar.gz, or .tgz source package.')
       return
     }
-    if (file.size <= 0 || file.size > MAX_SOURCE_BYTES) {
+    if (!isSourceArchiveSizeAllowed(file.size)) {
       setSourceFile(null)
       setError('Source package must be non-empty and 512 MiB or smaller.')
       return
@@ -395,7 +396,8 @@ export const CreateEngagementForm: FC<CreateEngagementFormProps> = ({
                 />
                 <span>
                   <span className="flex items-center gap-2 text-sm font-semibold text-primary"><Link01 className="size-4" /> Linked target</span>
-                  <span className="mt-1 block text-xs text-tertiary">Use a repository URL, server path, domain, or other scoped target.</span>
+                  <span className="mt-1 block text-xs text-tertiary">Use a repository URL, domain, or other scoped target.</span>
+                  <span className="mt-1 block text-xs text-tertiary">{SERVER_PATH_HINT}</span>
                 </span>
               </label>
               <label className="flex cursor-pointer gap-3 rounded-xl border border-secondary bg-secondary/30 p-4 transition hover:border-brand/50">
@@ -421,37 +423,41 @@ export const CreateEngagementForm: FC<CreateEngagementFormProps> = ({
             {sourceMode === 'linked' ? (
               <div className="space-y-2.5">
                 {scope.map((row, index) => (
-                  <div key={index} className="flex items-center gap-2">
-                    <Select
-                      disabled={submitting}
-                      value={row.kind}
-                      onValueChange={(val) => setRow(index, { kind: val })}
-                      ariaLabel={`Target kind for row ${index + 1}`}
-                      options={kindOptions}
-                      className="h-10 w-32 shrink-0 border-primary bg-primary shadow-xs"
-                    />
-
-                    <input
-                      type="text"
-                      disabled={submitting}
-                      value={row.value}
-                      onChange={(e) => setRow(index, { value: e.target.value })}
-                      placeholder="/path/to/repo or app.acme.io"
-                      aria-label={`Target value for row ${index + 1}`}
-                      className="h-10 flex-1 font-mono rounded-lg border border-primary bg-primary px-3.5 py-2 text-sm text-primary shadow-xs outline-none focus:border-brand focus:ring-2 focus:ring-brand/20 disabled:cursor-not-allowed disabled:opacity-50"
-                    />
-
-                    {scope.length > 1 && (
-                      <button
-                        type="button"
+                  <div key={index}>
+                    <div className="flex items-center gap-2">
+                      <Select
                         disabled={submitting}
-                        onClick={() => setScope((rows) => rows.filter((_, rowIndex) => rowIndex !== index))}
-                        aria-label={`Remove target row ${index + 1}`}
-                        className="flex size-10 items-center justify-center rounded-lg text-tertiary transition hover:bg-secondary hover:text-utility-red-600 disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        <Trash01 className="size-4" />
-                      </button>
-                    )}
+                        value={row.kind}
+                        onValueChange={(val) => setRow(index, { kind: val })}
+                        ariaLabel={`Target kind for row ${index + 1}`}
+                        options={kindOptions}
+                        className="h-10 w-32 shrink-0 border-primary bg-primary shadow-xs"
+                      />
+
+                      <input
+                        type="text"
+                        disabled={submitting}
+                        value={row.value}
+                        onChange={(e) => setRow(index, { value: e.target.value })}
+                        placeholder={row.kind === 'process' ? 'pe_ followed by 32 lowercase hex characters' : '/path/to/repo or app.acme.io'}
+                        aria-label={`Target value for row ${index + 1}`}
+                        aria-describedby={row.kind === 'process' ? `process-scope-hint-${index}` : undefined}
+                        className="h-10 flex-1 font-mono rounded-lg border border-primary bg-primary px-3.5 py-2 text-sm text-primary shadow-xs outline-none focus:border-brand focus:ring-2 focus:ring-brand/20 disabled:cursor-not-allowed disabled:opacity-50"
+                      />
+
+                      {scope.length > 1 && (
+                        <button
+                          type="button"
+                          disabled={submitting}
+                          onClick={() => setScope((rows) => rows.filter((_, rowIndex) => rowIndex !== index))}
+                          aria-label={`Remove target row ${index + 1}`}
+                          className="flex size-10 items-center justify-center rounded-lg text-tertiary transition hover:bg-secondary hover:text-utility-red-600 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          <Trash01 className="size-4" />
+                        </button>
+                      )}
+                    </div>
+                    {row.kind === 'process' && <p id={`process-scope-hint-${index}`} className="mt-1 text-xs text-tertiary">{PROCESS_SCOPE_HINT}</p>}
                   </div>
                 ))}
 
@@ -481,7 +487,7 @@ export const CreateEngagementForm: FC<CreateEngagementFormProps> = ({
                 <p className="mt-2 text-sm font-semibold text-primary">
                   {sourceFile ? sourceFile.name : 'Choose a source package'}
                 </p>
-                {sourceFile && <p className="mt-1 text-xs text-tertiary">{(sourceFile.size / 1024 / 1024).toFixed(1)} MiB</p>}
+                {sourceFile && <p className="mt-1 text-xs text-tertiary">{formatFileSize(sourceFile.size)}</p>}
                 <label
                   htmlFor="engagement-source-package"
                   className="mt-3 inline-flex cursor-pointer items-center justify-center rounded-lg border border-secondary bg-primary px-3 py-2 text-xs font-semibold text-secondary shadow-xs transition hover:border-brand/50 hover:text-primary focus-within:ring-2 focus-within:ring-brand/30"
@@ -510,6 +516,7 @@ export const CreateEngagementForm: FC<CreateEngagementFormProps> = ({
               </label>
               <input
                 id="auth-from-input"
+                aria-describedby="auth-window-tolerance"
                 type="datetime-local"
                 disabled={submitting}
                 value={authFrom}
@@ -524,6 +531,7 @@ export const CreateEngagementForm: FC<CreateEngagementFormProps> = ({
               </label>
               <input
                 id="auth-to-input"
+                aria-describedby="auth-window-tolerance"
                 type="datetime-local"
                 disabled={submitting}
                 value={authTo}
@@ -531,6 +539,7 @@ export const CreateEngagementForm: FC<CreateEngagementFormProps> = ({
                 className="mt-1.5 w-full rounded-lg border border-primary bg-primary px-3.5 py-2 text-sm text-primary shadow-xs outline-none focus:border-brand focus:ring-2 focus:ring-brand/20 disabled:cursor-not-allowed disabled:opacity-50"
               />
             </div>
+            <p id="auth-window-tolerance" className="text-xs text-tertiary sm:col-span-2">{AUTHORIZATION_WINDOW_TOLERANCE_NOTE}</p>
             {purpose === 'retest' ? <div className="sm:col-span-2"><label htmlFor="retest-tool-classes" className="block text-xs font-medium text-secondary">Allowed tool classes <span className="text-tertiary">(Required for executable authorization)</span></label><input id="retest-tool-classes" value={toolClasses} disabled={submitting} onChange={(event) => setToolClasses(event.target.value)} placeholder="sca, sast" className="mt-1.5 w-full rounded-lg border border-primary bg-primary px-3.5 py-2 text-sm text-primary shadow-xs outline-none focus:border-brand focus:ring-2 focus:ring-brand/20 disabled:cursor-not-allowed disabled:opacity-50" /><p className="mt-1.5 text-xs text-tertiary">Planned dates never authorize execution. Missing, expired, reversed, or invalid authorization/RoE remains a non-executable draft.</p></div> : null}
           </div>
         </div>

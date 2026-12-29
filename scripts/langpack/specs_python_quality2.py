@@ -1,14 +1,7 @@
-CC = "commentOnlyLine"
+from pathlib import Path
+from runpy import run_path
 
-
-def r(**k):
-    k.setdefault("lang", "py")
-    k.setdefault("owasp", "")
-    k.setdefault("effort", 15)
-    k.setdefault("tags", ["sast", "python"])
-    k.setdefault("cat_desc", k["desc"])
-    k.setdefault("skip", CC)
-    return k
+r = run_path(str(Path(__file__).with_name("python_rule_defaults.py")))["rule"]
 
 
 # Python quality/correctness pack, second batch: pylint idioms. Clean-room prose.
@@ -36,5 +29,6 @@ RULES = [
       rationale="All Python 3 str literals are unicode, so the u prefix is redundant.",
       remediation="Remove the u prefix.",
       source="https://peps.python.org/pep-0008/",
-      re=r'''\bu["']''', nc='label = u"text"', c='label = "text"'),
+      re=r'''\bu["']''', nc='label = u"text"', c='label = "text"',
+      skip='skipUnlessStringPrefix("uU")'),
 ]

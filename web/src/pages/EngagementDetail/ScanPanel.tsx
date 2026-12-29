@@ -1,9 +1,9 @@
 import { AlertTriangle, Calendar, CheckCircle, Package, Play, Settings01, Target04 } from '@untitledui/icons'
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useEffectEvent, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import { Button, ErrorState } from '../../components/ui'
 import { cn } from '../../components/ui'
-import { useFetch, usePolling } from '../../hooks'
+import { useFetch } from '../../hooks'
 import { api } from '../../lib/api'
 import { StatusPill } from '../Engagements'
 import { fmtWindow } from './VulnsTab'
@@ -12,7 +12,9 @@ import { ARCHIVED_REASON, isReadOnly } from './readOnly'
 import { EvidenceBadge, ScopeBadge } from './components/ScanBadges'
 import { ScanConfigModal, detectKind } from './components/ScanConfigModal'
 import { ScanDebugTimeline } from './components/ScanDebugTimeline'
+import { IaCUnprocessedInputs, iacExactCountsShown, iacUnprocessedInputsForDisplay } from './components/IaCUnprocessedInputs'
 import { SourcePackageSummary } from '../../components/synapse/SourcePackageSummary'
+import { ADMISSION_STAGE, scanExecutionOf } from '../../lib/scanExecution'
 
 // Re-export shared helpers consumed by sibling modules (ReportBuilderModal).
 export { trapTabFocus } from './components/ScanConfigModal'
@@ -28,6 +30,15 @@ export function engineCoverageForDisplay(job: ScanJob | null, summary: ScanResul
   // produced by an earlier attempt.
   if (job) return job.engineCoverage ?? { status: 'unknown' as const, required: 0, completed: 0 }
   return summary?.engineCoverage ?? { status: 'unknown' as const, required: 0, completed: 0 }
+}
+
+// engineCountsLabel lists an outcome's measures, so "0 findings, 3 files unscanned" reads differently
+// from "0 findings" with nothing left unscanned.
+export function engineCountsLabel(counts: Record<string, number> | undefined): string {
+  const parts = Object.entries(counts ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, value]) => `${value} ${name.replaceAll('_', ' ')}`)
+  return parts.length ? ` · ${parts.join(', ')}` : ''
 }
 
 export function jobForEngagement(job: ScanJob | null, engagementId: string): ScanJob | null {
@@ -69,6 +80,14 @@ export function ScanPanel({
   const [codeQuality, setCodeQuality] = useState(false)
   const [branch, setBranch] = useState('')
   const [error, setError] = useState<string | null>(initialError ?? null)
+  const [statusReadError, setStatusReadError] = useState<string | null>(null)
+  const submitting = useRef(false)
+  useEffect(() => () => { submitting.current = false }, [eng.id])
+  const [starting, setStarting] = useState(false)
+  const [statusChecking, setStatusChecking] = useState(true)
+  const [statusLookupKey, setStatusLookupKey] = useState(0)
+  const lastStatusLookup = useRef('')
+  const sawRunning = useRef(false)
   const [summary, setSummary] = useState<ScanResult | null>(null)
   const [configOpen, setConfigOpen] = useState(false)
   const [sbomBusy, setSBOMBusy] = useState(false)
@@ -83,6 +102,14 @@ export function ScanPanel({
 
   const currentJob = jobForEngagement(job, eng.id)
   const running = currentJob?.status === 'running'
+  const summaryJobId = currentJob?.id
+  const summaryJobStatus = currentJob?.status
+  const statusUnverified = lastStatusLookup.current !== `${eng.id}:${statusLookupKey}`
+  const reportScanned = useEffectEvent(onScanned)
+  // Polling and the duplicate-submission block follow `running`; the wording and the progress bar
+  // follow what the job records, so a job a worker has not claimed never reads as executing.
+  const execution = scanExecutionOf(currentJob?.status, currentJob?.stage, currentJob?.queueState)
+  const runningLabel = execution === 'queued' ? 'Queued…' : execution === 'executing' ? 'Scanning…' : execution === 'retry' ? 'Retry queued…' : 'Submitted…'
   const archived = isReadOnly(eng)
   const completed = eng.status === 'completed'
   const authorizationWindowConfigured = Boolean(eng.authorizedFrom && eng.authorizedTo)
@@ -95,11 +122,13 @@ export function ScanPanel({
     : completed
       ? 'Completed Assessments keep their finalized Snapshots. Create a Re-test to run another assessment.'
       : 'Configure the Re-test authorization window and allow SCA tools before running a scan.'
-  const debugEvents = currentJob?.debugEvents?.length ? currentJob.debugEvents : (summary?.debugEvents ?? [])
+  // The earlier attempt can leave a step marked running, so a job waiting for a retry shows none.
+  const debugEvents = execution === 'retry' ? [] : currentJob?.debugEvents?.length ? currentJob.debugEvents : (summary?.debugEvents ?? [])
   // A current job is newer than the cached result, so its absent metadata stays
   // unknown instead of inheriting the prior run's coverage.
   const engineCoverage = engineCoverageForDisplay(currentJob, summary)
   const engineOutcomes = currentJob ? (currentJob.engineOutcomes ?? []) : (summary?.engineOutcomes ?? [])
+  const iacUnprocessed = iacUnprocessedInputsForDisplay(currentJob, summary)
   const usingImportedSBOM = Boolean(importedSBOM) && !usingUploadedSource
 
   useEffect(() => {
@@ -114,71 +143,101 @@ export function ScanPanel({
     if (initialError) setError(initialError)
   }, [initialError])
 
+  useEffect(() => {
+    sawRunning.current = false
+    setSummary(null)
+  }, [eng.id])
+
+  useEffect(() => {
+    if (running) sawRunning.current = true
+  }, [running, eng.id])
+
   const now = Date.now()
   const notYet = eng.authorizedFrom ? now < new Date(eng.authorizedFrom).getTime() : false
   const expired = eng.authorizedTo ? now > new Date(eng.authorizedTo).getTime() : false
   const outsideWindow = notYet || expired
 
-  const { data: polledJob } = usePolling(
-    () => api.scanStatus(eng.id),
-    { interval: 1500, enabled: running, deps: [eng.id] },
-  )
-
   useEffect(() => {
-    if (!polledJob) return
-    if (polledJob.engagementId !== eng.id) return
+    const lookup = `${eng.id}:${statusLookupKey}`
+    if (!running && lastStatusLookup.current === lookup) return
     let live = true
-    setJob(polledJob)
-    if (polledJob.status === 'succeeded') {
-      api.latestScan(eng.id).then((res) => {
-        if (live && res) {
-          setSummary(res)
-          onScanned(res)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    if (!running) setStatusChecking(true)
+
+    async function readStatus() {
+      try {
+        const j = await api.scanStatus(eng.id)
+        if (!live) return
+        const own = j && j.engagementId === eng.id ? j : null
+        if (running && !own) {
+          setStatusReadError('Scan status unavailable')
+        } else {
+          setStatusReadError(null)
+          if (own) {
+            setJob(own)
+            if (own.status === 'failed') setError(own.error || 'Scan failed')
+          }
         }
-      }).catch(() => undefined)
-    } else if (polledJob.status === 'failed') {
-      setError(polledJob.error || 'Scan failed')
+      } catch (e) {
+        if (live) setStatusReadError(e instanceof Error && e.message.trim() ? e.message : 'Scan status unavailable')
+      } finally {
+        if (live) {
+          lastStatusLookup.current = lookup
+          setStatusChecking(false)
+          if (running) timer = setTimeout(readStatus, 1500)
+        }
+      }
     }
-    return () => { live = false }
-  }, [polledJob, eng.id])
-
-  useEffect(() => {
-    let live = true
-    api
-      .scanStatus(eng.id)
-      .then(async (j) => {
-        if (!live || !j || j.engagementId !== eng.id) return
-        setJob(j)
-        if (j.status === 'failed') setError(j.error || 'Scan failed')
-        else if (j.status === 'succeeded') {
-          const res = await api.latestScan(eng.id).catch(() => null)
-          if (live && res) setSummary(res)
-        }
-      })
-      .catch(() => undefined)
+    void readStatus()
     return () => {
       live = false
+      if (timer) clearTimeout(timer)
     }
-  }, [eng.id])
+  }, [eng.id, running, setJob, statusLookupKey])
+
+  useEffect(() => {
+    if (lastStatusLookup.current !== `${eng.id}:${statusLookupKey}` || statusChecking || statusReadError || (summaryJobId && summaryJobStatus !== 'succeeded')) return
+    let live = true
+    void api.latestScan(eng.id).then((res) => {
+      if (live && res) {
+        setSummary(res)
+        if (summaryJobId && sawRunning.current) {
+          sawRunning.current = false
+          reportScanned(res)
+        }
+      }
+    }).catch(() => undefined)
+    return () => { live = false }
+  }, [eng.id, summaryJobId, summaryJobStatus, statusChecking, statusReadError, statusLookupKey])
+
+  const runDisabled = Boolean(starting || running || statusUnverified || statusChecking || statusReadError !== null || outsideWindow || scanBlocked)
 
   async function run() {
+    if (submitting.current) return
     if (scanBlocked) {
       setError(scanBlockedReason)
       return
     }
+    if (runDisabled) return
     if (!usingUploadedSource && !usingImportedSBOM && !target.trim()) {
       setError('Enter a target in Scan Settings.')
       setConfigOpen(true)
       return
     }
+    submitting.current = true
+    setStarting(true)
     setError(null)
     setSummary(null)
     try {
       const ref = kind === 'git' ? branch.trim() : ''
       const scanKind = usingUploadedSource ? 'upload' : (usingImportedSBOM ? 'imported-sbom' : kind)
-      setJob(await api.startScan(eng.id, usingUploadedSource || usingImportedSBOM ? '' : target.trim(), scanKind, ref, mode, codeQuality))
+      const started = await api.startScan(eng.id, usingUploadedSource || usingImportedSBOM ? '' : target.trim(), scanKind, ref, mode, codeQuality)
+      if (submitting.current) setJob(started)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to start scan')
+    } finally {
+      submitting.current = false
+      setStarting(false)
     }
   }
 
@@ -207,7 +266,7 @@ export function ScanPanel({
 
       {/* Hero Header: Left (Title + Metadata) & Right (2 Big Action Buttons, vertically centered) */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="min-w-0 space-y-2">
+        <div className="min-w-0 space-y-2 wrap-anywhere">
           {/* Row 1: Title, Status Pill, Evidence Badge */}
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-primary">{eng.name}</h1>
@@ -249,8 +308,7 @@ export function ScanPanel({
           </div>
         </div>
 
-        {/* 2 Big Action Buttons vertically centered on the right */}
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex flex-wrap items-center gap-3">
           <Button
             type="button"
             variant="secondary"
@@ -266,14 +324,14 @@ export function ScanPanel({
           <span title={scanBlocked ? scanBlockedReason : undefined}>
             <Button
               onClick={run}
-              loading={running}
-              disabled={running || outsideWindow || scanBlocked}
+              loading={running || starting}
+              disabled={runDisabled}
               aria-describedby={completed ? 'engagement-completed-note' : archived ? 'engagement-archived-note' : undefined}
               variant="primary"
               className="h-10 px-6 text-sm font-bold rounded-xl shadow-xs transition-transform active:scale-[0.98]"
             >
               <Play className="size-4" />
-              <span>{running ? 'Scanning…' : 'Run scan'}</span>
+              <span>{running ? runningLabel : 'Run scan'}</span>
             </Button>
           </span>
         </div>
@@ -347,17 +405,43 @@ export function ScanPanel({
         </div>
       )}
 
-      {running && (
+      {running && execution === 'executing' && (
         <div>
           <div className="mb-1.5 flex items-center justify-between text-xs">
-            <span className="font-semibold capitalize text-primary">{currentJob?.stage || 'starting'}…</span>
+            <span className="font-semibold capitalize text-primary">{currentJob?.stage === ADMISSION_STAGE ? 'starting' : currentJob?.stage}…</span>
             <span className="font-mono font-bold tabular-nums text-tertiary">{currentJob?.progress ?? 0}%</span>
           </div>
-          <div className="h-1.5 overflow-hidden rounded-full bg-secondary">
+          <div
+            role="progressbar"
+            aria-label="Scan progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={currentJob?.progress ?? 0}
+            className="h-1.5 overflow-hidden rounded-full bg-secondary"
+          >
             <div
               className="h-full rounded-full bg-brand-solid transition-[width] duration-500 ease-out"
               style={{ width: `${Math.max(3, currentJob?.progress ?? 0)}%` }}
             />
+          </div>
+        </div>
+      )}
+
+      {running && execution !== 'executing' && (
+        <div role="status">
+          <div className="mb-1.5 flex items-center justify-between gap-3 text-xs">
+            <span className="font-semibold text-primary">
+              {execution === 'queued' ? 'Waiting for a worker to start the scan' : execution === 'retry' ? 'Waiting for a worker to retry the scan' : 'Scan submitted; execution status not reported yet'}
+            </span>
+            {currentJob?.startedAt ? (
+              <span className="font-mono text-tertiary" title={currentJob.startedAt}>
+                Submitted {new Date(currentJob.startedAt).toLocaleTimeString()}
+              </span>
+            ) : null}
+          </div>
+          {/* Indeterminate: no aria-valuenow and no fill, because nothing has executed yet. */}
+          <div role="progressbar" aria-label="Scan progress" className="h-1.5 overflow-hidden rounded-full bg-secondary">
+            <div className="h-full w-0 rounded-full bg-brand-solid" />
           </div>
         </div>
       )}
@@ -368,6 +452,15 @@ export function ScanPanel({
       {error && (
         <div>
           <ErrorState message={error} />
+        </div>
+      )}
+
+      {statusReadError && (
+        <div role="alert" className="rounded-lg border border-error/30 p-3 text-sm text-error-primary">
+          <p>Could not load scan status: {statusReadError}</p>
+          <button type="button" className="mt-2 font-semibold underline" disabled={statusChecking} onClick={() => setStatusLookupKey((key) => key + 1)}>
+            Retry scan status
+          </button>
         </div>
       )}
 
@@ -400,12 +493,15 @@ export function ScanPanel({
               <li key={outcome.engine}>
                 <span className="font-semibold">{outcome.engine}</span>: {outcome.coverage} coverage; {outcome.execution}
                 {outcome.reason ? ` (${outcome.reason.replaceAll('_', ' ')})` : ''}
+                {engineCountsLabel(outcome.counts)}
               </li>
             ))}
           </ul>
           {summary?.includesPreviousResults ? <p className="mt-2 text-tertiary">This result includes retained findings from a previous result.</p> : null}
         </details>
       )}
+
+      {!running && <IaCUnprocessedInputs inputs={iacUnprocessed} exactCountsShown={iacExactCountsShown(engineOutcomes, iacUnprocessed)} />}
 
       {/* ModalForm for Scan Configuration */}
       <ScanConfigModal
@@ -435,6 +531,7 @@ export function ScanPanel({
         sbomBusy={sbomBusy}
         onRun={run}
         running={running}
+        runDisabled={runDisabled}
       />
     </div>
   )

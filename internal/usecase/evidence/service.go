@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -38,6 +39,8 @@ type Service struct {
 	notificationTx    ports.IndependentTenantTransactionRunner
 	notifications     ports.NotificationOutbox
 	notificationFacts ports.NotificationLifecycleFactsReader
+	captureLock       ports.RunLocker  // optional; cross-process reservation for keyed captures
+	localCaptureLock  localCaptureLock // in-process reservation when captureLock is nil
 }
 
 // anchorTimeout bounds the per-call wait on the TSA so a slow/down authority never
@@ -127,6 +130,25 @@ type artifactPayload struct {
 	BlobSHA256 string `json:"blob_sha256"`
 	Size       int    `json:"size"`
 	CapturedAt string `json:"captured_at"`
+	// ContentType is the server's sniff of the stored bytes at capture (sniffContentType), never
+	// the client's filename or MIME header. It is sealed with the blob digest, so a reader can trust
+	// it without fetching the blob. Links captured before it existed leave it empty.
+	ContentType string `json:"content_type,omitempty"`
+}
+
+// sealedContentType returns the payload's sealed content type, or "" when the payload does not
+// bind it to the referenced blob (a legacy link, or a payload whose digest disagrees).
+func sealedContentType(p artifactPayload, storageRef string) string {
+	if p.BlobSHA256 != storageRef || p.Size <= 0 {
+		return ""
+	}
+	return p.ContentType
+}
+
+// sniffContentType classifies artifact bytes the way the report's exhibit filter does: it uses
+// only the leading bytes, so the sealed value equals what a full read would conclude.
+func sniffContentType(data []byte) string {
+	return http.DetectContentType(data)
 }
 
 // Seal appends one sealed link (kind + canonical content) bound to the chain head.
@@ -134,6 +156,11 @@ type artifactPayload struct {
 func (s *Service) Seal(ctx context.Context, engagementID shared.ID, kind string, content []byte, createdBy string) (evdom.Evidence, error) {
 	return s.sealRef(ctx, engagementID, kind, content, "", createdBy)
 }
+
+// ReservedLookupError identifies a failed read before an append was attempted.
+type ReservedLookupError struct{ error }
+
+func (e ReservedLookupError) Unwrap() error { return e.error }
 
 // SealWithID appends a general evidence link with a caller-reserved identity, making
 // commit-ambiguous queue retries idempotent without weakening the engagement's linear chain.
@@ -160,6 +187,9 @@ func (s *Service) SealForFinding(ctx context.Context, engagementID, findingID sh
 // Delegates to the underlying store.
 // LookupSealedByID returns a sealed evidence link by stable ID.
 func (s *Service) LookupSealedByID(ctx context.Context, engagementID, evidenceID shared.ID) (evdom.Evidence, bool, error) {
+	if lookup, ok := s.store.(ports.EvidenceLookup); ok {
+		return lookup.LookupSealedByID(ctx, engagementID, evidenceID)
+	}
 	items, err := s.store.ListByEngagement(ctx, engagementID)
 	if err != nil {
 		return evdom.Evidence{}, false, fmt.Errorf("list evidence: %w", err)
@@ -201,28 +231,32 @@ func reservedEvidenceMatches(existing, requested evdom.Evidence, exactContent bo
 		existing.CreatedBy == requested.CreatedBy
 }
 
-func (s *Service) appendReserved(ctx context.Context, link evdom.Evidence, exactContent bool) (evdom.Evidence, error) {
+func (s *Service) appendReserved(ctx context.Context, link evdom.Evidence, matches func(evdom.Evidence) bool) (evdom.Evidence, bool, error) {
 	if existing, found, err := s.LookupSealedByID(ctx, link.EngagementID, link.ID); err != nil {
-		return evdom.Evidence{}, err
+		return evdom.Evidence{}, false, ReservedLookupError{err}
 	} else if found {
-		if reservedEvidenceMatches(existing, link, exactContent) {
-			return existing, nil
+		if matches(existing) {
+			return existing, false, nil
 		}
-		return evdom.Evidence{}, fmt.Errorf("evidence id %s conflicts: %w", link.ID, shared.ErrConflict)
+		return evdom.Evidence{}, false, fmt.Errorf("evidence id %s conflicts: %w", link.ID, shared.ErrConflict)
 	}
 	if err := s.store.Append(ctx, []evdom.Evidence{link}); err != nil {
 		if errors.Is(err, shared.ErrConflict) {
-			if existing, found, lookupErr := s.LookupSealedByID(ctx, link.EngagementID, link.ID); lookupErr == nil && found {
-				if reservedEvidenceMatches(existing, link, exactContent) {
-					return existing, nil
+			existing, found, lookupErr := s.LookupSealedByID(ctx, link.EngagementID, link.ID)
+			if lookupErr != nil {
+				return evdom.Evidence{}, false, fmt.Errorf("read reserved evidence after conflict: %w", lookupErr)
+			}
+			if found {
+				if matches(existing) {
+					return existing, false, nil
 				}
-				return evdom.Evidence{}, fmt.Errorf("evidence id %s conflicts: %w", link.ID, shared.ErrConflict)
+				return evdom.Evidence{}, false, fmt.Errorf("evidence id %s conflicts: %w", link.ID, shared.ErrConflict)
 			}
 		}
-		return evdom.Evidence{}, fmt.Errorf("append evidence: %w", err)
+		return evdom.Evidence{}, false, fmt.Errorf("append evidence: %w", err)
 	}
 	s.anchorSealedHead(ctx, link.EngagementID, link.Hash)
-	return link, nil
+	return link, true, nil
 }
 
 // SealForFindingWithID appends a finding-linked evidence link with its caller-
@@ -263,35 +297,50 @@ func sealOnceID(engagementID shared.ID, kind, idempotencyKey string) shared.ID {
 	return shared.ID(hex.EncodeToString(h.Sum(nil)))
 }
 
+func retryableHeadConflict(err error) bool {
+	return errors.Is(err, shared.ErrConflict) && !errors.Is(err, evdom.ErrIDInUse)
+}
+
 func (s *Service) sealRefWithID(ctx context.Context, evidenceID, engagementID, findingID shared.ID, kind string, content []byte, storageRef, createdBy string, exactContent bool) (evdom.Evidence, error) {
+	requested := evdom.Evidence{FindingID: findingID, Kind: kind, Content: content, StorageRef: storageRef, CreatedBy: createdBy}
+	ev, _, err := s.sealReserved(ctx, evidenceID, engagementID, findingID, kind, content, storageRef, createdBy, func(existing evdom.Evidence) bool {
+		return reservedEvidenceMatches(existing, requested, exactContent)
+	})
+	return ev, err
+}
+
+// sealReserved appends one link under a caller-reserved id, re-chaining on head contention.
+// matches decides whether an already-committed link under that id is the same operation; it
+// reports created=false when it returns that existing link and appends nothing.
+func (s *Service) sealReserved(ctx context.Context, evidenceID, engagementID, findingID shared.ID, kind string, content []byte, storageRef, createdBy string, matches func(evdom.Evidence) bool) (evdom.Evidence, bool, error) {
 	for {
 		if err := ctx.Err(); err != nil {
-			return evdom.Evidence{}, err
+			return evdom.Evidence{}, false, err
 		}
 		if existing, found, err := s.LookupSealedByID(ctx, engagementID, evidenceID); err != nil {
-			return evdom.Evidence{}, err
+			return evdom.Evidence{}, false, ReservedLookupError{err}
 		} else if found {
-			requested := evdom.Evidence{FindingID: findingID, Kind: kind, Content: content, StorageRef: storageRef, CreatedBy: createdBy}
-			if reservedEvidenceMatches(existing, requested, exactContent) {
-				return existing, nil
+			if matches(existing) {
+				return existing, false, nil
 			}
-			return evdom.Evidence{}, fmt.Errorf("evidence id %s conflicts: %w", evidenceID, shared.ErrConflict)
+			return evdom.Evidence{}, false, fmt.Errorf("evidence id %s conflicts: %w", evidenceID, shared.ErrConflict)
 		}
 		prev, err := s.store.Head(ctx, engagementID)
 		if err != nil {
-			return evdom.Evidence{}, fmt.Errorf("evidence head: %w", err)
+			return evdom.Evidence{}, false, ReservedLookupError{fmt.Errorf("evidence head: %w", err)}
 		}
 		link := evdom.Evidence{ID: evidenceID, EngagementID: engagementID, FindingID: findingID, Kind: kind, Content: content, StorageRef: storageRef, PreviousHash: prev, CreatedBy: createdBy, CreatedAt: s.clock.Now()}.Seal()
-		ev, err := s.appendReserved(ctx, link, exactContent)
+		ev, created, err := s.appendReserved(ctx, link, matches)
 		if err == nil {
-			return ev, nil
+			return ev, created, nil
 		}
-		if !errors.Is(err, shared.ErrConflict) {
-			return evdom.Evidence{}, err
+		var lookup ReservedLookupError
+		if !retryableHeadConflict(err) || errors.As(err, &lookup) {
+			return evdom.Evidence{}, false, err
 		}
 		select {
 		case <-ctx.Done():
-			return evdom.Evidence{}, ctx.Err()
+			return evdom.Evidence{}, false, ctx.Err()
 		case <-time.After(time.Millisecond):
 		}
 	}
@@ -322,7 +371,7 @@ func (s *Service) sealRefForFinding(ctx context.Context, engagementID, findingID
 			s.anchorSealedHead(ctx, engagementID, link.Hash)
 			return link, nil
 		}
-		if !errors.Is(err, shared.ErrConflict) {
+		if !retryableHeadConflict(err) {
 			return evdom.Evidence{}, fmt.Errorf("append evidence: %w", err)
 		}
 		select {
@@ -365,7 +414,7 @@ func (s *Service) sealRef(ctx context.Context, engagementID shared.ID, kind stri
 			s.anchorSealedHead(ctx, engagementID, link.Hash)
 			return link, nil
 		}
-		if errors.Is(err, shared.ErrConflict) && attempt < maxAttempts {
+		if retryableHeadConflict(err) && attempt < maxAttempts {
 			continue // another writer linked this head first – re-read + re-chain
 		}
 		return evdom.Evidence{}, fmt.Errorf("append evidence: %w", err)
@@ -388,12 +437,13 @@ func (s *Service) CaptureArtifact(ctx context.Context, engagementID shared.ID, a
 		return evdom.Evidence{}, fmt.Errorf("store artifact: %w", err)
 	}
 	payload, err := json.Marshal(artifactPayload{
-		Kind:       kind,
-		Filename:   filename,
-		Note:       note,
-		BlobSHA256: blobSHA,
-		Size:       len(data),
-		CapturedAt: s.clock.Now().UTC().Format(time.RFC3339),
+		Kind:        kind,
+		Filename:    filename,
+		Note:        note,
+		BlobSHA256:  blobSHA,
+		Size:        len(data),
+		CapturedAt:  s.clock.Now().UTC().Format(time.RFC3339),
+		ContentType: sniffContentType(data),
 	})
 	if err != nil {
 		return evdom.Evidence{}, fmt.Errorf("marshal artifact payload: %w", err)
@@ -521,17 +571,21 @@ func (s *Service) anchorSealedHead(ctx context.Context, engagementID shared.ID, 
 	if s.tsa == nil || s.tsStore == nil || head == "" {
 		return
 	}
-	if tok, err := s.tsStore.Get(ctx, ChainEvidence, engagementID, head); err == nil && tok != nil {
-		return // already retained
+	if deferred, ok := ctx.Value(deferredAnchorsKey{}).(*deferredAnchors); ok {
+		deferred.add(s, engagementID, head)
+		return
 	}
 	actx, cancel := context.WithTimeout(ctx, anchorTimeout)
 	defer cancel()
+	if tok, err := s.tsStore.Get(actx, ChainEvidence, engagementID, head); err == nil && tok != nil {
+		return // already retained
+	}
 	tok, err := s.tsa.Timestamp(actx, []byte(head))
 	if err != nil {
 		s.logger().Warn("sealed head not externally anchored (pending)", "engagement", engagementID.String(), "err", err)
 		return
 	}
-	if err := s.tsStore.Put(ctx, ChainEvidence, engagementID, head, tok); err != nil {
+	if err := s.tsStore.Put(actx, ChainEvidence, engagementID, head, tok); err != nil {
 		s.logger().Error("sealed head timestamp not stored", "engagement", engagementID.String(), "err", err)
 	}
 }
@@ -570,16 +624,22 @@ var _ ports.ReportEvidenceProvider = (*Service)(nil)
 
 // ListArtifacts returns the captured binary artifacts in the engagement's chain
 // (oldest first), parsed from their sealed payloads – for the report's evidence
-// exhibits. Only links that reference an out-of-line blob (StorageRef set) are
-// artifacts; sealed scan/summary links are skipped.
+// exhibits. Only links sealed on this instance that reference an out-of-line blob
+// (StorageRef set) are artifacts; sealed scan/summary links and imported links are skipped.
 func (s *Service) ListArtifacts(ctx context.Context, engagementID shared.ID) ([]ports.EvidenceArtifact, error) {
 	items, err := s.store.ListByEngagement(ctx, engagementID)
 	if err != nil {
 		return nil, fmt.Errorf("list evidence: %w", err)
 	}
+	return artifactMetadata(items), nil
+}
+
+func artifactMetadata(items []evdom.Evidence) []ports.EvidenceArtifact {
 	var out []ports.EvidenceArtifact
 	for _, it := range items {
-		if it.StorageRef == "" {
+		// An imported link's blob is not served (ArtifactForEngagement), so it is not an exhibit either:
+		// listing it would make every consumer fail to read it.
+		if it.StorageRef == "" || it.Imported {
 			continue
 		}
 		var p artifactPayload
@@ -592,9 +652,11 @@ func (s *Service) ListArtifacts(ctx context.Context, engagementID shared.ID) ([]
 			Note:     p.Note,
 			SHA256:   it.StorageRef,
 			Size:     p.Size,
+			// Trust the sealed type only when the payload names the same blob the link references.
+			ContentType: sealedContentType(p, it.StorageRef),
 		})
 	}
-	return out, nil
+	return out
 }
 
 // ArtifactBytes returns a captured artifact's bytes, engagement-scoped and
@@ -603,12 +665,11 @@ func (s *Service) ArtifactBytes(ctx context.Context, engagementID shared.ID, sha
 	return s.ArtifactForEngagement(ctx, engagementID, sha256hex)
 }
 
-// ImportVerified re-verifies a hash chain and, only if it is intact, appends it
-// verbatim (hashes + content preserved) to the ledger. Used by engagement import
-// a bundle whose chain does not verify is rejected before any write, so a
-// tampered chain can never be materialized. Callers may remap EngagementID/ID/
-// FindingID first – those fields are not part of the chain hash, so the chain still
-// verifies.
+// ImportVerified re-verifies a hash chain and, only if it is intact, appends it verbatim (hashes +
+// content preserved) to the ledger. Used by engagement import: a bundle whose chain does not verify is
+// rejected before any write, so a tampered chain can never be materialized. Callers may remap
+// EngagementID and ID first, which the hash does not cover. FindingID IS covered: a caller that remaps
+// it must first copy the sealed value into SealedFindingID, which the hash then binds instead.
 func (s *Service) ImportVerified(ctx context.Context, items []evdom.Evidence) error {
 	if err := evdom.VerifyChain(items); err != nil {
 		return fmt.Errorf("%w: imported evidence chain failed verification – import rejected", shared.ErrValidation)
@@ -629,14 +690,19 @@ func (s *Service) ImportVerified(ctx context.Context, items []evdom.Evidence) er
 	if head != "" {
 		return fmt.Errorf("%w: cannot import an evidence chain onto an engagement that already has evidence", shared.ErrConflict)
 	}
-	if err := s.store.Append(ctx, items); err != nil {
+	imported := make([]evdom.Evidence, len(items))
+	for i, it := range items {
+		it.Imported = true
+		imported[i] = it
+	}
+	if err := s.store.Append(ctx, imported); err != nil {
 		return fmt.Errorf("append imported evidence: %w", err)
 	}
 	return nil
 }
 
-// ArtifactForEngagement returns a captured artifact's bytes – but ONLY if a sealed
-// link in that engagement's chain references the blob. This scopes reads to the
+// ArtifactForEngagement returns a captured artifact's bytes – but ONLY if a link sealed
+// on this instance in that engagement's chain references the blob; an imported link does not count. This scopes reads to the
 // engagement (no cross-engagement custody leak) and closes the existence oracle a
 // global-by-sha lookup would expose. The sha must be a 64-char lowercase hex
 // digest; the bytes are re-verified against it on read (tamper check).
@@ -651,9 +717,12 @@ func (s *Service) ArtifactForEngagement(ctx context.Context, engagementID shared
 	if err != nil {
 		return nil, fmt.Errorf("list evidence: %w", err)
 	}
+	// Only a link sealed on this instance counts. Blobs share one content-addressed namespace across
+	// tenants, and an imported link's StorageRef was chosen by the bundle's author, so it could name an
+	// artifact another tenant captured.
 	referenced := false
 	for _, it := range items {
-		if it.StorageRef == sha256hex {
+		if it.StorageRef == sha256hex && !it.Imported {
 			referenced = true
 			break
 		}
@@ -661,6 +730,11 @@ func (s *Service) ArtifactForEngagement(ctx context.Context, engagementID shared
 	if !referenced {
 		return nil, fmt.Errorf("%w: artifact is not in this engagement's chain", shared.ErrNotFound)
 	}
+	return s.readArtifact(ctx, sha256hex)
+}
+
+// Both the standalone and snapshot paths establish membership before fetching bytes.
+func (s *Service) readArtifact(ctx context.Context, sha256hex string) ([]byte, error) {
 	data, err := s.blobs.Get(ctx, sha256hex)
 	if err != nil {
 		return nil, fmt.Errorf("get artifact: %w", err)

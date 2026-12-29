@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +36,8 @@ import (
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/scmconnector"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/gitrepo"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/ownsbom"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 )
 
@@ -54,6 +57,16 @@ type Acquirer struct {
 	comparisonDepth    int                         // bounded history depth for Code comparison resolution
 	gitCreds           ports.GitCredentialResolver // when set, a git clone whose host has a tenant connector authenticates (private repos)
 	allowInternalHosts bool                        // test-only: permit a loopback/link-local git host (a loopback httptest server). Never set in production.
+	floor              *TargetFloor                // operator floor on local paths and private origins; nil for the CLI, which scans its own checkout
+}
+
+// WithTargetFloor installs the origin half of the operator's floor: a git or registry origin in
+// private address space the floor does not allow is refused before anything is dialled, and again at
+// connect time for a registry pull. The path half is GuardPaths, which must sit in front of the
+// whole chain because the source-upload acquirer feeds this one server-built archive paths.
+func (a *Acquirer) WithTargetFloor(f TargetFloor) *Acquirer {
+	a.floor = &f
+	return a
 }
 
 // rejectInternalHost refuses a git clone target that resolves to a loopback/link-local/metadata
@@ -63,7 +76,39 @@ func (a *Acquirer) rejectInternalHost(host string) error {
 	if a.allowInternalHosts {
 		return nil
 	}
-	return rejectInternalAcquisitionHost(host)
+	if err := rejectInternalAcquisitionHost(host); err != nil {
+		return err
+	}
+	if a.floor == nil || a.floor.allowPrivateOrigins {
+		return nil
+	}
+	ips, ok := resolveAcquisitionHost(host)
+	if !ok {
+		// Under a floor an origin that cannot be judged is refused: a resolver that answers nothing
+		// now and a private address at clone time is the rebinding the floor exists to stop.
+		return fmt.Errorf("%w: acquisition host %q does not resolve", shared.ErrValidation, host)
+	}
+	for _, ip := range ips {
+		if why := a.floor.refusedOrigin(ip); why != "" {
+			return fmt.Errorf("%w: acquisition host %q resolves to %s", shared.ErrValidation, host, why)
+		}
+	}
+	return nil
+}
+
+// refuseIP is the dial-time form of the origin check, for a transport that resolves again at
+// connect time. It returns why ip is refused, or "".
+func (a *Acquirer) refuseIP(ip net.IP) string {
+	if a.allowInternalHosts {
+		return ""
+	}
+	if a.floor == nil {
+		if isInternalAcquisitionIP(ip) {
+			return "a loopback/link-local address"
+		}
+		return ""
+	}
+	return a.floor.refusedOrigin(ip)
 }
 
 // New returns a new Acquirer.
@@ -154,7 +199,7 @@ func (a *Acquirer) Acquire(ctx context.Context, req ports.AcquireRequest) (*port
 	case ports.TargetArchive:
 		return acquireArchive(req.Value, a.maxWorkspaceBytes)
 	case ports.TargetImage:
-		return a.acquireImage(ctx, req.Value)
+		return a.acquireImage(ctx, req.Value, req.Platform, req.ImagePin)
 	default:
 		return nil, fmt.Errorf("%w: unknown target kind %q", shared.ErrValidation, req.Kind)
 	}
@@ -486,18 +531,9 @@ func (a *Acquirer) acquireGit(ctx context.Context, url, ref, fetchRef, commit, b
 		cloneDepth = strconv.Itoa(depth)
 	}
 
-	// argv (no shell), shallow, no tags, restricted transports, no prompts. credential.helper is
-	// blanked so ONLY a connector-provided askpass can authenticate: no ambient credential helper
-	// (cache/store/manager) may supply or persist credentials for a scanned host.
-	args := []string{
-		"-c", "protocol.ext.allow=never",
-		"-c", "protocol.file.allow=never",
-		"-c", "credential.helper=",
-		// Do not follow a cross-host redirect: git re-invokes the askpass on a redirect target, which would
-		// hand the connector token to a host the operator never configured. Fail rather than leak.
-		"-c", "http.followRedirects=false",
-		"clone", "--depth", cloneDepth, "--no-tags", "--single-branch",
-	}
+	// argv (no shell), shallow, no tags, restricted transports, no prompts, no redirect to another host.
+	args := append(slices.Clone(gitrepo.AcquireArgs),
+		"-c", "protocol.file.allow=never", "clone", "--depth", cloneDepth, "--no-tags", "--single-branch")
 	if ref != "" && commit == "" {
 		args = append(args, "--branch", ref) // validated: no option injection
 	}
@@ -635,8 +671,8 @@ func (a *Acquirer) gitFetch(ctx context.Context, dir, url string, gitEnv, roPath
 	// The comparison fetch is the other networked git op on a possibly-authenticated origin, so it carries
 	// the SAME credential hardening as the clone: no ambient credential helper may supply or persist the
 	// PAT, and no cross-host redirect may divert it.
-	args := []string{"-c", "credential.helper=", "-c", "http.followRedirects=false",
-		"fetch", "--depth", strconv.Itoa(a.comparisonDepth), "--no-tags", "origin", ref + ":" + destination}
+	args := append(slices.Clone(gitrepo.AcquireArgs),
+		"fetch", "--depth", strconv.Itoa(a.comparisonDepth), "--no-tags", "origin", ref+":"+destination)
 	if a.sandbox != nil {
 		host, err := gitHost(url)
 		if err != nil {
@@ -675,6 +711,7 @@ func (a *Acquirer) gitMergeBase(ctx context.Context, dir, url string, gitEnv []s
 }
 
 func (a *Acquirer) gitRead(ctx context.Context, dir, url string, gitEnv []string, args ...string) ([]byte, bool) {
+	args = append(slices.Clone(gitrepo.AcquireArgs), args...)
 	if a.sandbox != nil {
 		host, err := gitHost(url)
 		if err != nil {
@@ -703,7 +740,7 @@ func (a *Acquirer) gitCommit(ctx context.Context, dir, url string, gitEnv []stri
 			return "", err
 		}
 		egress, hostNet := a.sandboxNet([]string{host})
-		res, err := a.sandbox.Run(ctx, ports.ToolSpec{Name: "git", Args: []string{"rev-parse", "HEAD"}, Env: gitEnv, Workdir: dir, EgressPolicy: egress, HostNetwork: hostNet})
+		res, err := a.sandbox.Run(ctx, ports.ToolSpec{Name: "git", Args: append(slices.Clone(gitrepo.AcquireArgs), "rev-parse", "HEAD"), Env: gitEnv, Workdir: dir, EgressPolicy: egress, HostNetwork: hostNet})
 		if err != nil {
 			return "", fmt.Errorf("git rev-parse (sandboxed) failed: %w", err)
 		}
@@ -712,7 +749,7 @@ func (a *Acquirer) gitCommit(ctx context.Context, dir, url string, gitEnv []stri
 		}
 		out = res.Stdout
 	} else {
-		cmd := exec.CommandContext(ctx, "git", "rev-parse", "HEAD")
+		cmd := exec.CommandContext(ctx, "git", append(slices.Clone(gitrepo.AcquireArgs), "rev-parse", "HEAD")...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(), gitEnv...)
 		var err error
@@ -739,12 +776,8 @@ func rejectInternalAcquisitionHost(host string) error {
 	if host == "" {
 		return fmt.Errorf("%w: empty acquisition host", shared.ErrValidation)
 	}
-	var ips []net.IP
-	if ip := net.ParseIP(host); ip != nil {
-		ips = []net.IP{ip}
-	} else if resolved, err := net.LookupIP(host); err == nil {
-		ips = resolved
-	} else {
+	ips, ok := resolveAcquisitionHost(host)
+	if !ok {
 		return nil // unresolvable: the egress pin / fetch fails closed downstream anyway
 	}
 	for _, ip := range ips {
@@ -753,6 +786,18 @@ func rejectInternalAcquisitionHost(host string) error {
 		}
 	}
 	return nil
+}
+
+// resolveAcquisitionHost returns the addresses host names, or false when it does not resolve.
+func resolveAcquisitionHost(host string) ([]net.IP, bool) {
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}, true
+	}
+	resolved, err := net.LookupIP(host)
+	if err != nil {
+		return nil, false
+	}
+	return resolved, true
 }
 
 // metadataIPs are the cloud instance-metadata endpoints that do NOT fall in the IPv4 link-local
@@ -793,9 +838,211 @@ func gitHost(rawURL string) (string, error) {
 // treat the ref as a flag-like token.
 var imageRefRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]*$`)
 
-// registryPlatform pins the pulled image to one architecture; a multi-arch index resolves to
-// this manifest and single-arch images ignore it.
-var registryPlatform = v1.Platform{OS: "linux", Architecture: "amd64"}
+// remoteImageTarget is a validated registry reference with the egress-pinned transport that every
+// request for it must go through.
+type remoteImageTarget struct {
+	parsed    name.Reference
+	transport *boundedRoundTripper
+	maxBytes  int64
+}
+
+// openRemoteImage validates a registry reference and builds its egress-pinned, byte-bounded
+// transport. The caller must call closeIdleConnections on the transport when the pull returns.
+func (a *Acquirer) openRemoteImage(ref string) (remoteImageTarget, error) {
+	if err := validateImageRef(ref); err != nil {
+		return remoteImageTarget{}, err
+	}
+	// Sandbox posture UNCHANGED: a sandboxed acquirer without egress scoping still fail-closes
+	// a remote pull (production wires WithSandbox(sb,false)). Only an unsandboxed or explicitly
+	// egress-scoped acquirer proceeds; the pull then runs in-process with the egress-pinned
+	// transport below.
+	if a.sandbox != nil && !a.egressScoped {
+		return remoteImageTarget{}, fmt.Errorf("%w: remote image acquisition requires authoritative signed execution grants", shared.ErrValidation)
+	}
+	parsed, err := name.ParseReference(ref)
+	if err != nil {
+		// Do NOT echo ref or the parse error: a ref such as user:pass@host passes imageRefRE, and
+		// redactCreds only catches the scheme://user@ form, so echoing it could leak a credential.
+		return remoteImageTarget{}, fmt.Errorf("%w: invalid image reference", shared.ErrValidation)
+	}
+	regHosts := registryHosts(ref)
+	for _, h := range regHosts {
+		if herr := a.rejectInternalHost(h); herr != nil {
+			return remoteImageTarget{}, herr
+		}
+	}
+	maxBytes := a.maxWorkspaceBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxWorkspaceBytes
+	}
+	// The transport is per-pull, so its idle keep-alive connections (and their goroutines/FDs) are
+	// closed when the pull returns rather than lingering IdleConnTimeout past every pull.
+	return remoteImageTarget{parsed: parsed, transport: registryTransport(regHosts, a.refuseIP, maxBytes), maxBytes: maxBytes}, nil
+}
+
+// resolvedImage is the single-platform image a pull selected, plus what the reference pointed at.
+type resolvedImage struct {
+	img v1.Image
+	// indexDigest is the digest of the image index the reference resolved to, empty for a reference
+	// that names a single-platform manifest.
+	indexDigest string
+	// indexPlatform is the platform the index gives the image when its config names another one.
+	indexPlatform string
+	// unscanned lists the other runnable platforms of that index, os/arch[/variant].
+	unscanned []string
+}
+
+// resolveRemoteImage fetches the reference's descriptor and selects one platform image. An index
+// is resolved to the entry for want; an explicitly requested platform the index does not carry is an
+// error naming the platforms it does carry. A single-platform manifest is checked against an
+// explicitly requested platform so a mismatched image is refused rather than scanned under the
+// wrong label.
+//
+// A pin replaces the reference's tag with the pinned digest, so the registry serves exactly what an
+// earlier lookup saw or the pull fails; ggcr checks the fetched manifest against a digest reference.
+// A pinned manifest selects the index entry by digest instead of by platform.
+func resolveRemoteImage(ctx context.Context, target remoteImageTarget, want v1.Platform, explicit bool, pin ports.ImagePin) (resolvedImage, error) {
+	fetch := target.parsed
+	if pin.Digest != "" {
+		fetch = target.parsed.Context().Digest(pin.Digest)
+	}
+	desc, err := remote.Get(fetch, remote.WithContext(ctx), remote.WithTransport(target.transport))
+	if err != nil {
+		return resolvedImage{}, fmt.Errorf("image pull failed: %s", truncate(redactCreds(err.Error()), 400))
+	}
+	if !desc.MediaType.IsIndex() && pin.Manifest != "" {
+		return resolvedImage{}, fmt.Errorf("%w: the pinned image %s is not an index, so it has no entry %s", shared.ErrValidation, desc.Digest, pin.Manifest)
+	}
+	if !desc.MediaType.IsIndex() {
+		img, err := desc.Image()
+		if err != nil {
+			return resolvedImage{}, fmt.Errorf("image pull failed: %s", truncate(redactCreds(err.Error()), 400))
+		}
+		if explicit {
+			cfg, err := img.ConfigFile()
+			if err != nil {
+				return resolvedImage{}, fmt.Errorf("image pull failed: %s", truncate(redactCreds(err.Error()), 400))
+			}
+			if !configMatchesPlatform(cfg, want) {
+				return resolvedImage{}, fmt.Errorf("%w: image is %s, not the requested %s", shared.ErrValidation, platformString(v1.Platform{OS: cfg.OS, Architecture: cfg.Architecture, Variant: cfg.Variant}), platformString(want))
+			}
+		}
+		return resolvedImage{img: img}, nil
+	}
+	idx, err := desc.ImageIndex()
+	if err != nil {
+		return resolvedImage{}, fmt.Errorf("image pull failed: %s", truncate(redactCreds(err.Error()), 400))
+	}
+	manifest, err := idx.IndexManifest()
+	if err != nil {
+		return resolvedImage{}, fmt.Errorf("image pull failed: %s", truncate(redactCreds(err.Error()), 400))
+	}
+	runnable := runnableManifests(manifest.Manifests)
+	entries := runnableEntries(manifest.Manifests)
+	// unscanned names every runnable entry and nested index except the one this pull took.
+	unscanned := func(pulled v1.Hash) []string {
+		return append(platformStrings(runnable, pulled), nestedIndexLabels(manifest.Manifests, pulled)...)
+	}
+	if pin.Manifest != "" {
+		chosen, ok := entryByDigest(runnable, pin.Manifest)
+		if !ok {
+			return resolvedImage{}, fmt.Errorf("%w: image index %s has no runnable entry %s", shared.ErrValidation, desc.Digest, pin.Manifest)
+		}
+		if explicit && !digestSatisfies(entries, chosen.Digest, want) {
+			return resolvedImage{}, fmt.Errorf("%w: index entry %s is %s, not the requested %s", shared.ErrValidation, pin.Manifest, platformString(*chosen.Platform), platformString(want))
+		}
+		img, err := idx.Image(chosen.Digest)
+		if err != nil {
+			return resolvedImage{}, fmt.Errorf("image pull failed: %s", truncate(redactCreds(err.Error()), 400))
+		}
+		listed := declaredPlatforms(manifest.Manifests, chosen.Digest)
+		if explicit {
+			listed = requestedPlatforms(entries, chosen.Digest, want)
+		}
+		return resolvedImage{img: img, indexDigest: desc.Digest.String(), indexPlatform: mislabeledPlatform(img, listed), unscanned: unscanned(chosen.Digest)}, nil
+	}
+	if !explicit {
+		if top, ok := defaultIndexEntry(manifest.Manifests); ok {
+			// No platform requested: resolve exactly as the pull before platform selection did, through
+			// go-containerregistry's linux/amd64 default (first match, nested indexes followed). The
+			// index listing only names what this pull left out.
+			img, err := desc.Image()
+			if err != nil {
+				return resolvedImage{}, fmt.Errorf("image pull failed: %s", truncate(redactCreds(err.Error()), 400))
+			}
+			return resolvedImage{img: img, indexDigest: desc.Digest.String(),
+				indexPlatform: mislabeledPlatform(img, declaredPlatforms(manifest.Manifests, top.Digest)), unscanned: unscanned(top.Digest)}, nil
+		}
+	}
+	chosen, ok := selectPlatform(entries, want)
+	if !ok && !explicit && len(runnable) == 1 {
+		// No platform was requested and the index carries exactly one runnable image (an arm64-only
+		// tag, say): there is nothing to choose between, so scan it rather than refuse it.
+		chosen, ok = runnable[0], true
+	}
+	if !ok {
+		available := platformStrings(runnable, v1.Hash{})
+		if len(available) == 0 {
+			return resolvedImage{}, noRunnablePlatformError(manifest.Manifests)
+		}
+		return resolvedImage{}, fmt.Errorf("%w: image index has no %s image; it lists %s", shared.ErrValidation, platformString(want), strings.Join(available, ", "))
+	}
+	img, err := idx.Image(chosen.Digest)
+	if err != nil {
+		return resolvedImage{}, fmt.Errorf("image pull failed: %s", truncate(redactCreds(err.Error()), 400))
+	}
+	listed := declaredPlatforms(manifest.Manifests, chosen.Digest)
+	if explicit {
+		listed = requestedPlatforms(entries, chosen.Digest, want)
+	}
+	return resolvedImage{img: img, indexDigest: desc.Digest.String(), indexPlatform: mislabeledPlatform(img, listed), unscanned: unscanned(chosen.Digest)}, nil
+}
+
+// ImagePlatforms resolves a registry image reference once, through the same validation and
+// egress-pinned transport a pull uses, and returns the digest it resolved to with, for an index, every
+// runnable entry by manifest digest in index order. A caller that pulls each entry passes the set's
+// digest and the entry's digest as a ports.ImagePin, so every pull reads the same index even if the
+// tag moves mid-run. A local image archive returns the zero set: there is one image and no registry.
+// Only the index manifest is fetched; no layer is downloaded.
+func (a *Acquirer) ImagePlatforms(ctx context.Context, ref string) (ImagePlatformSet, error) {
+	ref = strings.TrimSpace(ref)
+	if isLocalImageArchive(ref) {
+		return ImagePlatformSet{}, nil
+	}
+	target, err := a.openRemoteImage(ref)
+	if err != nil {
+		return ImagePlatformSet{}, err
+	}
+	defer target.transport.closeIdleConnections()
+	desc, err := remote.Get(target.parsed, remote.WithContext(ctx), remote.WithTransport(target.transport))
+	if err != nil {
+		return ImagePlatformSet{}, fmt.Errorf("image index lookup failed: %s", truncate(redactCreds(err.Error()), 400))
+	}
+	set := ImagePlatformSet{Digest: desc.Digest.String()}
+	if !desc.MediaType.IsIndex() {
+		return set, nil
+	}
+	set.IsIndex = true
+	idx, err := desc.ImageIndex()
+	if err != nil {
+		return ImagePlatformSet{}, fmt.Errorf("image index lookup failed: %s", truncate(redactCreds(err.Error()), 400))
+	}
+	manifest, err := idx.IndexManifest()
+	if err != nil {
+		return ImagePlatformSet{}, fmt.Errorf("image index lookup failed: %s", truncate(redactCreds(err.Error()), 400))
+	}
+	runnable := runnableManifests(manifest.Manifests)
+	switch {
+	case len(runnable) == 0:
+		return ImagePlatformSet{}, noRunnablePlatformError(manifest.Manifests)
+	case len(runnable) > maxListedPlatforms:
+		// One scan per platform; an index this wide is not a real multi-arch image.
+		return ImagePlatformSet{}, fmt.Errorf("%w: image index lists %d runnable platforms, more than the %d one run scans", shared.ErrValidation, len(runnable), maxListedPlatforms)
+	}
+	set.Entries = platformEntries(runnable)
+	set.Nested = nestedIndexLabels(manifest.Manifests, v1.Hash{})
+	return set, nil
+}
 
 // acquireImage pulls a container image into an OCI layout for SCA: a DAEMONLESS,
 // IN-PROCESS pull (go-containerregistry as a library – never `docker run`, never an external
@@ -803,40 +1050,50 @@ var registryPlatform = v1.Platform{OS: "linux", Architecture: "amd64"}
 // allow-list transport (registryHosts + loopback/link-local/metadata rejection) rather than a
 // sandbox netns, and the on-disk layout is bounded by the workspace cap. syft auto-detects the
 // layout (oci-dir scan).
-func (a *Acquirer) acquireImage(ctx context.Context, ref string) (*ports.Workspace, error) {
+//
+// platform is os/arch[/variant]; empty selects linux/amd64. When the reference is a multi-platform
+// index, the pulled image records the index digest and the runnable platforms that were not pulled,
+// so a single-platform scan never reads as coverage of the whole index.
+func (a *Acquirer) acquireImage(ctx context.Context, ref, platform string, pin ports.ImagePin) (*ports.Workspace, error) {
 	ref = strings.TrimSpace(ref)
+	want, explicit, err := ParseImagePlatform(platform)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateImagePin(pin); err != nil {
+		return nil, err
+	}
 	// Airgapped path: a local `docker save` tarball (offline delivery, e.g. an SFTP bundle)
 	// is loaded in-process into an OCI layout — no registry. A bare registry reference has no
 	// archive suffix / is not a file on disk, so this never intercepts one.
 	if isLocalImageArchive(ref) {
-		return a.acquireImageArchive(ctx, ref)
+		if pin != (ports.ImagePin{}) {
+			return nil, fmt.Errorf("%w: an image pin applies to a registry reference, not a local archive", shared.ErrValidation)
+		}
+		// A tarball on the server's disk is a local target like any other: under a floor it must be
+		// an absolute path below an allowed root. Without this a relative ref such as
+		// "data/../../srv/bundles/app.tar" passes the image-reference syntax and reads any archive
+		// the process can open.
+		if a.floor != nil {
+			if err := a.floor.CheckLocal(ref); err != nil {
+				return nil, err
+			}
+		}
+		ws, err := a.acquireImageArchive(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		if explicit && (ws.Image == nil || !imageInfoMatchesPlatform(ws.Image.OS, ws.Image.Architecture, ws.Image.Variant, want)) {
+			_ = ws.Cleanup()
+			return nil, fmt.Errorf("%w: image archive does not hold a %s image", shared.ErrValidation, platformString(want))
+		}
+		return ws, nil
 	}
-	if err := validateImageRef(ref); err != nil {
+	target, err := a.openRemoteImage(ref)
+	if err != nil {
 		return nil, err
 	}
-	// Sandbox posture UNCHANGED: a sandboxed acquirer without egress scoping still fail-closes
-	// a remote pull (production wires WithSandbox(sb,false)). Only an unsandboxed or explicitly
-	// egress-scoped acquirer proceeds; the pull then runs in-process with the egress-pinned
-	// transport below.
-	if a.sandbox != nil && !a.egressScoped {
-		return nil, fmt.Errorf("%w: remote image acquisition requires authoritative signed execution grants", shared.ErrValidation)
-	}
-	parsed, err := name.ParseReference(ref)
-	if err != nil {
-		// Do NOT echo ref or the parse error: a ref such as user:pass@host passes imageRefRE, and
-		// redactCreds only catches the scheme://user@ form, so echoing it could leak a credential.
-		return nil, fmt.Errorf("%w: invalid image reference", shared.ErrValidation)
-	}
-	regHosts := registryHosts(ref)
-	for _, h := range regHosts {
-		if herr := a.rejectInternalHost(h); herr != nil {
-			return nil, herr
-		}
-	}
-	maxBytes := a.maxWorkspaceBytes
-	if maxBytes <= 0 {
-		maxBytes = MaxWorkspaceBytes
-	}
+	defer target.transport.closeIdleConnections()
 
 	dir, err := os.MkdirTemp("", "synapse-ws-*")
 	if err != nil {
@@ -845,26 +1102,19 @@ func (a *Acquirer) acquireImage(ctx context.Context, ref string) (*ports.Workspa
 	cleanup := func() error { return os.RemoveAll(dir) }
 	layoutDir := filepath.Join(dir, "image") // the OCI layout syft scans as oci-dir
 
-	// remote.Image fetches the manifest through the egress-pinned transport; the blobs are
-	// downloaded lazily and written by layout.AppendImage below. The transport is per-pull, so its
-	// idle keep-alive connections (and their goroutines/FDs) are closed when the pull returns
-	// rather than lingering IdleConnTimeout past every pull.
-	transport := registryTransport(regHosts, a.allowInternalHosts, maxBytes)
-	defer transport.closeIdleConnections()
-	img, err := remote.Image(parsed,
-		remote.WithContext(ctx),
-		remote.WithPlatform(registryPlatform),
-		remote.WithTransport(transport),
-	)
+	// The descriptor and the selected manifest are fetched through the egress-pinned transport; the
+	// blobs are downloaded lazily and written by layout.AppendImage below.
+	resolved, err := resolveRemoteImage(ctx, target, want, explicit, pin)
 	if err != nil {
 		_ = cleanup()
-		return nil, fmt.Errorf("image pull failed: %s", truncate(redactCreds(err.Error()), 400))
+		return nil, err
 	}
+	img := resolved.img
 	// Bomb front door: reject before writing any blob when the manifest HONESTLY declares more
 	// compressed bytes than the workspace cap. A manifest that LIES (under-declares layer sizes)
 	// is caught by the transport's shared pull-wide byte budget, and extractOCIRootFS bounds the
 	// DECOMPRESSED tree separately below.
-	if err := checkImageManifestSize(img, maxBytes); err != nil {
+	if err := checkImageManifestSize(img, target.maxBytes); err != nil {
 		_ = cleanup()
 		return nil, err
 	}
@@ -882,6 +1132,11 @@ func (a *Acquirer) acquireImage(ctx context.Context, ref string) (*ports.Workspa
 	// image metadata (layer stack + build history) from the OCI config for layer attribution
 	// (Epic D) – best-effort: nil if the config is unreadable, never fails the acquisition.
 	ws := &ports.Workspace{Dir: layoutDir, Image: readImageInfo(layoutDir, ref), Cleanup: cleanup}
+	if ws.Image != nil && resolved.indexDigest != "" {
+		ws.Image.IndexDigest = resolved.indexDigest
+		ws.Image.IndexPlatform = resolved.indexPlatform
+		ws.Image.UnscannedPlatforms = resolved.unscanned
+	}
 	// Optionally assemble the layers into a walkable root filesystem (owned OS-package cataloging reads it).
 	// BEST-EFFORT: the rootfs is supplementary – syft still scans the OCI layout in Dir regardless – and the
 	// extractor is fail-closed, so a failure (a hostile layer the hardening refused, an unsupported
@@ -897,6 +1152,15 @@ func (a *Acquirer) acquireImage(ctx context.Context, ref string) (*ports.Workspa
 		}
 	}
 	return ws, nil
+}
+
+// imageInfoMatchesPlatform reports whether a recorded os/arch/variant satisfies want (a requested
+// variant must match; without one any variant of the architecture does).
+func imageInfoMatchesPlatform(osName, arch, variant string, want v1.Platform) bool {
+	if osName != want.OS || arch != want.Architecture {
+		return false
+	}
+	return want.Variant == "" || variant == want.Variant
 }
 
 // maxImageLayers caps the number of layers a pulled image may declare. layout.AppendImage writes
@@ -949,7 +1213,7 @@ func checkImageManifestSize(img v1.Image, maxBytes int64) error {
 // registry; it is never set in production. Every connection, including a blob-CDN redirect and a
 // cross-host token exchange, flows through this DialContext, so a redirect to a non-allow-listed
 // host fails closed. The returned transport carries the pull's shared byte budget (maxBytes).
-func registryTransport(allowHosts []string, allowInternal bool, maxBytes int64) *boundedRoundTripper {
+func registryTransport(allowHosts []string, refuse func(net.IP) string, maxBytes int64) *boundedRoundTripper {
 	allow := make(map[string]struct{}, len(allowHosts))
 	for _, h := range allowHosts {
 		allow[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
@@ -978,9 +1242,11 @@ func registryTransport(allowHosts []string, allowInternal bool, maxBytes int64) 
 			}
 			var lastErr error
 			for _, ip := range ips {
-				if !allowInternal && isInternalAcquisitionIP(ip) {
-					lastErr = fmt.Errorf("registry egress: host %q resolves to a loopback/link-local address (%s) – refused (SSRF/metadata guard)", host, ip)
-					continue
+				if refuse != nil {
+					if why := refuse(ip); why != "" {
+						lastErr = fmt.Errorf("registry egress: host %q resolves to %s (%s) – refused", host, why, ip)
+						continue
+					}
 				}
 				conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 				if derr == nil {
@@ -1161,9 +1427,16 @@ func validateGitRef(ref string) error {
 // pinned versions (and thus a complete SCA result). Lowercased for matching.
 var lockfileNames = map[string]bool{
 	"package-lock.json": true, "npm-shrinkwrap.json": true, "yarn.lock": true, "pnpm-lock.yaml": true,
+	"bun.lock":     true,
 	"gemfile.lock": true, "poetry.lock": true, "pipfile.lock": true, "uv.lock": true,
 	"go.sum": true, "cargo.lock": true, "composer.lock": true, "gradle.lockfile": true,
 }
+
+// bunBinaryLockfile is the lockfile Bun wrote before 1.2. It is binary and nothing but Bun can read it,
+// so it is never a resolving lockfile (the owned Bun parser reads bun.lock only). A directory that has it
+// and no bun.lock reports the bun ecosystem as unresolved, so the scan says its lockfile went unread
+// instead of reporting whatever else it found as if Bun's install had been read.
+const bunBinaryLockfile = "bun.lockb"
 
 var goModModuleRE = regexp.MustCompile(`(?m)^module\s+(\S+)`)
 
@@ -1181,11 +1454,29 @@ func inspectWorkspace(root string, maxBytes int64) (lockfiles, localModules, unr
 	// build manifest basename -> (ecosystem, lockfile that would resolve it)
 	hasManifest := map[string]bool{} // ecosystem -> manifest present
 	hasResolved := map[string]bool{} // ecosystem -> resolving lockfile present
+	// A bun.lock covers the bun.lockb in its own directory, and the members of the workspace it is the
+	// root of. One at the root says nothing about an unrelated package that still has only bun.lockb.
+	bunBinaryDirs := map[string]bool{}
+	bunTextDirs := map[string]bool{}
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // unreadable entry: skip
 		}
 		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		fi, e := d.Info()
+		if e != nil {
+			return nil
+		}
+		total += fi.Size()
+		if total > maxBytes {
+			return fmt.Errorf("%w: target exceeds the %d-byte workspace cap", shared.ErrValidation, maxBytes)
+		}
+		// The size cap covers the whole tree, but a lockfile or manifest inside a directory the owned
+		// producer prunes (node_modules, vendor, .git, ...) is never read, so it says nothing about what
+		// the scan resolved or which modules are first-party.
+		if underPrunedDir(root, path) {
 			return nil
 		}
 		base := strings.ToLower(d.Name())
@@ -1201,6 +1492,10 @@ func inspectWorkspace(root string, maxBytes int64) (lockfiles, localModules, unr
 			hasResolved["gradle"] = true
 		case "pom.xml":
 			hasManifest["maven"] = true // Maven has no standard lockfile; always a resolution risk
+		case bunBinaryLockfile:
+			bunBinaryDirs[filepath.Dir(path)] = true
+		case "bun.lock":
+			bunTextDirs[filepath.Dir(path)] = true
 		}
 		switch base {
 		case "go.mod":
@@ -1211,14 +1506,6 @@ func inspectWorkspace(root string, maxBytes int64) (lockfiles, localModules, unr
 			if m := readPackageName(path); m != "" {
 				seenMod[m] = true
 			}
-		}
-		fi, e := d.Info()
-		if e != nil {
-			return nil
-		}
-		total += fi.Size()
-		if total > maxBytes {
-			return fmt.Errorf("%w: target exceeds the %d-byte workspace cap", shared.ErrValidation, maxBytes)
 		}
 		return nil
 	})
@@ -1231,7 +1518,29 @@ func inspectWorkspace(root string, maxBytes int64) (lockfiles, localModules, unr
 			unresolved[eco] = true
 		}
 	}
+	hasBunText := func(dir string) bool { return bunTextDirs[dir] }
+	for dir := range bunBinaryDirs {
+		if !ownsbom.BunBinaryLockfileCovered(root, dir, hasBunText) {
+			unresolved["bun"] = true
+			break
+		}
+	}
 	return sortedKeys(seenLock), sortedKeys(seenMod), sortedKeys(unresolved), nil
+}
+
+// underPrunedDir reports whether path sits below a directory the owned SBOM producer skips. The root
+// itself is never pruned, so a target that is itself named vendor still scans.
+func underPrunedDir(root, path string) bool {
+	rel, err := filepath.Rel(root, filepath.Dir(path))
+	if err != nil || rel == "." {
+		return false
+	}
+	for _, segment := range strings.Split(rel, string(filepath.Separator)) {
+		if ownsbom.SkipDir(segment) {
+			return true
+		}
+	}
+	return false
 }
 
 func sortedKeys(m map[string]bool) []string {

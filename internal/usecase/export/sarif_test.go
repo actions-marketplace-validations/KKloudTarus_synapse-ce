@@ -2,6 +2,7 @@ package export
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/KKloudTarus/synapse-ce/internal/domain/finding"
@@ -209,6 +210,19 @@ func TestSARIFNoLogicalOnlyLocation(t *testing.T) {
 	}
 }
 
+func TestSARIFRunPropertiesPreserveResults(t *testing.T) {
+	findings := firstPartyFindings()
+	before := buildSARIF(findings, "v9", SARIFOptions{}).Runs[0]
+	after := buildSARIF(findings, "v9", SARIFOptions{RunProperties: map[string]any{"synapse.astCoverage": []string{"completed"}}}).Runs[0]
+	if before.Properties != nil || after.Properties["synapse.astCoverage"] == nil {
+		t.Fatal("run properties must be opt-in")
+	}
+	after.Properties = nil
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("run properties changed rules, findings, locations or fingerprints")
+	}
+}
+
 func TestMarshalSARIFValidJSON(t *testing.T) {
 	out, err := MarshalSARIF(firstPartyFindings(), "v9", SARIFOptions{})
 	if err != nil {
@@ -333,6 +347,10 @@ func TestFirstPartyLocParsing(t *testing.T) {
 		{"non-numeric-line", "sast:rule:file.go:notaline", false, "", "", 0},
 		{"too-few-parts", "sast:rule", false, "", "", 0},
 		{"zero-line", "sast:rule:file.go:0", false, "", "", 0},
+		{"secret-history-revision", "secret:aws-key:a/b/c.env:3:history:1111111111111111111111111111111111111111", true, "aws-key", "a/b/c.env", 3},
+		{"secret-history-unattributed", "secret:aws-key:a/b/c.env:3:history", true, "aws-key", "a/b/c.env", 3},
+		{"secret-history-traversal", "secret:aws-key:../c.env:3:history:1111111111111111111111111111111111111111", false, "", "", 0},
+		{"history-suffix-outside-secret", "sast:rule:file.go:3:history", false, "", "", 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

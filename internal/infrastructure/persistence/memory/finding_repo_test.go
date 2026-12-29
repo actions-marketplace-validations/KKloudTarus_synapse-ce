@@ -89,6 +89,51 @@ func TestFindingRepositoryUpsertVersionOnlyChangesForMachineProjection(t *testin
 	}
 }
 
+func TestFindingRepositorySourceLocationVersioning(t *testing.T) {
+	repo := NewFindingRepository()
+	ctx := context.Background()
+	location := finding.SourceLocation{File: "overlay/job-patch.yaml", StartLine: 11, EndLine: 11, Origin: "field"}
+	item := finding.Finding{
+		ID: "f-location", EngagementID: "e-location", Title: "privileged", Severity: shared.SeverityHigh,
+		Status: finding.StatusOpen, Kind: finding.KindMisconfig, RuleKey: "privileged", DedupKey: "misconfig:location", Version: 1,
+		SourceLocation: &location,
+	}
+	expect := func(step string, version int, want finding.SourceLocation) {
+		t.Helper()
+		list, err := repo.ListByEngagement(ctx, item.EngagementID)
+		if err != nil || len(list) != 1 {
+			t.Fatalf("%s: list len=%d err=%v", step, len(list), err)
+		}
+		got := list[0]
+		if got.Version != version || got.SourceLocation == nil || *got.SourceLocation != want {
+			t.Fatalf("%s: version %d location %+v, want version %d location %+v", step, got.Version, got.SourceLocation, version, want)
+		}
+	}
+	if err := repo.Upsert(ctx, []finding.Finding{item}); err != nil {
+		t.Fatal(err)
+	}
+	replay := item
+	replay.SourceLocation = nil
+	if err := repo.Upsert(ctx, []finding.Finding{item, replay}); err != nil {
+		t.Fatal(err)
+	}
+	expect("replay", 1, location)
+	changedLocation := location
+	changedLocation.Origin = "resource"
+	changed := item
+	changed.SourceLocation = &changedLocation
+	if err := repo.Upsert(ctx, []finding.Finding{changed}); err != nil {
+		t.Fatal(err)
+	}
+	expect("origin change", 2, changedLocation)
+	retitled := item
+	retitled.Title, retitled.SourceLocation = "retitled", nil
+	if err := repo.Upsert(ctx, []finding.Finding{retitled}); err != nil {
+		t.Fatal(err)
+	}
+	expect("changed replay without location", 3, changedLocation)
+}
+
 func TestFindingRepositoryDeepCopiesDataFlow(t *testing.T) {
 	repo := NewFindingRepository()
 	column := 4
@@ -350,5 +395,36 @@ func TestFindingRepositoryOrMergesPublicExploit(t *testing.T) {
 	list, _ := r.ListByEngagement(ctx, "e1")
 	if len(list) != 1 || !list[0].PublicExploit {
 		t.Fatalf("PublicExploit must be preserved (OR-merged) on a false re-upsert, got %+v", list)
+	}
+}
+
+func TestFindingPagerEpisodeCASAndUpsert(t *testing.T) {
+	ctx := context.Background()
+	repo := NewFindingRepository()
+	f := finding.Finding{ID: "f-pager", EngagementID: "e-pager", DedupKey: "pager", Status: finding.StatusOpen, Version: 1}
+	if err := repo.Upsert(ctx, []finding.Finding{f}); err != nil {
+		t.Fatal(err)
+	}
+	current, err := repo.UpdateStatus(ctx, f.EngagementID, f.ID, finding.StatusRemediated, 1)
+	if err != nil || current.PagerEpisode != 1 {
+		t.Fatalf("close: %+v %v", current, err)
+	}
+	if _, err = repo.UpdateStatus(ctx, f.EngagementID, f.ID, finding.StatusOpen, 1); !errors.Is(err, shared.ErrConflict) {
+		t.Fatalf("stale update: %v", err)
+	}
+	current, err = repo.UpdateStatus(ctx, f.EngagementID, f.ID, finding.StatusFalsePos, 2)
+	if err != nil || current.PagerEpisode != 1 {
+		t.Fatalf("terminal transition: %+v %v", current, err)
+	}
+	current, err = repo.UpdateStatus(ctx, f.EngagementID, f.ID, finding.StatusOpen, 3)
+	if err != nil || current.PagerEpisode != 2 {
+		t.Fatalf("reopen: %+v %v", current, err)
+	}
+	if err := repo.Upsert(ctx, []finding.Finding{f}); err != nil {
+		t.Fatal(err)
+	}
+	current, err = repo.GetByEngagementAndID(ctx, f.EngagementID, f.ID)
+	if err != nil || current.PagerEpisode != 2 || current.Status != finding.StatusOpen {
+		t.Fatalf("upsert: %+v %v", current, err)
 	}
 }

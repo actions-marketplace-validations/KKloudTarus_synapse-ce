@@ -14,6 +14,12 @@ permissions:
   packages: write # push the container image to GHCR
 
 jobs:
+  arm64-image-check:
+    name: Check ARM64 control and production images
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-arm64-images.yml
+
   keycloak-integration:
     name: Keycloak enterprise conformance
     permissions:
@@ -33,7 +39,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -46,11 +52,18 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      # synapse-ast is the one binary that needs a C compiler. The runner already has the one for amd64.
+      - name: Install the C cross compilers
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-mingw-w64-x86-64
 
       - name: Run goreleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
@@ -112,12 +125,20 @@ jobs:
             file: Dockerfile.cli
             target: ""
             platforms: linux/amd64,linux/arm64
-          # The control plane: api, worker, migrate, the egress broker and the sandbox helpers, at the
-          # /opt/synapse paths the chart's commands name. amd64 only, because the production target builds
-          # Synapse's seccomp filter for linux/amd64 and bubblewrap needs that runtime.
+          # The all-in-one image: api, worker, migrate, the egress broker and the sandbox helpers, at the
+          # /opt/synapse paths the chart's commands name. amd64 only for now: the seccomp filter also builds
+          # for linux/arm64, but no arm64 production image has been through the release gate yet.
           - image: synapse
             file: deploy/Dockerfile
             target: production
+            platforms: linux/amd64
+          # The control plane without the execution tier (#1559 section 6): api, worker (control role),
+          # migrate and the backfill/restore utilities, no broker, sandbox helper or scanner. The chart runs
+          # the API, the control worker and the migration Job from it once controlImage.digest is set.
+          # amd64 only, like synapse: its nodes and the migration Job share the API's placement.
+          - image: synapse-control
+            file: deploy/Dockerfile
+            target: control
             platforms: linux/amd64
           # The dashboard: a static server, since the ingress routes /api, /healthz and /readyz to the api.
           - image: synapse-web
@@ -137,16 +158,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # No QEMU, because nothing here is emulated: the Go Dockerfiles cross-compile with CGO_ENABLED=0 from
-      # a native builder, and Dockerfile.web pins its Node stage to $BUILDPLATFORM because its output is
+      # No QEMU, because nothing here is emulated: the Go Dockerfiles cross-compile from a native builder
+      # (Dockerfile.cli uses a C cross compiler for the tree-sitter helper), and Dockerfile.web pins its Node stage to $BUILDPLATFORM because its output is
       # static assets. That pin was missing at first and a linux/arm64 leg emulated `pnpm install` under
-      # QEMU for an hour before it was cancelled. The one CGO stage, the tree-sitter helper in
-      # deploy/Dockerfile, is why the control-plane image stays single-arch.
+      # QEMU for an hour before it was cancelled. The native CGO stage for that helper in
+      # deploy/Dockerfile is why the control-plane image stays single-arch.
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}

@@ -96,13 +96,46 @@ func validateProductionNetworkedTools(cfg config.Config) error {
 	return fmt.Errorf("production networked SCA tools require authoritative signed scan grants and are not yet supported: %s", strings.Join(enabled, ", "))
 }
 
-func BuildExecution(cfg config.Config, log *slog.Logger, advisoryStore ports.AdvisoryStore, gitCreds ports.GitCredentialResolver) (Execution, error) {
+// TargetFloor builds the operator's acquisition floor from configuration. The project upload
+// directory is the one archive store the server acquires from directly; uploads to an engagement
+// are materialized behind acquire.GuardPaths and never meet it.
+func TargetFloor(cfg config.Config) (acquire.TargetFloor, error) {
+	serverDirs := []string{cfg.EngagementSourceDir, cfg.ProjectSourceArtifactDir, cfg.ScanCacheDir}
+	if cfg.AuditFile != "" {
+		serverDirs = append(serverDirs, filepath.Dir(cfg.AuditFile))
+	}
+	floor, err := acquire.NewTargetFloor(cfg.LocalScanRoots, []string{cfg.ProjectUploadDir}, serverDirs, cfg.AllowPrivateAcquisitionOrigins)
+	if err != nil {
+		return acquire.TargetFloor{}, fmt.Errorf("SYNAPSE_LOCAL_SCAN_ROOTS: %w", err)
+	}
+	return floor, nil
+}
+
+// ProjectArchiveObjects is where uploaded Project archives are copied for workers on other hosts:
+// the S3-compatible store when SYNAPSE_BLOB_ENDPOINT is set, otherwise nil. Without an endpoint
+// every process already shares one host or one mounted SYNAPSE_PROJECT_UPLOAD_DIR, and a second
+// local copy would only double the disk an upload takes.
+func ProjectArchiveObjects(cfg config.Config, objects ports.ObjectStore) ports.ObjectStore {
+	if strings.TrimSpace(cfg.BlobEndpoint) == "" {
+		return nil
+	}
+	return objects
+}
+
+func BuildExecution(ctx context.Context, cfg config.Config, log *slog.Logger, advisoryStore ports.AdvisoryStore, gitCreds ports.GitCredentialResolver) (Execution, error) {
 	if err := validateProductionNetworkedTools(cfg); err != nil {
+		return Execution{}, err
+	}
+	if err := cfg.ValidateSASTFindingBudget(); err != nil {
+		return Execution{}, err
+	}
+	floor, err := TargetFloor(cfg)
+	if err != nil {
 		return Execution{}, err
 	}
 	// gitCreds authenticates a server-initiated clone of a PRIVATE repository from a tenant
 	// source-control connector; nil (no connector store wired) clones public repos only.
-	localAcquirer := acquire.New().WithMaxWorkspaceBytes(cfg.MaxWorkspaceBytes).WithImageRootFS(cfg.ImageRootFSEnabled).WithComparisonDepth(cfg.ProjectGitComparisonDepth).WithGitCredentialResolver(gitCreds)
+	localAcquirer := acquire.New().WithMaxWorkspaceBytes(cfg.MaxWorkspaceBytes).WithImageRootFS(cfg.ImageRootFSEnabled).WithComparisonDepth(cfg.ProjectGitComparisonDepth).WithGitCredentialResolver(gitCreds).WithTargetFloor(floor)
 	var acquirer ports.Acquirer = localAcquirer
 	var scaSandbox *sandbox.Runner
 	var sbomGen ports.SBOMGenerator
@@ -111,9 +144,11 @@ func BuildExecution(cfg config.Config, log *slog.Logger, advisoryStore ports.Adv
 	// when the sandbox is enabled they run in an ISOLATED sandbox (read-only FS, no
 	// network, dropped caps) – no egress/vault needed. Build/parse output is unchanged.
 	syftGen := syft.New(cfg.SyftBin)
-	grypeSrc := grype.New(cfg.GrypeBin, cfg.GrypeDBDir)
+	grypeSrc := grype.New(cfg.GrypeBin, cfg.GrypeDBDir).WithOffline(cfg.Offline)
 	if cfg.SandboxEnabled {
-		sb, serr := sandbox.NewRunner(cfg.ScanTimeout, cfg.ReconMaxOutput, cfg.SandboxMemMax, cfg.SandboxPidsMax)
+		limitsCtx, cancelLimits := context.WithTimeout(ctx, cfg.SandboxLimitsWait())
+		sb, serr := sandbox.NewRunnerAwaitingLimits(limitsCtx, cfg.ScanTimeout, cfg.ReconMaxOutput, cfg.SandboxMemMax, cfg.SandboxPidsMax, 250*time.Millisecond)
+		cancelLimits()
 		if serr != nil {
 			// Fail CLOSED (re-audit fix): the operator explicitly asked for the sandbox
 			// (SYNAPSE_SANDBOX_ENABLED=true); if it cannot be built we must NOT silently
@@ -122,6 +157,9 @@ func BuildExecution(cfg config.Config, log *slog.Logger, advisoryStore ports.Adv
 			return Execution{}, fmt.Errorf("SYNAPSE_SANDBOX_ENABLED is set but the sandbox is unavailable – refusing to run SCA/acquisition UNSANDBOXED; install bubblewrap or unset the flag: %w", serr)
 		}
 		scaSandbox = sb
+		if err := sb.CgroupLimitsError(); err != nil && (cfg.SandboxMemMax > 0 || cfg.SandboxPidsMax > 0) {
+			log.Error("scan sandbox has no resource limits; every sandboxed scan tool with a limit is refused", "err", err)
+		}
 		// Syft and Grype carry no EgressPolicy, so they remain network-isolated. Remote
 		// acquisition is still attached to this exact runner, but its legacy HostNetwork
 		// request is rejected before Bubblewrap starts until scan grants have an authoritative
@@ -315,6 +353,12 @@ func ResolveDetectionSources(cfg config.Config, c DetectionCandidates, log *slog
 // than a false clean posture. An operator restores Grype by listing it explicitly
 // (SYNAPSE_DETECTION_SOURCES=osv,grype,advisory-store). Offline with the owned advisory store disabled resolves
 // to no sources, which fails closed in ResolveDetectionSources.
+// DetectionSourceNames is the ordered detection-source list a config selects, the same list
+// ResolveDetectionSources builds sources from. The worker launch gate reads it to know whether Grype runs.
+func DetectionSourceNames(cfg config.Config) ([]string, error) {
+	return resolveDetectionSourceNames(cfg)
+}
+
 func resolveDetectionSourceNames(cfg config.Config) ([]string, error) {
 	if raw := strings.TrimSpace(cfg.DetectionSources); raw != "" {
 		out := make([]string, 0, 4)
@@ -388,7 +432,9 @@ func Configure(svc *scauc.Service, cfg config.Config, sb *sandbox.Runner, log *s
 			log.Warn("go mod graph runs UNSANDBOXED (SCA sandbox off; dev only)")
 		}
 		svc.SetGraphResolver(gmg)
-		log.Info("Go transitive-edge resolution ENABLED (go mod graph; best-effort, sandboxed when available)")
+		log.Info("Go module graph resolution ENABLED (offline, sandboxed when available)")
+	} else if cfg.GoModGraphEnabled {
+		svc.SetGoToolchainUnavailable()
 	}
 	// Maven full-tree resolution (`mvn dependency:list`): resolves managed versions + the transitive tree
 	// a from-source pom.xml scan can't, so Maven projects stop under-reporting. HIGHER RISK than go mod
@@ -454,8 +500,16 @@ func Configure(svc *scauc.Service, cfg config.Config, sb *sandbox.Runner, log *s
 		// SYNAPSE_SAST_SOURCE_BUDGET_BYTES raises the source retained for cross-file context. The default
 		// never binds on an ordinary repository; on a monorepo the unretained part of the tree is scanned by
 		// no rule, and the scan reports how many files that was.
-		svc.SetSASTAnalyzer(sast.New().WithSourceBudget(cfg.SASTSourceBudgetBytes))
-		log.Info("pattern-SAST ENABLED (weak crypto / hardcoded secrets / insecure config)")
+		// SYNAPSE_SAST_MAX_FINDINGS[_PER_FILE] set the finding cap; BuildExecution refused an out-of-range
+		// value at startup, so an error here means no execution path will scan and SAST stays unwired.
+		analyzerBudget := cfg.SASTFindingBudget()
+		analyzer, err := sast.New().WithSourceBudget(cfg.SASTSourceBudgetBytes).WithFindingBudget(analyzerBudget)
+		if err != nil {
+			log.Error("pattern-SAST NOT wired: invalid finding budget", "error", err)
+		} else {
+			svc.SetSASTAnalyzer(analyzer)
+			log.Info("pattern-SAST ENABLED (weak crypto / hardcoded secrets / insecure config)", "max_findings", analyzerBudget.Total, "max_findings_per_file", analyzerBudget.PerFile)
+		}
 	}
 	if cfg.SecretScanEnabled {
 		svc.SetSecretScanner(secretscan.New()) // deterministic, redacted secret scan in the scan pipeline
@@ -595,6 +649,20 @@ type TaintProposer interface {
 // degrades to a clean no-op when the sidecar is not installed, so it is safe to attach by default. A nil
 // proposer (judgments disabled) attaches nothing. A coordinator init error is returned so a misconfigured
 // analyzer is a loud startup failure at the composition root, never a silently degraded scan.
+// RecordSemanticSelection records the operator's semantic-engine selection on svc, before any adapter is
+// built. The selection is the configured flags; whether this process then manages to build each adapter is
+// a separate fact. Recording them separately is what lets a selected engine that could not be constructed,
+// or whose prerequisites are missing, report as unavailable instead of as an engine nobody asked for.
+func RecordSemanticSelection(svc *scauc.Service, cfg config.Config) {
+	svc.SetTaintSelection(scauc.TaintSelection{
+		Supported:  true,
+		Go:         cfg.TaintEnabled,
+		Python:     cfg.PythonTaintEnabled,
+		JavaScript: cfg.JsTaintEnabled,
+		Java:       cfg.JavaTaintEnabled,
+	})
+}
+
 func ConfigureJudgmentScanners(svc *scauc.Service, cfg config.Config, sb *sandbox.Runner, proposer TaintProposer, audit ports.AuditLogger, clock ports.Clock, log *slog.Logger) error {
 	if err := configureJVMTier2(svc, cfg, proposer, audit, clock, log); err != nil {
 		return err
@@ -737,7 +805,7 @@ func goToolchainPresent(goBin string, log *slog.Logger) bool {
 	}
 	if _, err := exec.LookPath(bin); err != nil {
 		log.Info("Go transitive-edge resolution DISABLED: no Go toolchain on PATH; "+
-			"pkg:golang dependency edges will be direct-only (set SYNAPSE_GOMODGRAPH_ENABLED=false to silence, "+
+			"only declared Go requirements will be available (set SYNAPSE_GOMODGRAPH_ENABLED=false to silence, "+
 			"or install Go and set SYNAPSE_GO_BIN)", "go_bin", bin)
 		return false
 	}

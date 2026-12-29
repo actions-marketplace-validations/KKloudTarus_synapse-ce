@@ -12,6 +12,8 @@
  * against one fixture and fails otherwise.
  */
 
+import type { HostScan } from '../types'
+
 export interface ScopeTargetWire {
   kind: string
   value: string
@@ -62,6 +64,8 @@ export interface EngagementWire {
   /** List-view enrichment; see `findings_count`. */
   last_scan_date?: string | null
   last_scan_status?: string | null
+  last_scan_stage?: string | null
+  last_scan_queue_state?: HostScan['queueState'] | null
 }
 
 export interface SourceBindingWire {
@@ -89,6 +93,11 @@ export interface ProjectWire {
   latest_analysis?: unknown
   /** List-only enrichment; see `latest_analysis`. */
   latest_job?: unknown
+  /**
+   * Why DELETE would refuse, omitted when it would not and on the list endpoint, which does not
+   * pay for the read. Absent on an older server; all three cases read as "nothing known to block".
+   */
+  deletion_blocked?: string
 }
 
 /** Every key `engagementView` serializes, in json-tag form. Ordered as the Go struct declares. */
@@ -115,6 +124,8 @@ export const ENGAGEMENT_WIRE_KEYS = [
   'findings_count',
   'last_scan_date',
   'last_scan_status',
+  'last_scan_stage',
+  'last_scan_queue_state',
 ] as const
 
 /** Every key `projectView` serializes, in json-tag form. Ordered as the Go struct declares. */

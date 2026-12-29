@@ -6,20 +6,23 @@ This guide takes you from a clone to a running dashboard, then through a first s
 
 ## 1. Start the stack
 
-The fastest path is Docker, which runs PostgreSQL, MinIO, the API, and the dashboard. Create a local env file first; the Compose stack deliberately has no default database passwords or DSNs, so that a first run cannot come up on a credential that is printed in this guide:
+The fastest path is Docker, which runs PostgreSQL, an S3-compatible object store (versitygw), the API, and the dashboard. Create a local env file first; the Compose stack deliberately has no default database passwords or DSNs, so that a first run cannot come up on a credential that is printed in this guide:
 
 ```bash
 umask 077
 DB_ADMIN_PASSWORD="$(openssl rand -hex 16)"
 DB_APP_PASSWORD="$(openssl rand -hex 16)"
+DB_HALT_PASSWORD="$(openssl rand -hex 16)"
 BLOB_PASSWORD="$(openssl rand -hex 16)"
 cat > deploy/.env.local <<EOF
 DB_ADMIN_PASSWORD=$DB_ADMIN_PASSWORD
 DB_APP_PASSWORD=$DB_APP_PASSWORD
+DB_HALT_PASSWORD=$DB_HALT_PASSWORD
 BLOB_PASSWORD=$BLOB_PASSWORD
 SYNAPSE_API_TOKEN=$(openssl rand -hex 32)
 SYNAPSE_DB_DSN=postgres://synapse_app:$DB_APP_PASSWORD@postgres:5432/synapse?sslmode=disable
 SYNAPSE_DB_MIGRATION_DSN=postgres://synapse_admin:$DB_ADMIN_PASSWORD@postgres:5432/synapse?sslmode=disable
+SYNAPSE_DB_HALT_WRITER_DSN=postgres://synapse_halt:$DB_HALT_PASSWORD@postgres:5432/synapse?sslmode=disable
 EOF
 
 docker compose --env-file deploy/.env.local \
@@ -35,11 +38,11 @@ curl localhost:8080/readyz                                  # {"status":"ready",
 curl -s -o /dev/null -w '%{http_code}\n' localhost:5173/    # 200
 ```
 
-`SYNAPSE_DB_DSN` names `synapse_app`, a `NOSUPERUSER NOBYPASSRLS` role, and `SYNAPSE_DB_MIGRATION_DSN` names the schema owner. Both are required and must differ: the API refuses to serve under a role that can bypass row level security, and it grants the runtime role its table privileges after migrating as the owner.
+`SYNAPSE_DB_DSN` names `synapse_app`, a `NOSUPERUSER NOBYPASSRLS` role, and `SYNAPSE_DB_MIGRATION_DSN` names the schema owner. Both are required and must differ: the API refuses to serve under a role that can bypass row level security, and it grants the runtime role its table privileges after migrating as the owner. `SYNAPSE_DB_HALT_WRITER_DSN` names `synapse_halt`, a third user for response halt fences; the API connects it at startup and exits with `halt-writer database connect failed` without it.
 
 Keep `deploy/.env.local` out of version control; `.gitignore` already covers `.env.local`. Hex passwords are URL-safe; percent-encode reserved characters in any DSN you write by hand. Reusing an existing PostgreSQL volume with different credentials causes authentication failures; preserve the original credentials or, for disposable local data only, reset with `docker compose --env-file deploy/.env.local -f deploy/docker-compose.full.yml down -v` before starting again.
 
-This Compose profile is for an isolated local development machine. It publishes the API, PostgreSQL, MinIO, and dashboard ports and deliberately disables the Linux sandbox because plain containers cannot run bubblewrap. Do not expose it to an untrusted network or submit untrusted targets. Use the hardened deployment requirements in [Deployment](deployment.md) for real assessments.
+This Compose profile is for an isolated local development machine. It publishes the API, PostgreSQL, object store, and dashboard ports and deliberately disables the Linux sandbox because plain containers cannot run bubblewrap. Do not expose it to an untrusted network or submit untrusted targets. Use the hardened deployment requirements in [Deployment](deployment.md) for real assessments.
 
 Or run it natively for development:
 
@@ -56,14 +59,16 @@ store. Run `make tools` only to add Syft and Grype as an opt-in cross-check, and
 to add the recon tools, which do shell out. See [installation](installation.md#install-the-external-tools)
 for where the recon binaries have to live for the sandbox to reach them.
 
-To back the native API with PostgreSQL instead of the in-memory stores, start the dependency stack and export both DSNs. Its one-shot `postgres-init` container creates the `synapse_app` role that the API connects as.
+To back the native API with PostgreSQL instead of the in-memory stores, start the dependency stack and export the three DSNs. Its one-shot `postgres-init` container creates the `synapse_app` and `synapse_halt` roles that the API connects as.
 
 ```bash
-docker compose -f deploy/docker-compose.yml up -d   # Postgres + MinIO, project synapse-dev
+docker compose -f deploy/docker-compose.yml up -d   # Postgres + S3 (versitygw), project synapse-dev
 # The stack's own defaults; set these in deploy/.env to use anything else.
 export DB_PASSWORD="${DB_PASSWORD:-synapse}" DB_APP_PASSWORD="${DB_APP_PASSWORD:-synapse-app}"
+export DB_HALT_PASSWORD="${DB_HALT_PASSWORD:-synapse-halt}"
 export SYNAPSE_DB_DSN="postgres://synapse_app:${DB_APP_PASSWORD}@localhost:5432/synapse?sslmode=disable"
 export SYNAPSE_DB_MIGRATION_DSN="postgres://synapse:${DB_PASSWORD}@localhost:5432/synapse?sslmode=disable"
+export SYNAPSE_DB_HALT_WRITER_DSN="postgres://synapse_halt:${DB_HALT_PASSWORD}@localhost:5432/synapse?sslmode=disable"
 make dev
 ```
 
@@ -117,7 +122,12 @@ generates the SBOM and runs detection.
 
 Two constraints are enforced server-side, so it is worth knowing them before the first attempt:
 
-- A local target must be an **absolute path** that the API process can read. A relative path is rejected.
+- A local target must be an **absolute path** that the API process can read, under a directory the operator
+  listed in `SYNAPSE_LOCAL_SCAN_ROOTS`. With the variable unset, which is the default, local targets are
+  refused, and a relative path is always rejected. Set `SYNAPSE_LOCAL_SCAN_ROOTS=/path/to/checkouts` to scan
+  local directories during evaluation.
+- A git origin or registry in private address space (`10.0.0.0/8`, `192.168.0.0/16`, a tailnet) is refused
+  unless `SYNAPSE_ALLOW_PRIVATE_ACQUISITION_ORIGINS=true`.
 - A **container image** target is supported: set the kind to `image` and give a reference such as
   `docker.io/library/alpine:3.19`. The server pulls it daemonlessly (in-process, no external binary) and reports its OS and
   language package CVEs. The image must be in the engagement scope. The CLI form is
@@ -130,6 +140,19 @@ Two constraints are enforced server-side, so it is worth knowing them before the
 engagement. That makes their inventory a first-class, attested artifact. To then compute
 vulnerabilities against it, run a scan on the engagement with an empty target. Synapse reuses
 the imported SBOM and runs the detection half of the pipeline.
+
+**Check an older CycloneDX import.** Open `GET /api/v1/engagements/{id}/scan` and look for
+`sbom.DependencyResolver`. A value of `cyclonedx-local-v1` means the importer resolved both
+ends of each dependency against the document's own identifiers. It skips ambiguous references
+and keeps explicit application links separate from package links. An absent field on an imported
+result means the resolver version is unknown. Some older results may have lost links.
+
+Export reads the saved graph. To recover missing links, compare the original file's SHA-256
+with `sha256` from `GET /api/v1/engagements/{id}/sbom`. If the active artifact matches, a
+full scan with an empty target reads it again. Otherwise, importing the verified original
+file replaces the active inventory and latest result. Save any result you need first.
+Neither action changes earlier evidence. Compare directed pairs in the new export with the
+original, resolving each file's identifiers separately. Counts alone can hide a changed target.
 
 ## 5. Review
 

@@ -2,9 +2,9 @@ package misconfig
 
 import (
 	"bytes"
-	"errors"
+	"cmp"
+	"context"
 	"fmt"
-	"io"
 	"slices"
 	"sort"
 	"strings"
@@ -73,8 +73,9 @@ const maxLocatorDepth = 1000
 // k8sDoc is the slice of a Kubernetes object we inspect. A workload (Deployment, StatefulSet, ...) nests
 // the pod under spec.template.spec; a bare Pod uses spec directly – podSpec() resolves both.
 type k8sDoc struct {
-	Kind     string `yaml:"kind"`
-	Metadata struct {
+	APIVersion string `yaml:"apiVersion"`
+	Kind       string `yaml:"kind"`
+	Metadata   struct {
 		Name        string            `yaml:"name"`
 		Namespace   string            `yaml:"namespace"`
 		Annotations map[string]string `yaml:"annotations"`
@@ -86,6 +87,12 @@ type k8sDoc struct {
 	Subjects                     []k8sSubject      `yaml:"subjects"`
 	Data                         map[string]string `yaml:"data"`
 	StringData                   map[string]string `yaml:"stringData"`
+	// EphemeralContainers is read only from a legacy EphemeralContainers update object.
+	EphemeralContainers ephemeralList `yaml:"ephemeralContainers"`
+	// Template carries the pod spec on a core v1 PodTemplate (top-level template.spec).
+	Template *struct {
+		Spec k8sSpec `yaml:"spec"`
+	} `yaml:"template"`
 }
 
 type k8sSpec struct {
@@ -97,6 +104,7 @@ type k8sSpec struct {
 	ServiceAccount               string         `yaml:"serviceAccount"` // deprecated Kubernetes alias
 	Containers                   []k8sContainer `yaml:"containers"`
 	InitContainers               []k8sContainer `yaml:"initContainers"`
+	EphemeralContainers          ephemeralList  `yaml:"ephemeralContainers"`
 	Volumes                      []k8sVolume    `yaml:"volumes"`
 	SecurityContext              *podSecCtx     `yaml:"securityContext"` // pod-level (inherited by containers)
 	Template                     *struct {
@@ -141,6 +149,12 @@ type podSecCtx struct {
 	SeccompProfile *struct {
 		Type string `yaml:"type"`
 	} `yaml:"seccompProfile"`
+	WindowsOptions *k8sWindowsOptions `yaml:"windowsOptions"`
+}
+
+// k8sWindowsOptions holds the Windows user a container runs as. A container value overrides the pod value.
+type k8sWindowsOptions struct {
+	RunAsUserName *string `yaml:"runAsUserName"`
 }
 
 type k8sVolume struct {
@@ -166,6 +180,11 @@ type k8sContainer struct {
 	Env             []k8sEnvVar    `yaml:"env"`
 	EnvFrom         []k8sEnvFrom   `yaml:"envFrom"`
 	ImagePullPolicy string         `yaml:"imagePullPolicy"`
+	// RestartPolicy is set only on an init container; Always makes it a sidecar that runs beside the app. It is
+	// kept as a node, so a value of the wrong type does not drop the whole object.
+	RestartPolicy yaml.Node `yaml:"restartPolicy"`
+	// unread names the fields whose value does not have the type the API defines, such as a ${VAR} placeholder.
+	unread []k8sUnreadField
 }
 
 type k8sEnvVar struct {
@@ -204,6 +223,25 @@ type ctnSecCtx struct {
 	SeccompProfile *struct {
 		Type string `yaml:"type"`
 	} `yaml:"seccompProfile"`
+	WindowsOptions *k8sWindowsOptions `yaml:"windowsOptions"`
+}
+
+// isCorePodTemplate reports whether doc is a core v1 PodTemplate, whose pod spec sits at the top-level
+// template.spec rather than spec.template.spec. A custom resource sharing the kind keeps the old path.
+func (d k8sDoc) isCorePodTemplate() bool {
+	return d.Kind == "PodTemplate" && (d.APIVersion == "" || d.APIVersion == "v1")
+}
+
+// podSpec resolves the document's effective pod spec: core v1 PodTemplate carries it at top-level
+// template.spec, while bare Pods and workload controllers carry it under spec.
+func (d k8sDoc) podSpec() k8sSpec {
+	if d.isCorePodTemplate() {
+		if d.Template != nil {
+			return d.Template.Spec
+		}
+		return k8sSpec{}
+	}
+	return d.Spec.podSpec()
 }
 
 // podSpec resolves the effective pod spec: CronJobs nest it under jobTemplate.spec.template.spec,
@@ -222,7 +260,10 @@ type k8sWorkloadFact struct {
 	namespace string
 	file      string
 	line      int
+	location  string // ports.MisconfigLocation* for a rendered document; empty for a file scanned as written
+	rendered  string // ports.MisconfigRawFinding.Rendered for a rendered document; empty otherwise
 	resource  string
+	listItem  string // ports.MisconfigRawFinding.ListItem
 }
 
 // k8sRoleFact records a Role or ClusterRole that grants unrestricted read access to Secrets. Whether that is
@@ -240,7 +281,10 @@ type k8sBindingFact struct {
 	subjects []string // the subject kinds the binding grants to
 	file     string
 	line     int
+	location string // ports.MisconfigLocation* for a rendered document; empty for a file scanned as written
+	rendered string // ports.MisconfigRawFinding.Rendered for a rendered document; empty otherwise
 	resource string
+	listItem string // ports.MisconfigRawFinding.ListItem
 	roleName string
 }
 
@@ -254,6 +298,14 @@ type k8sScanResult struct {
 	// distinct reasons. A chart that will not render is not a chart with no findings.
 	chartRenderFailures int
 	chartRenderReasons  []string
+	// unprocessed names each chart that did not render, by directory, with its reason.
+	unprocessed []ports.MisconfigUnprocessedInput
+	// partialLists names each file with a workload, an RBAC object or a List item that could not be read.
+	partialLists []string
+	// unfinished names each file with an object that ran out of steps, so that object was not checked.
+	unfinished []string
+	// unevaluated names each container field that could not be read, as "file:line: field".
+	unevaluated []string
 }
 
 // scanKubernetes decodes every YAML document in data and returns findings plus namespace facts. Best-effort:
@@ -270,11 +322,24 @@ type k8sScanResult struct {
 // right.
 type k8sOrigin func(doc k8sDoc) (string, int)
 
-func scanKubernetes(rel string, data []byte) k8sScanResult {
-	return scanKubernetesFrom(rel, data, nil)
+// k8sFieldOrigin resolves ONE finding on a rendered document to the authored file and line that supplied the
+// reported field. renderLine is the line the rule computed inside the render stream, and rule and resource are
+// the finding's ID and resource. It returns the file, the line inside that file and a ports.MisconfigLocation*
+// value.
+type k8sFieldOrigin func(doc k8sDoc, docNode *yaml.Node, renderLine int, rule, resource string) (string, int, string)
+
+func scanKubernetes(ctx context.Context, rel string, data []byte) k8sScanResult {
+	return scanKubernetesFrom(ctx, rel, data, nil)
 }
 
-func scanKubernetesFrom(rel string, data []byte, origin k8sOrigin) k8sScanResult {
+func scanKubernetesFrom(ctx context.Context, rel string, data []byte, origin k8sOrigin) k8sScanResult {
+	return scanKubernetesAttributed(ctx, rel, data, origin, nil)
+}
+
+// scanKubernetesAttributed is scanKubernetesFrom with a per-finding field resolver for rendered documents. It
+// stops early when ctx is done, so the caller must check ctx before it uses the result. An object that runs out of
+// steps gives no findings and its file is named in unfinished. The other objects of the file keep theirs.
+func scanKubernetesAttributed(ctx context.Context, rel string, data []byte, origin k8sOrigin, fields k8sFieldOrigin) k8sScanResult {
 	out := k8sScanResult{policyNamespaces: make(map[string]struct{}), secretReaders: make(map[string]k8sRoleFact)}
 	// Refuse pathologically deep documents BEFORE decoding: yaml.v3 recurses per nesting level with no
 	// depth cap, so a crafted deep document would overflow the goroutine stack (an unrecoverable fatal),
@@ -282,68 +347,117 @@ func scanKubernetesFrom(rel string, data []byte, origin k8sOrigin) k8sScanResult
 	if tooDeepYAML(data) {
 		return out
 	}
+	steps := newNodeSteps(ctx, len(data))
+	complete := true
 	dec := yaml.NewDecoder(bytes.NewReader(data))
-	for {
+	for ctx.Err() == nil {
 		var node yaml.Node
-		if err := dec.Decode(&node); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return out // stream syntax error: stop this file, keep prior findings
+		if dec.Decode(&node) != nil {
+			break // the end of the stream, or a syntax error: stop this file, keep prior findings
 		}
-		var doc k8sDoc
-		if err := node.Decode(&doc); err != nil || doc.Kind == "" {
-			continue // not a manifest we recognise; try the next document
-		}
-		docRel := rel
-		// docLine > 0 marks a REMAPPED document: the position every rule computed belongs to the render
-		// stream, not to the file the finding now names, so it is replaced by one the named file has.
-		docLine := 0
-		if origin != nil {
-			if from, line := origin(doc); from != "" {
-				docRel = from
-				docLine = line
-				if docLine <= 0 {
-					docLine = 1
-				}
-			}
-		}
-		found := checkK8sDoc(docRel, doc, &node)
-		if docLine > 0 {
-			for i := range found {
-				found[i].Line = docLine
-			}
-		}
-		out.findings = append(out.findings, found...)
-		namespace := k8sNamespace(doc.Metadata.Namespace)
-		if isWorkloadKind(doc.Kind) {
-			resource := clip(doc.Kind)
-			if doc.Metadata.Name != "" {
-				resource += "/" + clip(doc.Metadata.Name)
-			}
-			out.workloads = append(out.workloads, k8sWorkloadFact{namespace: namespace, file: docRel, line: k8sLine(docLine, &node, "kind"), resource: resource})
-		}
-		if doc.Kind == "NetworkPolicy" {
-			out.policyNamespaces[namespace] = struct{}{}
-		}
-		if isRBACRoleKind(doc.Kind) && rbacReadsEverySecret(doc.Rules) {
-			out.secretReaders[roleFactKey(doc.Kind, namespace, doc.Metadata.Name)] = k8sRoleFact{
-				key:      roleFactKey(doc.Kind, namespace, doc.Metadata.Name),
-				resource: clip(doc.Kind) + "/" + clip(doc.Metadata.Name),
-			}
-		}
-		if isRBACBindingKind(doc.Kind) {
-			out.bindings = append(out.bindings, k8sBindingFact{
-				roleKey:  roleFactKey(doc.RoleRef.Kind, namespace, doc.RoleRef.Name),
-				subjects: subjectKinds(doc.Subjects),
-				file:     docRel,
-				line:     k8sLine(docLine, &node, "roleRef"),
-				resource: resourceName(doc),
-				roleName: clip(doc.RoleRef.Kind) + "/" + clip(doc.RoleRef.Name),
-			})
-		}
+		all := eachK8sObject(steps, &node, func(object k8sObject) {
+			out.addObject(steps, rel, object, origin, fields)
+		})
+		complete = complete && all
+	}
+	switch {
+	case steps.over:
+		out.unfinished = []string{rel}
+	case !complete:
+		out.partialLists = []string{rel}
 	}
 	return out
+}
+
+// addObject checks one object and records the facts the cross-object rules read.
+func (out *k8sScanResult) addObject(steps *nodeSteps, rel string, object k8sObject, origin k8sOrigin, fields k8sFieldOrigin) {
+	doc, node := object.doc, object.node
+	docRel := rel
+	// docLine > 0 marks a REMAPPED document: the position every rule computed belongs to the render
+	// stream, not to the file the finding now names, so it is replaced by one the named file has.
+	docLine := 0
+	if origin != nil {
+		if from, line := origin(doc); from != "" {
+			docRel = from
+			docLine = line
+			if docLine <= 0 {
+				docLine = 1
+			}
+		}
+	}
+	found := checkK8sDoc(steps, docRel, doc, node)
+	namespace := k8sNamespace(doc.Metadata.Namespace)
+	rendered := ""
+	if fields != nil {
+		rendered = rel + "|" + namespace
+	}
+	switch {
+	case fields != nil:
+		for i := range found {
+			found[i].File, found[i].Line, found[i].Location = fields(doc, node, found[i].Line, found[i].RuleID, found[i].Resource)
+			found[i].Rendered = rendered
+		}
+	case docLine > 0:
+		for i := range found {
+			found[i].Line = docLine
+		}
+	}
+	if steps.spent() {
+		return // the lines of these findings were not all looked up
+	}
+	for i := range found {
+		found[i].ListItem = object.item
+	}
+	out.findings = append(out.findings, found...)
+	for _, u := range unreadContainerFields(doc) {
+		file, line := docRel, u.line
+		switch {
+		case fields != nil:
+			file, line, _ = fields(doc, node, cmp.Or(u.line, firstKeyLine(steps, node, "kind")), "", "")
+		case docLine > 0:
+			line = docLine
+		}
+		out.unevaluated = append(out.unevaluated, fmt.Sprintf("%s:%d: %s (not evaluated)", file, line, u.path))
+	}
+	if isWorkloadKind(doc.Kind) {
+		resource := clip(doc.Kind)
+		if doc.Metadata.Name != "" {
+			resource += "/" + clip(doc.Metadata.Name)
+		}
+		fact := k8sWorkloadFact{namespace: namespace, file: docRel, line: k8sLine(steps, docLine, node, "kind"), rendered: rendered, resource: resource, listItem: object.item}
+		if fields != nil {
+			fact.file, fact.line, fact.location = fields(doc, node, firstKeyLine(steps, node, "kind"), "", "")
+		}
+		out.workloads = append(out.workloads, fact)
+	}
+	if doc.Kind == "NetworkPolicy" {
+		out.policyNamespaces[namespace] = struct{}{}
+	}
+	if isRBACRoleKind(doc.Kind) && rbacReadsEverySecret(doc.Rules) {
+		out.secretReaders[roleFactKey(doc.Kind, namespace, doc.Metadata.Name)] = k8sRoleFact{
+			key:      roleFactKey(doc.Kind, namespace, doc.Metadata.Name),
+			resource: clip(doc.Kind) + "/" + clip(doc.Metadata.Name),
+		}
+	}
+	if isRBACBindingKind(doc.Kind) {
+		fact := k8sBindingFact{
+			roleKey:  roleFactKey(doc.RoleRef.Kind, namespace, doc.RoleRef.Name),
+			subjects: subjectKinds(doc.Subjects),
+			file:     docRel,
+			line:     k8sLine(steps, docLine, node, "roleRef"),
+			rendered: rendered,
+			resource: resourceName(doc),
+			listItem: object.item,
+			roleName: clip(doc.RoleRef.Kind) + "/" + clip(doc.RoleRef.Name),
+		}
+		if fields != nil {
+			fact.file, fact.line, fact.location = fields(doc, node, firstKeyLine(steps, node, "roleRef"), "", "")
+		}
+		if steps.spent() {
+			return
+		}
+		out.bindings = append(out.bindings, fact)
+	}
 }
 
 // roleFactKey identifies a role the way a binding's roleRef does. A ClusterRole is cluster-scoped, so its
@@ -387,6 +501,10 @@ func mergeK8sScanResult(dst *k8sScanResult, src k8sScanResult) {
 	dst.findings = append(dst.findings, src.findings...)
 	dst.workloads = append(dst.workloads, src.workloads...)
 	dst.chartRenderFailures += src.chartRenderFailures
+	dst.unprocessed = appendUnprocessed(dst.unprocessed, src.unprocessed...)
+	dst.partialLists = append(dst.partialLists, src.partialLists...)
+	dst.unfinished = append(dst.unfinished, src.unfinished...)
+	dst.unevaluated = append(dst.unevaluated, src.unevaluated...)
 	for _, reason := range src.chartRenderReasons {
 		if !slices.Contains(dst.chartRenderReasons, reason) {
 			dst.chartRenderReasons = append(dst.chartRenderReasons, reason)
@@ -424,15 +542,15 @@ func secretReaderFindings(result k8sScanResult) []ports.MisconfigRawFinding {
 		}) {
 			continue
 		}
-		key := binding.file + "|" + binding.resource
+		key := binding.file + "|" + binding.resource + "|" + binding.listItem
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
 		out = append(out, ports.MisconfigRawFinding{
-			File: binding.file, Line: binding.line, RuleID: "kubernetes-rbac-read-all-secrets",
+			File: binding.file, Line: binding.line, Location: binding.location, Rendered: binding.rendered, RuleID: "kubernetes-rbac-read-all-secrets",
 			Title:    "Binding lets a workload identity read every Secret",
-			Severity: shared.SeverityHigh, Resource: binding.resource,
+			Severity: shared.SeverityHigh, Resource: binding.resource, ListItem: binding.listItem,
 			Description: "The binding grants " + role.resource + " to a ServiceAccount or Node, and that role reads Secrets with no resourceNames, so the holder reads every Secret in scope: database passwords, TLS keys and other services' tokens. The token sits in a pod, so one application flaw is enough to collect them. List the Secrets the workload needs in resourceNames, or bind a Role scoped to its own namespace.",
 		})
 	}
@@ -451,26 +569,28 @@ func networkPolicyFindings(result k8sScanResult) []ports.MisconfigRawFinding {
 		}
 		seen[workload.namespace] = struct{}{}
 		out = append(out, ports.MisconfigRawFinding{
-			File: workload.file, Line: workload.line, RuleID: "kubernetes-namespace-no-network-policy",
-			Title: "Namespace has no NetworkPolicy", Severity: shared.SeverityLow, Resource: workload.resource,
+			File: workload.file, Line: workload.line, Location: workload.location, Rendered: workload.rendered, RuleID: "kubernetes-namespace-no-network-policy",
+			Title: "Namespace has no NetworkPolicy", Severity: shared.SeverityLow, Resource: workload.resource, ListItem: workload.listItem,
 			Description: "No NetworkPolicy manifest declares coverage for namespace " + clip(workload.namespace) + ". Add a default-deny policy and explicit traffic rules for this workload namespace.",
 		})
 	}
 	return out
 }
 
-func checkK8sDoc(rel string, doc k8sDoc, node *yaml.Node) []ports.MisconfigRawFinding {
-	spec := doc.Spec.podSpec()
+func checkK8sDoc(steps *nodeSteps, rel string, doc k8sDoc, node *yaml.Node) []ports.MisconfigRawFinding {
+	spec := doc.podSpec()
 	res := clip(doc.Kind)
 	if doc.Metadata.Name != "" {
 		res += "/" + clip(doc.Metadata.Name)
 	}
-	docLine := firstKeyLine(node, "kind")
+	docLine := firstKeyLine(steps, node, "kind")
 	var out []ports.MisconfigRawFinding
+	lines := map[string]int{} // one search for each key, however many findings are on it
 	add := func(rule, title, desc string, sev shared.Severity, key string) {
-		line := firstKeyLine(node, key)
-		if line == 0 {
-			line = docLine
+		line, found := lines[key]
+		if !found {
+			line = cmp.Or(firstKeyLine(steps, node, key), docLine)
+			lines[key] = line
 		}
 		out = append(out, ports.MisconfigRawFinding{
 			File: rel, Line: line, RuleID: rule, Title: title, Severity: sev, Resource: res, Description: desc,
@@ -570,49 +690,65 @@ func checkK8sDoc(rel string, doc k8sDoc, node *yaml.Node) []ports.MisconfigRawFi
 		}
 	}
 
-	all := append(append([]k8sContainer{}, spec.Containers...), spec.InitContainers...)
-	for _, c := range all {
-		cres := res + " container=" + clip(c.Name)
+	for _, ref := range k8sContainerRefs(steps, doc, spec, node, docLine) {
+		if !steps.take(stepsPerContainer) {
+			return out
+		}
+		c, cnode, cline := ref.container, ref.node, ref.fallback
+		if c.cannotRead("") {
+			continue // nothing of the entry was read
+		}
+		cres := res + " " + ref.class + "=" + clip(c.Name)
 		sc := c.SecurityContext
 		// KSV/CIS hardening: fire when a recommended secure setting is MISSING (the comprehensive
 		// posture that matches Trivy/kube-bench), regardless of whether a securityContext block exists.
-		out = append(out, k8sHardening(rel, node, cres, docLine, sc, c, spec.SecurityContext)...)
+		out = append(out, k8sHardening(steps, rel, cnode, cres, cline, sc, c, ref.pod, ref.scope)...)
 		if hasLiteralSecretEnv(c.Env) {
-			out = append(out, k8sContainerFinding(rel, node, cres, "kubernetes-secret-in-env",
+			out = append(out, k8sContainerFinding(steps, rel, cnode, cres, "kubernetes-secret-in-env",
 				"Literal secret in environment variable", shared.SeverityMedium, "env",
-				"A secret-named environment variable is assigned a literal value, which can leak through manifests, process inspection, logs, and debugging output. Load it from a Secret reference or a managed secret provider instead.", docLine))
+				"A secret-named environment variable is assigned a literal value, which can leak through manifests, process inspection, logs, and debugging output. Load it from a Secret reference or a managed secret provider instead.", cline))
 		}
 		if sc == nil {
-			continue // the explicit-insecure checks below need a securityContext to inspect
+			// A container with no securityContext of its own still runs as the pod's user.
+			if root, _ := rootUser(nil, ref.pod); root && !c.cannotRead(k8sRootFields...) {
+				out = append(out, inheritedRootFinding(rel, cres, cline))
+			}
+			continue // the remaining explicit-insecure checks need a securityContext to inspect
 		}
 		if sc.Privileged != nil && *sc.Privileged {
-			out = append(out, k8sContainerFinding(rel, node, cres, "kubernetes-privileged",
+			out = append(out, k8sContainerFinding(steps, rel, cnode, cres, "kubernetes-privileged",
 				"Privileged container", shared.SeverityHigh, "privileged",
-				"securityContext.privileged: true gives the container near-root access to the host (all devices, all capabilities). Drop privileged and grant only the specific capabilities the workload needs.", docLine))
+				"securityContext.privileged: true gives the container near-root access to the host (all devices, all capabilities). Drop privileged and grant only the specific capabilities the workload needs.", cline))
 		}
 		if sc.AllowPrivilegeEscalation != nil && *sc.AllowPrivilegeEscalation {
-			out = append(out, k8sContainerFinding(rel, node, cres, "kubernetes-allow-priv-escalation",
+			out = append(out, k8sContainerFinding(steps, rel, cnode, cres, "kubernetes-allow-priv-escalation",
 				"Privilege escalation allowed", shared.SeverityMedium, "allowPrivilegeEscalation",
-				"securityContext.allowPrivilegeEscalation: true lets a process gain more privileges than its parent (e.g. via setuid). Set it to false.", docLine))
+				"securityContext.allowPrivilegeEscalation: true lets a process gain more privileges than its parent (e.g. via setuid). Set it to false.", cline))
 		}
-		if runsAsRoot(sc) {
-			out = append(out, k8sContainerFinding(rel, node, cres, "kubernetes-run-as-root",
+		root, inherited := rootUser(sc, ref.pod)
+		if root && !(sc.RunAsUser != nil && *sc.RunAsUser == 0) && (c.cannotRead(k8sRootFields...) || !ref.scope.podKnown()) {
+			root = false // the pod or field that was not read can overrule the others
+		}
+		if root && inherited {
+			out = append(out, inheritedRootFinding(rel, cres, cline))
+		} else if root {
+			out = append(out, k8sContainerFinding(steps, rel, cnode, cres, "kubernetes-run-as-root",
 				"Container runs as root", shared.SeverityMedium, "runAsUser",
-				"The container is configured to run as root (runAsUser: 0 or runAsNonRoot: false). Set runAsNonRoot: true and a non-zero runAsUser.", docLine))
+				"The container is configured to run as root (runAsUser: 0 or runAsNonRoot: false). Set runAsNonRoot: true and a non-zero runAsUser.", cline))
 		}
 		if sc.Capabilities != nil {
 			for _, capName := range sc.Capabilities.Add {
 				if dangerousCaps[strings.ToUpper(strings.TrimSpace(capName))] {
-					out = append(out, k8sContainerFinding(rel, node, cres, "kubernetes-dangerous-capability",
+					out = append(out, k8sContainerFinding(steps, rel, cnode, cres, "kubernetes-dangerous-capability",
 						"Dangerous Linux capability added", shared.SeverityHigh, "capabilities",
-						fmt.Sprintf("securityContext.capabilities.add includes %q, which grants broad host control and can enable container escape. Drop it and add only least-privilege capabilities.", clip(capName)), docLine))
+						fmt.Sprintf("securityContext.capabilities.add includes %q, which grants broad host control and can enable container escape. Drop it and add only least-privilege capabilities.", clip(capName)), cline))
 					break
 				}
 			}
 			if extra, ok := addedCapabilityBeyondDefault(sc.Capabilities.Add); ok {
-				out = append(out, k8sContainerFinding(rel, node, cres, "kubernetes-added-capability",
+				out = append(out, k8sContainerFinding(steps, rel, cnode, cres, "kubernetes-added-capability",
 					"Linux capability added beyond the runtime default", shared.SeverityMedium, "capabilities",
-					fmt.Sprintf("securityContext.capabilities.add includes %q, a kernel privilege the container runtime grants no container by default, so this workload can do something to the node that its neighbours cannot. Remove it, or state in the manifest which syscall needs it.", clip(extra)), docLine))
+					fmt.Sprintf("securityContext.capabilities.add includes %q, a kernel privilege the container runtime grants no container by default, so this workload can do something to the node that its neighbours cannot. Remove it, or state in the manifest which syscall needs it.", clip(extra)), cline))
 			}
 		}
 	}
@@ -623,12 +759,15 @@ func checkK8sDoc(rel string, doc k8sDoc, node *yaml.Node) []ports.MisconfigRawFi
 // container: a recommended secure setting that is absent is flagged, matching the comprehensive posture
 // of scanners like Trivy and kube-bench. Pod-level runAsNonRoot / seccompProfile are inherited when the
 // container does not set its own. Severities are low/medium so they never bury the explicit-insecure highs.
-func k8sHardening(rel string, node *yaml.Node, cres string, docLine int, sc *ctnSecCtx, c k8sContainer, pod *podSecCtx) []ports.MisconfigRawFinding {
+func k8sHardening(steps *nodeSteps, rel string, node *yaml.Node, cres string, docLine int, sc *ctnSecCtx, c k8sContainer, pod *podSecCtx, scope k8sContainerScope) []ports.MisconfigRawFinding {
 	var out []ports.MisconfigRawFinding
 	h := func(rule, title, desc, key string, sev shared.Severity) {
-		out = append(out, k8sContainerFinding(rel, node, cres, rule, title, sev, key, desc, docLine))
+		if c.cannotRead(k8sRuleFields[rule]...) {
+			return // a field that was not read is not a missing one
+		}
+		out = append(out, k8sContainerFinding(steps, rel, node, cres, rule, title, sev, key, desc, docLine))
 	}
-	if !runAsNonRootEnforced(sc, pod) {
+	if !runAsNonRootEnforced(sc, pod) && scope.podKnown() {
 		h("kubernetes-no-run-as-non-root", "Container may run as root",
 			"Nothing enforces a non-root user (runAsNonRoot: true or a non-zero runAsUser) on the container or the pod, so it can run as UID 0. Set securityContext.runAsNonRoot: true.",
 			"runAsNonRoot", shared.SeverityMedium)
@@ -648,11 +787,14 @@ func k8sHardening(rel string, node *yaml.Node, cres string, docLine int, sc *ctn
 			"The container does not drop ALL capabilities (securityContext.capabilities.drop: [ALL]), so it keeps the default capability set. Drop ALL and add back only the few that are required.",
 			"capabilities", shared.SeverityLow)
 	}
-	if !seccompEnforced(sc, pod) {
+	if !seccompEnforced(sc, pod) && scope.podKnown() {
 		h("kubernetes-no-seccomp", "No seccomp profile",
 			"No seccompProfile is set (RuntimeDefault or Localhost) on the container or the pod, so syscalls are unrestricted. Set seccompProfile.type: RuntimeDefault.",
 			"seccompProfile", shared.SeverityLow)
 	}
+	// An ephemeral container may not declare resources, probes or ports (the API rejects them), so their
+	// absence there is not a hardening gap: the rules that read those fields are not evaluated for it.
+	fieldsAllowed := !scope.ephemeral
 	cpu, mem, cpuReq, memReq := false, false, false, false
 	if c.Resources != nil {
 		_, cpu = c.Resources.Limits["cpu"]
@@ -660,24 +802,24 @@ func k8sHardening(rel string, node *yaml.Node, cres string, docLine int, sc *ctn
 		_, cpuReq = c.Resources.Requests["cpu"]
 		_, memReq = c.Resources.Requests["memory"]
 	}
-	if !cpu {
+	if fieldsAllowed && !cpu {
 		h("kubernetes-no-cpu-limit", "No CPU limit",
 			"The container sets no resources.limits.cpu, so a runaway workload can starve other pods on the node. Set a CPU limit.",
 			"resources", shared.SeverityLow)
 	}
-	if !mem {
+	if fieldsAllowed && !mem {
 		h("kubernetes-no-memory-limit", "No memory limit",
 			"The container sets no resources.limits.memory, so a memory leak or hostile workload can OOM the node (noisy-neighbor / DoS). Set a memory limit.",
 			"resources", shared.SeverityLow)
 	}
 	// A request, not a limit, is what the scheduler reserves. Without one the pod lands on a node that has
 	// no room for it and the kubelet evicts it first under pressure, so the two are separate defects.
-	if !cpuReq {
+	if fieldsAllowed && !cpuReq {
 		h("kubernetes-no-cpu-request", "No CPU request",
 			"The container sets no resources.requests.cpu, so the scheduler reserves no CPU for it and places it on any node. Set a CPU request that reflects what the workload needs.",
 			"resources", shared.SeverityLow)
 	}
-	if !memReq {
+	if fieldsAllowed && !memReq {
 		h("kubernetes-no-memory-request", "No memory request",
 			"The container sets no resources.requests.memory, so the scheduler reserves no memory for it and the kubelet evicts it first under node memory pressure. Set a memory request.",
 			"resources", shared.SeverityLow)
@@ -693,22 +835,25 @@ func k8sHardening(rel string, node *yaml.Node, cres string, docLine int, sc *ctn
 	// A workload with no liveness probe is never restarted when it wedges: the process is up, serves nothing,
 	// and the platform has no way to tell. With no readiness probe the Service sends traffic to a pod that has
 	// not finished starting, so every deployment drops requests.
-	if len(c.LivenessProbe) == 0 {
+	// The API also rejects probes on a plain init container: it runs to completion before the app starts.
+	// A sidecar (restartPolicy: Always) runs beside the app and takes probes, so it is still checked.
+	probesAllowed := fieldsAllowed && !scope.plainInit
+	if probesAllowed && len(c.LivenessProbe) == 0 {
 		h("kubernetes-no-liveness-probe", "No liveness probe",
 			"The container declares no livenessProbe, so a process that is running but wedged is never restarted and the platform cannot tell it apart from a healthy one. Declare a livenessProbe that fails when the container cannot do its work.",
 			"livenessProbe", shared.SeverityLow)
 	}
-	if len(c.ReadinessProbe) == 0 {
+	if probesAllowed && len(c.ReadinessProbe) == 0 {
 		h("kubernetes-no-readiness-probe", "No readiness probe",
 			"The container declares no readinessProbe, so its Service routes traffic to it before it has finished starting and every rollout drops requests. Declare a readinessProbe that passes once the container can serve.",
 			"readinessProbe", shared.SeverityLow)
 	}
-	if !runAsUserSet(sc, pod) {
+	if !runAsUserSet(sc, pod) && scope.podKnown() {
 		h("kubernetes-no-run-as-user", "No explicit runAsUser",
 			"Neither the container nor the pod sets an explicit securityContext.runAsUser, so the UID is left to the image. Pin a non-zero runAsUser for a predictable, non-root identity.",
 			"runAsUser", shared.SeverityLow)
 	}
-	if (sc == nil || sc.RunAsGroup == nil) && (pod == nil || pod.RunAsGroup == nil) {
+	if (sc == nil || sc.RunAsGroup == nil) && (pod == nil || pod.RunAsGroup == nil) && scope.podKnown() {
 		h("kubernetes-no-run-as-group", "No explicit runAsGroup",
 			"Neither the container nor the pod sets securityContext.runAsGroup, so the primary GID defaults to the image (often 0/root group). Pin a non-zero runAsGroup.",
 			"runAsGroup", shared.SeverityLow)
@@ -740,7 +885,7 @@ func k8sHardening(rel string, node *yaml.Node, cres string, docLine int, sc *ctn
 			"env", shared.SeverityLow)
 	}
 	for _, p := range c.Ports {
-		if p.HostPort != 0 {
+		if fieldsAllowed && p.HostPort != 0 {
 			h("kubernetes-host-port", "Container binds a host port",
 				"A container port sets hostPort, binding directly to the node's network and bypassing Service abstraction and network policy. Expose the workload through a Service instead.",
 				"hostPort", shared.SeverityMedium)
@@ -946,26 +1091,13 @@ func runAsUserSet(sc *ctnSecCtx, pod *podSecCtx) bool {
 }
 
 // runAsNonRootEnforced reports whether a non-root user is enforced by the container or, by inheritance,
-// the pod. An EXPLICIT root setting also counts as "enforced/handled" here so the missing-hardening rule
-// does not double-report with runsAsRoot (which flags the explicit case at a higher severity).
+// the pod. An EXPLICIT root setting, on either level, also counts as "enforced/handled" here so the
+// missing-hardening rule does not double-report with rootUser (which flags the explicit case).
 func runAsNonRootEnforced(sc *ctnSecCtx, pod *podSecCtx) bool {
-	if sc != nil {
-		if sc.RunAsNonRoot != nil {
-			return true // explicitly true (secure) or false (handled by runsAsRoot)
-		}
-		if sc.RunAsUser != nil {
-			return true // any explicit UID: >0 secure, 0 handled by runsAsRoot
-		}
+	if sc != nil && (sc.RunAsNonRoot != nil || sc.RunAsUser != nil) {
+		return true // explicitly secure, or explicit root handled by rootUser
 	}
-	if pod != nil {
-		if pod.RunAsNonRoot != nil && *pod.RunAsNonRoot {
-			return true
-		}
-		if pod.RunAsUser != nil && *pod.RunAsUser > 0 {
-			return true
-		}
-	}
-	return false
+	return pod != nil && (pod.RunAsNonRoot != nil || pod.RunAsUser != nil)
 }
 
 // seccompEnforced reports whether a seccomp profile is set on the container or, by inheritance, the pod.
@@ -989,20 +1121,58 @@ func dropsAllCaps(sc *ctnSecCtx) bool {
 	return false
 }
 
-// runsAsRoot reports an EXPLICIT root configuration only (runAsUser 0, or runAsNonRoot false) – an unset
-// securityContext is left alone to keep false positives low.
-func runsAsRoot(sc *ctnSecCtx) bool {
-	if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
-		return true
+// rootUser reports an EXPLICIT root configuration only (runAsUser 0, or runAsNonRoot false with no
+// runAsUser or non-administrator Windows user on either level); a setting nobody wrote is left to the
+// missing-hardening rule. Each field is read from the container's securityContext, or from the pod's when
+// the container leaves it unset, because Kubernetes applies the pod value to every container that does
+// not override it. inherited is true when every field that made
+// the container root came from the pod.
+func rootUser(sc *ctnSecCtx, pod *podSecCtx) (root, inherited bool) {
+	var user *int
+	var nonRoot *bool
+	var winUser *string
+	userFromPod, nonRootFromPod := false, false
+	if sc != nil {
+		user, nonRoot = sc.RunAsUser, sc.RunAsNonRoot
+		if sc.WindowsOptions != nil {
+			winUser = sc.WindowsOptions.RunAsUserName
+		}
 	}
-	if sc.RunAsNonRoot != nil && !*sc.RunAsNonRoot {
-		return true
+	if winUser == nil && pod != nil && pod.WindowsOptions != nil {
+		winUser = pod.WindowsOptions.RunAsUserName
 	}
-	return false
+	if user == nil && pod != nil && pod.RunAsUser != nil {
+		user, userFromPod = pod.RunAsUser, true
+	}
+	if nonRoot == nil && pod != nil && pod.RunAsNonRoot != nil {
+		nonRoot, nonRootFromPod = pod.RunAsNonRoot, true
+	}
+	userRoot := user != nil && *user == 0
+	// runAsNonRoot: false only permits root. When an explicit non-zero runAsUser applies, the process
+	// runs as that user, so the permission alone is not a root configuration.
+	// A Windows container names its user in windowsOptions.runAsUserName instead, and the kubelet treats only
+	// ContainerAdministrator, in any letter case, as the root identity.
+	winNonAdmin := winUser != nil && *winUser != "" && !strings.EqualFold(*winUser, "ContainerAdministrator")
+	nonRootOff := nonRoot != nil && !*nonRoot && user == nil && !winNonAdmin
+	if !userRoot && !nonRootOff {
+		return false, false
+	}
+	inherited = (!userRoot || userFromPod) && (!nonRootOff || nonRootFromPod)
+	return true, inherited
 }
 
-func k8sContainerFinding(rel string, node *yaml.Node, resource, rule, title string, sev shared.Severity, key, desc string, fallback int) ports.MisconfigRawFinding {
-	line := firstKeyLine(node, key)
+// inheritedRootFinding reports a container that runs as root only through the pod's securityContext. It
+// sits on the container's entry, because the container has no root setting of its own to point at.
+func inheritedRootFinding(rel, cres string, cline int) ports.MisconfigRawFinding {
+	return ports.MisconfigRawFinding{
+		File: rel, Line: cline, RuleID: "kubernetes-run-as-root", Title: "Container runs as root",
+		Severity: shared.SeverityMedium, Resource: cres,
+		Description: "The container inherits a root user from the pod securityContext (runAsUser: 0 or runAsNonRoot: false) and does not override it. Set runAsNonRoot: true and a non-zero runAsUser on the pod, or override both on the container.",
+	}
+}
+
+func k8sContainerFinding(steps *nodeSteps, rel string, node *yaml.Node, resource, rule, title string, sev shared.Severity, key, desc string, fallback int) ports.MisconfigRawFinding {
+	line := firstKeyLine(steps, node, key)
 	if line == 0 {
 		line = fallback
 	}
@@ -1013,43 +1183,57 @@ func k8sContainerFinding(rel string, node *yaml.Node, resource, rule, title stri
 
 // k8sLine picks the line a fact belongs on: the remapped document's own line when the document came out of a
 // render, otherwise the position inside the scanned file.
-func k8sLine(docLine int, node *yaml.Node, key string) int {
+func k8sLine(steps *nodeSteps, docLine int, node *yaml.Node, key string) int {
 	if docLine > 0 {
 		return docLine
 	}
-	return firstKeyLine(node, key)
+	return firstKeyLine(steps, node, key)
 }
 
 // firstKeyLine returns the 1-indexed line of the first mapping key whose name equals key, searched
 // depth-first. It is a best-effort locator for the finding, not a precise scope resolver; 0 = not found.
-func firstKeyLine(node *yaml.Node, key string) int {
-	return firstKeyLineDepth(node, key, 0)
+func firstKeyLine(steps *nodeSteps, node *yaml.Node, key string) int {
+	return firstKeyLineDepth(steps, node, key, 0)
 }
 
-func firstKeyLineDepth(node *yaml.Node, key string, depth int) int {
-	if node == nil || depth > maxLocatorDepth {
+func firstKeyLineDepth(steps *nodeSteps, node *yaml.Node, key string, depth int) int {
+	if node == nil || depth > maxLocatorDepth || !steps.take(1) {
 		return 0
 	}
 	switch node.Kind {
 	case yaml.DocumentNode:
 		for _, c := range node.Content {
-			if l := firstKeyLineDepth(c, key, depth+1); l != 0 {
+			if l := firstKeyLineDepth(steps, c, key, depth+1); l != 0 {
 				return l
 			}
 		}
 	case yaml.MappingNode:
+		// A merge key's values are searched only after the mapping's own keys, because the decoder lets an
+		// explicit key override a merged one. Without this an inline << written before an override would
+		// put the finding on the inherited line.
+		var merged []*yaml.Node
 		for i := 0; i+1 < len(node.Content); i += 2 {
 			k, v := node.Content[i], node.Content[i+1]
+			if isMergeKey(k) {
+				merged = append(merged, v)
+				continue
+			}
 			if k.Value == key {
 				return k.Line
 			}
-			if l := firstKeyLineDepth(v, key, depth+1); l != 0 {
+			if l := firstKeyLineDepth(steps, v, key, depth+1); l != 0 {
+				return l
+			}
+		}
+		// yaml.v3 applies the last << of a mapping, so it is searched first.
+		for i := len(merged) - 1; i >= 0; i-- {
+			if l := firstKeyLineDepth(steps, merged[i], key, depth+1); l != 0 {
 				return l
 			}
 		}
 	case yaml.SequenceNode:
 		for _, c := range node.Content {
-			if l := firstKeyLineDepth(c, key, depth+1); l != 0 {
+			if l := firstKeyLineDepth(steps, c, key, depth+1); l != 0 {
 				return l
 			}
 		}
@@ -1154,4 +1338,16 @@ func maxBlockChainDepth(data []byte) int {
 		}
 	}
 	return maxd
+}
+
+// appendUnprocessed adds inputs up to ports.MaxMisconfigUnprocessedInputs. The exact totals live in the
+// report's counters, so dropping entries past the cap loses names, never the count.
+func appendUnprocessed(dst []ports.MisconfigUnprocessedInput, inputs ...ports.MisconfigUnprocessedInput) []ports.MisconfigUnprocessedInput {
+	for _, in := range inputs {
+		if len(dst) >= ports.MaxMisconfigUnprocessedInputs {
+			return dst
+		}
+		dst = append(dst, in)
+	}
+	return dst
 }

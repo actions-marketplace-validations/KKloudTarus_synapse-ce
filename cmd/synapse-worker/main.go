@@ -12,21 +12,24 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
-	"net/http"
+	"maps"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/KKloudTarus/synapse-ce/internal/usecase/sourcestore"
+
 	// Messages and digests render in the tenant's IANA time zone (#1359, #1365). Embedding the
 	// database keeps that independent of whether the runtime image ships /usr/share/zoneinfo.
 	_ "time/tzdata"
 
-	"github.com/KKloudTarus/synapse-ce/internal/adapter/observability"
 	"github.com/KKloudTarus/synapse-ce/internal/composition"
+	"github.com/KKloudTarus/synapse-ce/internal/composition/projectcompose"
 	"github.com/KKloudTarus/synapse-ce/internal/composition/scacompose"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/agent"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/cloudposture"
@@ -34,9 +37,8 @@ import (
 	integrationdom "github.com/KKloudTarus/synapse-ce/internal/domain/integration"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/judgment"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
-	"github.com/KKloudTarus/synapse-ce/internal/domain/siem"
 	"github.com/KKloudTarus/synapse-ce/internal/domain/vulnerabilityreconcile"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/accuracyprobe"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/acquire"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/blob"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/cloudsandbox"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/ebpf"
@@ -52,21 +54,18 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/notificationsender"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/ownershipcapture"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/persistence/postgres"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/projectarchive"
 	recontools "github.com/KKloudTarus/synapse-ce/internal/infrastructure/recon"
 	reportinfra "github.com/KKloudTarus/synapse-ce/internal/infrastructure/report"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/rulecatalog"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/sandbox"
-	elastic "github.com/KKloudTarus/synapse-ce/internal/infrastructure/siem/elastic"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/siem/ocsf"
-	siemseal "github.com/KKloudTarus/synapse-ce/internal/infrastructure/siem/seal"
-	sentinel "github.com/KKloudTarus/synapse-ce/internal/infrastructure/siem/sentinel"
-	splunk "github.com/KKloudTarus/synapse-ce/internal/infrastructure/siem/splunk"
-	syslogtls "github.com/KKloudTarus/synapse-ce/internal/infrastructure/siem/syslog"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/scmdecoration"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/signing"
-	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/sourceartifact"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/sourceupload"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/timestamp"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/toolrunner"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/enry"
+	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/gitdiff"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/gobinreach"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/license"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/tools/licensemeta"
@@ -81,7 +80,6 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/platform/idgen"
 	"github.com/KKloudTarus/synapse-ce/internal/platform/jobs"
 	"github.com/KKloudTarus/synapse-ce/internal/platform/logging"
-	"github.com/KKloudTarus/synapse-ce/internal/usecase/accuracyeval"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/agenttools"
 	analysisuc "github.com/KKloudTarus/synapse-ce/internal/usecase/analysis"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/approval"
@@ -111,12 +109,13 @@ import (
 	ownershipuc "github.com/KKloudTarus/synapse-ce/internal/usecase/ownership"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 	projectuc "github.com/KKloudTarus/synapse-ce/internal/usecase/projectuc"
+	qualitygatesuc "github.com/KKloudTarus/synapse-ce/internal/usecase/qualitygates"
+	qualityprofilesuc "github.com/KKloudTarus/synapse-ce/internal/usecase/qualityprofiles"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/reachproof"
 	reconuc "github.com/KKloudTarus/synapse-ce/internal/usecase/recon"
 	reportuc "github.com/KKloudTarus/synapse-ce/internal/usecase/report"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/safety"
 	scauc "github.com/KKloudTarus/synapse-ce/internal/usecase/sca"
-	siemuc "github.com/KKloudTarus/synapse-ce/internal/usecase/siem"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/slauc"
 	ticketuc "github.com/KKloudTarus/synapse-ce/internal/usecase/ticketing"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/usercontacts"
@@ -132,19 +131,32 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/worker"
 	writeupdraftuc "github.com/KKloudTarus/synapse-ce/internal/usecase/writeupdraftuc"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+// workerCapabilityRemediation ends a capability refusal of any recon service in this process.
+const workerCapabilityRemediation = "give synapse-worker scoped egress: set SYNAPSE_EGRESS_BROKER_SOCKET to the root-owned egress broker and SYNAPSE_EGRESS_GRANT_AUTHORITY_URL with SYNAPSE_EGRESS_GRANT_AUTHORITY_TOKEN"
 
 func main() {
 	cfg := config.Load()
 	log := logging.New(cfg.LogLevel)
+	if err := cfg.ValidateSettingSyntax(); err != nil {
+		log.Error("invalid setting", "err", err)
+		os.Exit(1)
+	}
+	if err := cfg.ValidateRemovedSettings(); err != nil {
+		log.Error("removed setting is still configured", "err", err)
+		os.Exit(1)
+	}
 	if err := cfg.ValidatePublicBaseURL(); err != nil {
 		log.Error("console link configuration invalid", "err", err)
 		os.Exit(1)
 	}
 	if cfg.OwnershipMode != "off" && cfg.OwnershipMode != "observe" && cfg.OwnershipMode != "enforce" {
 		log.Error("SYNAPSE_OWNERSHIP_MODE must be off, observe or enforce")
+		os.Exit(1)
+	}
+	if err := cfg.ValidateSingletonOwner(config.ProcessRoleWorker); err != nil {
+		log.Error("singleton owner invalid", "err", err)
 		os.Exit(1)
 	}
 	if err := cfg.ValidateWorkerProfile(); err != nil {
@@ -171,6 +183,10 @@ func main() {
 	}
 	if err := cfg.ValidateVulnerabilityMaintenance(); err != nil {
 		log.Error("vulnerability maintenance configuration invalid", "err", err)
+		os.Exit(1)
+	}
+	if err := cfg.ValidateTelemetryBatchRetention(); err != nil {
+		log.Error("telemetry batch retention configuration invalid", "err", err)
 		os.Exit(1)
 	}
 	if err := cfg.ValidateNotificationProvidersDisabled(); err != nil {
@@ -200,6 +216,18 @@ func main() {
 	}
 	if err := cfg.ValidateWorkerConcurrency(); err != nil {
 		log.Error("worker concurrency invalid", "err", err)
+		os.Exit(1)
+	}
+	if err := cfg.ValidateWorkerDrain(); err != nil {
+		log.Error("worker drain bounds invalid", "err", err)
+		os.Exit(1)
+	}
+	if err := cfg.ValidateWorkerLaunchGate(); err != nil {
+		log.Error("worker launch gate configuration invalid", "err", err)
+		os.Exit(1)
+	}
+	if err := cfg.ValidateWorkerDBWait(); err != nil {
+		log.Error("worker database wait invalid", "err", err)
 		os.Exit(1)
 	}
 	if err := cfg.ValidateNotificationChannelHealth(); err != nil {
@@ -237,44 +265,64 @@ func main() {
 		log.Error("integration scheduler requires SYNAPSE_LEADER_ENABLED=true")
 		os.Exit(1)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	// A ready marker from an earlier start in the same pod must not pass the startupProbe before this
+	// worker's own launch gate ran.
+	launchReady := launchReadyMarker{path: cfg.WorkerLaunchReadyFile}
+	if err := launchReady.clear(); err != nil {
+		log.Error("launch ready marker could not be reset", "err", err)
+		os.Exit(exitLocalFailure)
+	}
+	// A data-only role runs no launch gate. It writes the marker once composed, right before its claim
+	// loops start, so the control worker's startupProbe has a readiness signal of its own.
+	markDataOnlyRoleReady := func() {
+		if err := markDataOnlyReady(cfg.WorkerProfile, launchReady); err != nil {
+			log.Error("launch ready marker could not be written", "err", err)
+			os.Exit(exitLocalFailure)
+		}
+	}
+	signalCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// shutdown is the process-wide stop: SIGTERM, or a claim loop whose cancelled run outlived the
+	// cleanup timeout. Its absolute deadline bounds every shutdown step (#1559 section 5).
+	shutdown := newProcessStop(signalCtx, config.WorkerStopTimeout-config.WorkerStopMargin, log, os.Exit)
+	ctx := shutdown.Context()
+	// Registered first, so it runs after every other deferred shutdown step: a stop caused by a stuck
+	// run still exits non-zero, after the egress and pool teardown ran.
+	defer func() {
+		if shutdown.Failed() {
+			os.Exit(1)
+		}
+	}()
 
 	clock := idgen.SystemClock{}
 	ids := idgen.RandomID{}
 
-	startup, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	if cfg.DBAutoMigrate {
-		migrationStarted := time.Now()
-		if err := postgres.MigrateLocked(startup, cfg.MigrationDSN()); err != nil {
-			log.Error("db migrate failed", "err", err)
-			os.Exit(1)
-		}
-		log.Info("db migrations complete", "duration", time.Since(migrationStarted))
-	} else {
+	// One /metrics listener per process, for every role, opened before the database wait.
+	telemetry, err := startWorkerTelemetry(ctx, stop, cfg, log)
+	if err != nil {
+		log.Error("worker metrics listener failed", "err", err)
+		os.Exit(1)
+	}
+	defer telemetry.close()
+
+	if !cfg.DBAutoMigrate {
 		log.Info("db auto-migration disabled; readiness requires current migrations")
 	}
-	pool, err := postgres.ConnectPool(startup, cfg.DBDSN, postgres.PoolConfig{
-		MaxConns: int32(cfg.DBMaxConns), MinConns: int32(cfg.DBMinConns),
-		MaxConnLifetime: cfg.DBMaxConnLifetime, MaxConnIdleTime: cfg.DBMaxConnIdleTime,
-		SIEMCaptureEnabled: &cfg.SIEMEnabled,
-	})
+	// Every worker shares the database, so an outage retries here instead of exiting: a fast exit loop
+	// on every host at once would exhaust each unit's start limit and replace the fleet (#1559 section 5,
+	// AC14). Only a wait that outlasts SYNAPSE_WORKER_DB_WAIT_TIMEOUT exits, with its own status.
+	pool, err := waitForShared(ctx, newDBWait(cfg.WorkerDBWaitTimeout), "database", func(attempt context.Context) (*pgxpool.Pool, error) {
+		return setupDatabase(attempt, cfg, log)
+	}, log)
 	if err != nil {
-		log.Error("db connect failed", "err", err)
-		os.Exit(1)
+		if ctx.Err() != nil {
+			log.Info("worker stopped while waiting for its database; claimed nothing")
+			return
+		}
+		log.Error("database unreachable for the whole startup wait; exiting with the shared-dependency status", "err", err, "status", exitSharedDependency)
+		os.Exit(exitSharedDependency)
 	}
 	defer pool.Close()
-	if !cfg.DBAutoMigrate {
-		if err := postgres.CheckMigrationsReady(startup, pool); err != nil {
-			log.Error("database migrations are not current", "err", err)
-			os.Exit(1)
-		}
-	}
-	if err := postgres.CheckRLSRuntimeRole(startup, pool); err != nil {
-		log.Error("the worker DB role cannot enforce row level security – refusing to serve", "err", err)
-		os.Exit(1)
-	}
 	// Concurrent workers are safe: queue claim fences reject stale deliveries, each run has a
 	// per-run execution lease, and only deployment-global sweepers run under a leader lease.
 
@@ -284,6 +332,12 @@ func main() {
 	evidenceStore := postgres.NewEvidenceStore(pool)
 	auditLog := postgres.NewAuditLog(pool)
 	queue := postgres.NewJobQueue(pool, ids)
+	dastFindings, err := newDASTFindingPresenter(postgres.NewJudgmentRepository(pool), evidenceStore, auditLog, clock, ids)
+	if err != nil {
+		log.Error("DAST finding presenter init failed", "err", err)
+		os.Exit(1)
+	}
+	shownFindings := dastFindings.Reviewed(postgres.NewFindingRepository(pool))
 	if cfg.WorkerProfile == config.WorkerProfileNotifications {
 		// ValidateWorkerProfile already requires an enabled notification plane and a
 		// configured shared vault key. Decode it before starting any claim loop so a
@@ -294,7 +348,7 @@ func main() {
 			os.Exit(1)
 		}
 		notificationRuntime, notificationErr := configureNotificationWorkerRuntime(
-			ctx, stop, cfg, pool, vaultCipher, notificationSender, disabledNotificationTypes, auditLog, clock, ids, log,
+			telemetry.registry, cfg, pool, vaultCipher, notificationSender, disabledNotificationTypes, auditLog, clock, ids, log,
 		)
 		if notificationErr != nil {
 			log.Error("notification worker init failed", "err", notificationErr)
@@ -302,7 +356,8 @@ func main() {
 		}
 		defer notificationRuntime.close()
 		log.Info("durable notification delivery ENABLED", "profile", cfg.WorkerProfile)
-		runWorkerRuntime(ctx, cfg, queue, notificationRuntime.handlers, notificationRuntime.maintenance, postgres.NewLeaderStore(pool), auditLog, clock, ids, 6*time.Minute, log)
+		markDataOnlyRoleReady()
+		runWorkerRuntime(shutdown, cfg, queue, notificationRuntime.handlers, notificationRuntime.maintenance, ownsSingletons(cfg), postgres.NewLeaderStore(pool), auditLog, clock, ids, 6*time.Minute, telemetry, log)
 		return
 	}
 	var ownershipRepo *postgres.OwnershipRepository
@@ -377,10 +432,12 @@ func main() {
 		var maintenance []func(context.Context)
 		if ownershipWorker != nil {
 			handlers[ownershipuc.RouteJobKind] = ownershipWorker
+			// topology: id=loop:ownership-dispatcher
 			maintenance = append(maintenance, ownershipWorker.Run)
 			log.Info("durable finding ownership routing enabled", "mode", cfg.OwnershipMode, "profile", cfg.WorkerProfile)
 		}
-		runWorkerRuntime(ctx, cfg, queue, handlers, maintenance, postgres.NewLeaderStore(pool), auditLog, clock, ids, 6*time.Minute, log)
+		markDataOnlyRoleReady()
+		runWorkerRuntime(shutdown, cfg, queue, handlers, maintenance, ownsSingletons(cfg), postgres.NewLeaderStore(pool), auditLog, clock, ids, 6*time.Minute, telemetry, log)
 		return
 	}
 	vulnerabilitySources := postgres.NewVulnerabilitySourceStore(pool)
@@ -475,6 +532,7 @@ func main() {
 		log.Error("document publication runner init failed", "err", err)
 		os.Exit(1)
 	}
+	// topology: id=loop:document-publication-runner
 	integrationMaintenanceTasks = append(integrationMaintenanceTasks, documentRunner.Run)
 	if cfg.TicketingEnabled {
 		store, ticketErr := postgres.NewTicketStore(pool)
@@ -489,6 +547,7 @@ func main() {
 		}
 		workflow.SetPublicBaseURL(cfg.EffectivePublicBaseURL())
 		workflow.SetProjects(postgres.NewProjectRepository(pool))
+		workflow.SetDASTProofs(dastFindings)
 		workflow.SetAutoPushSourceAvailable(cfg.NotificationEnabled)
 		workflow.SetSLAStore(postgres.NewSLAStore(pool))
 		runner, ticketErr := ticketruntime.New(workflow, repo, log)
@@ -496,6 +555,7 @@ func main() {
 			log.Error("ticket polling init failed", "err", ticketErr)
 			os.Exit(1)
 		}
+		// topology: id=loop:ticket-runner
 		integrationMaintenanceTasks = append(integrationMaintenanceTasks, runner.Run)
 	}
 	if cfg.IntegrationSchedulerEnabled {
@@ -517,6 +577,7 @@ func main() {
 			log.Error("integration scheduler init failed", "err", schedulerErr)
 			os.Exit(1)
 		}
+		// topology: id=loop:integration-scheduler
 		integrationMaintenanceTasks = append(integrationMaintenanceTasks, integrationScheduler.Run)
 		log.Info("integration scheduler ENABLED", "poll", cfg.IntegrationSchedulerInterval, "dispatch_limit", cfg.IntegrationSchedulerDispatch, "max_queue_depth", cfg.IntegrationSchedulerQueueDepth)
 	}
@@ -524,10 +585,18 @@ func main() {
 	var blobStore ports.BlobStore
 	var objectStore ports.ObjectStore
 	if cfg.BlobEndpoint != "" {
-		bs, berr := blob.NewMinIO(context.Background(), blob.Config{Endpoint: cfg.BlobEndpoint, AccessKey: cfg.BlobAccessKey, SecretKey: cfg.BlobSecretKey, Bucket: cfg.BlobBucket, UseSSL: cfg.BlobUseSSL})
+		// The object store is shared by the fleet like the database: an outage waits, then exits with
+		// the shared-dependency status, so it cannot spend every host's start limit at once.
+		bs, berr := waitForShared(ctx, newDBWait(cfg.WorkerDBWaitTimeout), "object store", func(attempt context.Context) (*blob.MinIO, error) {
+			return blob.NewMinIO(attempt, blob.Config{Endpoint: cfg.BlobEndpoint, AccessKey: cfg.BlobAccessKey, SecretKey: cfg.BlobSecretKey, Bucket: cfg.BlobBucket, UseSSL: cfg.BlobUseSSL})
+		}, log)
 		if berr != nil {
-			log.Error("blob store init failed", "err", berr)
-			os.Exit(1)
+			if ctx.Err() != nil {
+				log.Info("worker stopped while waiting for its object store; claimed nothing")
+				return
+			}
+			log.Error("object store unreachable for the whole startup wait; exiting with the shared-dependency status", "err", berr, "status", exitSharedDependency)
+			os.Exit(exitSharedDependency)
 		}
 		blobStore = bs
 		objectStore = bs
@@ -553,6 +622,7 @@ func main() {
 		log.Error("evidence service init failed", "err", err)
 		os.Exit(1)
 	}
+	evidenceService.SetLogger(log)
 	if cfg.NotificationEnabled {
 		if err := evidenceService.SetNotifications(postgres.NewTenantTransactionRunner(pool), postgres.NewNotificationOutbox(pool), postgres.NewNotificationLifecycleFactsReader(pool)); err != nil {
 			log.Error("evidence notification producers init failed", "err", err)
@@ -565,6 +635,9 @@ func main() {
 	// read. Wire the SAME ed25519 signer (shared seed ⇒ consistent attestation with the API) +
 	// RFC-3161 TSA, fail-CLOSED in production (an ephemeral attestation key cannot back an
 	// "origin" claim across restarts). recon.execute calls Verify after a seal to anchor here.
+	// The response verifier trusts only evidence attested by this key, so the control worker reconciles
+	// responses the API verified only when both carry the same seed.
+	var evidencePublicKey string
 	if seed, serr := signing.DecodeSeed(cfg.EvidenceSigningSeed); serr != nil {
 		log.Error("evidence signing seed invalid", "err", serr) // never log the seed itself
 		os.Exit(1)
@@ -577,6 +650,7 @@ func main() {
 			os.Exit(1)
 		}
 		evidenceService.SetSigner(signer.WithContext(evidence.AttestationContextEvidence))
+		evidencePublicKey = signer.PublicKey()
 		if signer.Ephemeral() {
 			log.Warn("worker chain-head signing key is ephemeral – set SYNAPSE_EVIDENCE_SIGNING_SEED", "key_id", signer.KeyID())
 		} else {
@@ -617,14 +691,28 @@ func main() {
 		log.Info("SCA execution adapters omitted from integrations worker; stored report reads use fail-closed dispatch-only ports")
 	} else {
 		var eerr error
-		scaExecution, eerr = scacompose.BuildExecution(cfg, log, postgres.NewAdvisoryRepository(pool), scmConnectorStore)
+		scaExecution, eerr = scacompose.BuildExecution(ctx, cfg, log, postgres.NewAdvisoryRepository(pool), scmConnectorStore)
 		if eerr != nil {
 			log.Error(eerr.Error())
 			os.Exit(1)
 		}
 		scaAcquirer, scaSBOMGen, scaSources, scaSandbox = scaExecution.Acquirer, scaExecution.SBOMGen, scaExecution.Sources, scaExecution.Sandbox
 	}
-	scaService := scauc.NewService(repo, findingRepo, scanRepo, scanResultStore, scanJobStore, scanRunStore, evidenceService, ids, prov, clock, auditLog, shared.Severity(cfg.FindingMinSeverity), cfg.ScanTimeout, sourceupload.NewAcquirer(scaAcquirer, uploadedSources),
+	// The operator's floor on local paths and archives sits in front of the whole chain (#1701).
+	targetFloor, ferr := scacompose.TargetFloor(cfg)
+	if ferr != nil {
+		log.Error(ferr.Error())
+		os.Exit(1)
+	}
+	// A worker that does not mount the API's SYNAPSE_PROJECT_UPLOAD_DIR reads an uploaded Project
+	// archive from object storage instead. The fetched file lands in this host's upload directory,
+	// so the floor below still judges it.
+	projectArchiveAcquirer, aerr := projectarchive.NewAcquirer(acquire.GuardPaths(sourceupload.NewAcquirer(scaAcquirer, uploadedSources), targetFloor), scacompose.ProjectArchiveObjects(cfg, objectStore), cfg.ProjectUploadDir, cfg.MaxWorkspaceBytes)
+	if aerr != nil {
+		log.Error("project archive acquirer init failed", "err", aerr)
+		os.Exit(1)
+	}
+	scaService := scauc.NewService(repo, findingRepo, scanRepo, scanResultStore, scanJobStore, scanRunStore, evidenceService, ids, prov, clock, auditLog, shared.Severity(cfg.FindingMinSeverity), cfg.ScanTimeout, projectArchiveAcquirer,
 		enry.New(), scaSBOMGen, scaSources,
 		risk.New(cfg.KEVURL, cfg.EPSSURL, nil), license.New(), licensemeta.NewChain(licensemeta.NewOSMetadata(), licensemeta.New(cfg.DepsDevURL, nil), licensemeta.NewPyPI("", nil)))
 	if cfg.AssessmentSnapshotEnabled {
@@ -676,10 +764,63 @@ func main() {
 		log.Info("compliance report ENABLED (Synapse AppSec Baseline; deterministic, LLM-free)")
 	}
 	scaService.SetRunLock(postgres.NewLeaseRunLock(pool, ids.NewID().String(), cfg.ScanTimeout+time.Minute))
+	// A Project analysis carries code-quality data; the engine is the API's, built by the shared
+	// composition. Without a sandbox (the dispatch-only profiles, which run no scan) behavioral hotspots are
+	// reported unavailable.
+	scaService.SetCodeQuality(scacompose.CodeQuality(cfg, scaSandbox, log))
+	// Project analysis publication (#1559 section 2). The API is dispatch-only in production, so every
+	// Project scan runs here; without a recorder the scan now fails rather than succeed unpublished.
+	// The recorder is configured by the same function the API uses. Captured source needs storage the
+	// API can read, which arrives with section 3; until then the analysis records source as not retained.
+	recorderProjects := postgres.NewProjectRepository(pool)
+	recorder := projectuc.NewService(recorderProjects, repo, clock, ids, auditLog, !cfg.IsProduction())
+	recorderCatalog, recorderCatalogErr := rulecatalog.Default()
+	if recorderCatalogErr != nil {
+		log.Error("rule catalog init failed", "err", recorderCatalogErr)
+		os.Exit(1)
+	}
+	recorderGates := qualitygatesuc.NewService(postgres.NewQualityGateStore(pool), auditLog, clock)
+	recorderGateMutator := postgres.NewQualityGateMutator(pool)
+	recorderGates.SetMutator(recorderGateMutator)
+	var recorderDecorator ports.PRDecorator
+	if decorator, decErr := scmdecoration.NewMultiplexDecorator(scmConnectorStore, scmdecoration.WithSelfHostedRules(integrationRules)); decErr != nil {
+		log.Warn("pr decoration disabled: multiplex decorator not constructed", "error", decErr.Error())
+	} else {
+		recorderDecorator = decorator
+	}
+	if err := projectcompose.ConfigureAnalysisRecording(recorder, projectcompose.AnalysisRecording{
+		Analyses: postgres.NewProjectAnalysisStore(pool), Evidence: evidenceStore, ScanJobs: scanJobStore, Findings: findingRepo,
+		QualityGates: recorderGates, QualityGateMutator: recorderGateMutator, RuleCatalog: recorderCatalog,
+		QualityProfiles: qualityprofilesuc.NewService(postgres.NewQualityProfileStore(pool), recorderCatalog, recorderProjects, auditLog, clock),
+		Decorator:       recorderDecorator, ShortLivedBranchKeep: cfg.ProjectAnalysisShortLivedKeep, CompletionTimeout: cfg.ProjectAnalysisCompletionTimeout,
+	}); err != nil {
+		log.Error("project analysis recording init failed", "err", err)
+		os.Exit(1)
+	}
+	// With SYNAPSE_PROJECT_SOURCE_STORE=object the worker captures source and the comparison base into the
+	// object store the API reads; with local it captures nothing, since the API cannot read its disk.
+	recorderSources, recorderSourceErr := projectcompose.NewSourceStores(cfg, sourceObjects, false)
+	if recorderSourceErr != nil {
+		log.Error("project source store init failed", "err", recorderSourceErr)
+		os.Exit(1)
+	}
+	if recorderSources.Writer != nil {
+		recorder.SetSourceArtifactStore(recorderSources.Writer)
+		scaService.SetProjectSourceArtifactStore(recorderSources.Writer)
+		scaService.SetProjectComparisonSource(&gitdiff.ComparisonSource{})
+		log.Info("project source capture ENABLED", "store", recorderSources.Writer.Backend())
+	}
+	scaService.SetProjectSourceProjects(recorderProjects)
+	scaService.SetProjectAnalysisRecorder(recorder)
+	scaService.SetProjectAnalysisCompletionTimeout(cfg.ProjectAnalysisCompletionTimeout)
+	// A queued scan commits its analysis, its terminal record and the queue acknowledgement in one
+	// tenant transaction guarded by the claim's fence and lease (#1559 section 2).
+	scaService.SetAtomicCompletion(postgres.NewTenantTransactionRunner(pool), queue)
 	// Scheduled document delivery uses the same bounded, tenant-scoped stored
 	// report sources in the all and integrations worker profiles.
 	documentReportRenderer := reportinfra.NewRenderer()
 	documentReportService := reportuc.NewService(repo, findingRepo, postgres.NewRetestRepository(pool), evidenceService, documentReportRenderer, scaService, clock, buildinfo.App())
+	documentReportService.SetDASTProofs(dastFindings)
 	documentProjectService := projectuc.NewService(postgres.NewProjectRepository(pool), repo, clock, ids, auditLog, !cfg.IsProduction())
 	documentProjectService.SetAnalysisStore(postgres.NewProjectAnalysisStore(pool))
 	documentArtifacts, documentArtifactErr := docpublishuc.NewArtifactBuilder(repo, documentReportService, assessmentCycleStore, assessmentCycleStore, assessmentClosureReportService, documentProjectService, documentReportRenderer)
@@ -700,10 +841,13 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	// Everything below that registers a control kind or a singleton is gated on ownsControlWork, so the
+	// execution role composes only tool work (#1559); assertClaimSet refuses to start if any slipped through.
+	ownsControlWork := ownsSingletons(cfg)
 	var scheduleRuntime documentScheduleRuntime
-	if cfg.NotificationEnabled {
+	if cfg.NotificationEnabled && ownsControlWork {
 		scheduleRuntime, err = configureDocumentScheduleRuntime(documentScheduleRuntimeDependencies{
-			ctx: ctx, stop: stop, cfg: cfg, pool: pool, vaultCipher: vaultCipher, sender: notificationSender,
+			registry: telemetry.registry, cfg: cfg, pool: pool, vaultCipher: vaultCipher, sender: notificationSender,
 			disabledNotificationTypes: disabledNotificationTypes, audit: auditLog, clock: clock, ids: ids, log: log, tenants: repo,
 			schedule: docpublishuc.ScheduleDependencies{
 				Store: documentStore, Authority: documentAuthority, ReportPolicy: documentSourcePolicy,
@@ -723,187 +867,11 @@ func main() {
 	}
 	if integrationsProfile(cfg) {
 		maintenance := append([]func(context.Context){}, integrationMaintenanceTasks...)
+		// topology: exempt=aggregates tasks that carry their own markers where they are built
 		maintenance = append(maintenance, scheduleRuntime.maintenance...)
-		runWorkerRuntime(ctx, cfg, queue, integrationsProfileHandlers(integrationJobHandler{svc: integrationService}, scheduleRuntime.handlers), maintenance, leaderStore, auditLog, clock, ids, 6*time.Minute, log)
+		markDataOnlyRoleReady()
+		runWorkerRuntime(shutdown, cfg, queue, integrationsProfileHandlers(integrationJobHandler{svc: integrationService}, scheduleRuntime.handlers), maintenance, ownsSingletons(cfg), leaderStore, auditLog, clock, ids, 6*time.Minute, telemetry, log)
 		return
-	}
-	guard, err := execution.NewGuard(repo, clock, auditLog)
-	if err != nil {
-		log.Error("guard init failed", "err", err)
-		os.Exit(1)
-	}
-	if cfg.AssessmentShadowEnabled {
-		shadowSnapshotService, shadowErr := snapshotuc.NewService(assessmentSnapshotStore, assessmentCycleStore, repo, scanRunStore, assessmentTransactions, ids, clock, auditLog)
-		if shadowErr != nil {
-			log.Error("worker assessment snapshot shadow init failed", "err", shadowErr)
-			os.Exit(1)
-		}
-		shadowProjector, shadowErr := lineageuc.NewShadowProjector(assessmentLineageService, assessmentCycleStore, assessmentSnapshotStore, findingRepo, cfg.AssessmentShadowForTenant)
-		if shadowErr != nil {
-			log.Error("worker assessment lineage shadow init failed", "err", shadowErr)
-			os.Exit(1)
-		}
-		shadowSnapshotService.SetFinalizationObserver(shadowProjector)
-		shadowProjector.SetNativeEvidence(scanRunStore, scanRunStore)
-		shadowCoordinator, shadowErr := lifecycleuc.NewShadowCoordinator(assessmentCycleStore, assessmentSnapshotStore, shadowSnapshotService, assessmentComparisonService, cfg.AssessmentShadowForTenant)
-		if shadowErr != nil {
-			log.Error("worker assessment lifecycle shadow coordinator init failed", "err", shadowErr)
-			os.Exit(1)
-		}
-		scaService.SetScanRunObserver(shadowCoordinator)
-		log.Info("worker assessment lifecycle shadow writers configured", "tenant_count", len(cfg.AssessmentShadowTenants))
-	}
-
-	// The sandbox is REQUIRED here – the worker exists to run recon contained.
-	sb, serr := sandbox.NewRunner(cfg.ReconTimeout, cfg.ReconMaxOutput, cfg.SandboxMemMax, cfg.SandboxPidsMax)
-	if serr != nil {
-		log.Error("synapse-worker requires the sandbox (bubblewrap) – install it", "err", serr)
-		os.Exit(1)
-	}
-	sb.SetVault(credVault)
-	toolRegistry := binregistry.New(cfg.ToolHashes, true)
-	if cfg.CSPMEnabled {
-		if !filepath.IsAbs(cfg.CSPMHelperBin) {
-			log.Error("SYNAPSE_CSPM_HELPER_BIN must be an absolute path when CSPM is enabled")
-			os.Exit(1)
-		}
-		resolvedHelper, err := filepath.EvalSymlinks(cfg.CSPMHelperBin)
-		if err != nil {
-			log.Error("resolve CSPM helper path", "err", err)
-			os.Exit(1)
-		}
-		cfg.CSPMHelperBin = resolvedHelper
-		if _, ok := cfg.ToolHashes[resolvedHelper]; !ok {
-			if _, ok = cfg.ToolHashes[filepath.Base(resolvedHelper)]; !ok {
-				log.Error("CSPM helper requires an authoritative SHA-256 pin in SYNAPSE_TOOL_HASHES")
-				os.Exit(1)
-			}
-		}
-	}
-	sb.SetBinaryRegistry(toolRegistry)
-	egressLive := false
-	var grantAuthority egressbroker.GrantAuthority
-	if strings.TrimSpace(cfg.EgressGrantAuthorityURL) != "" || strings.TrimSpace(cfg.EgressGrantAuthorityToken) != "" {
-		grantAuthority, err = egressbroker.NewHTTPGrantAuthority(cfg.EgressGrantAuthorityURL, cfg.EgressGrantAuthorityToken, 10*time.Second)
-		if err != nil {
-			log.Error("egress grant authority configuration invalid", "err", err)
-			os.Exit(1)
-		}
-	}
-	broker, berr := egressbroker.NewClient(cfg.EgressBrokerSocket, 10*time.Second, grantAuthority)
-	if berr != nil {
-		log.Error("egress broker configuration invalid", "err", berr)
-		os.Exit(1)
-	}
-	perr := waitForEgressBroker(ctx, broker)
-	if perr == nil && grantAuthority != nil {
-		sb.SetEgressEnforcer(broker)
-		sb.SetConnMonitor(ebpf.NewMonitor()) // per-run eBPF connect-log (best-effort)
-		egressLive = true
-		log.Info("worker: root-owned kernel egress broker enabled")
-	} else if cfg.IsProduction() {
-		if perr == nil {
-			perr = errors.New("egress grant authority is required")
-		}
-		log.Error("production worker requires a usable scoped-egress broker", "err", perr)
-		os.Exit(1)
-	} else if perr != nil {
-		log.Warn("worker has no usable scoped-egress broker – recon will remain network-isolated", "err", perr)
-	} else {
-		log.Warn("worker has no egress grant authority – recon will remain network-isolated")
-	}
-
-	logBroker := logstream.NewBroker(0)
-	reconPool := jobs.NewPool(cfg.ReconConcurrency, cfg.ReconQueueSize) // required by the service; the worker uses RunJob
-	reconService, err := reconuc.NewService(guard, sb, reconRunStore, evidenceService, repo, logBroker, reconPool, clock, ids,
-		recontools.Registry(), cfg.ReconTimeout, cfg.ReconMaxOutput, cfg.ReconAllowCapabilitySensitive)
-	if err != nil {
-		log.Error("recon service init failed", "err", err)
-		os.Exit(1)
-	}
-	if egressLive {
-		reconService.SetSandboxEnforcement(egresspolicy.Compile)
-	}
-	reconService.SetRunLock(postgres.NewLeaseRunLock(pool, ids.NewID().String(), cfg.ReconTimeout+time.Minute))
-
-	maintenanceTasks := append([]func(context.Context){}, integrationMaintenanceTasks...)
-	if cfg.AccuracyEvalInterval > 0 && !cfg.LeaderElectionEnabled {
-		// maintenanceTasks run on EVERY replica when leader election is off, so a multi-worker deployment
-		// would each persist a duplicate accuracy_runs row per interval and inflate the very trend the
-		// feature exists to show. Require leader election (as the other global sweepers do); warn-and-skip
-		// rather than crash, since the job is optional and off by default.
-		log.Warn("accuracy regression job requires SYNAPSE_LEADER_ENABLED=true (else replicas write duplicate trend rows); skipping", "interval", cfg.AccuracyEvalInterval)
-	}
-	if cfg.AccuracyEvalInterval > 0 && cfg.LeaderElectionEnabled {
-		// Detection-accuracy regression (EPIC #860 D8.6): run the owned engine over the golden corpus on
-		// an interval and persist a run for the console trend. Registered only with leader election on, so
-		// runWorkerRuntime's leader lease makes exactly one replica run it; fully offline (embedded corpus).
-		accuracyStore := postgres.NewAccuracyRunRepository(pool)
-		probe := accuracyprobe.New()
-		interval := cfg.AccuracyEvalInterval
-		maintenanceTasks = append(maintenanceTasks, func(taskCtx context.Context) {
-			runOnce := func() {
-				report, err := accuracyeval.Evaluate(taskCtx, probe)
-				if err != nil {
-					if taskCtx.Err() == nil {
-						log.Warn("accuracy eval failed", "err", err)
-					}
-					return
-				}
-				run, err := accuracyeval.ToRun(ids.NewID().String(), clock.Now().UTC(), report)
-				if err != nil {
-					log.Warn("accuracy run map failed", "err", err)
-					return
-				}
-				if err := accuracyStore.Save(taskCtx, run); err != nil {
-					if taskCtx.Err() == nil {
-						log.Warn("accuracy run save failed", "err", err)
-					}
-					return
-				}
-				log.Info("accuracy run persisted", "cases", run.Cases, "precision", run.Overall.Precision, "recall", run.Overall.Recall, "fp", run.Overall.FalsePositives)
-			}
-			runOnce() // seed a fresh point at startup rather than waiting a full interval
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-taskCtx.Done():
-					return
-				case <-ticker.C:
-					runOnce()
-				}
-			}
-		})
-		log.Info("accuracy regression job ENABLED", "interval", interval)
-	}
-	handlers := map[string]worker.Handler{
-		reconuc.JobKind:                        reconJobHandler{svc: reconService}, // Handle + OnDeadLetter (finalize the run)
-		scauc.ScanJobKind:                      scaJobHandler{svc: scaService},
-		integrationuc.JobKind:                  integrationJobHandler{svc: integrationService},
-		comparisonuc.JobKind:                   assessmentComparisonJobHandler{svc: assessmentComparisonService},
-		cycleuc.AssessmentClosureReportJobKind: assessmentClosureReportJobHandler{svc: assessmentClosureReportService},
-	}
-	if ownershipWorker != nil {
-		var ownershipReader ports.ToolRunner = scaExecution.Sandbox
-		if scaExecution.Sandbox == nil {
-			ownershipReader = toolrunner.NewExecRunner(15*time.Second, 3_000_001)
-		}
-		if ownershipErr := scaService.SetOwnershipSource(ownershipcapture.New(ownershipReader), ownershipRepo); ownershipErr != nil {
-			log.Error("ownership capture init failed", "err", ownershipErr)
-			os.Exit(1)
-		}
-		handlers[ownershipuc.RouteJobKind] = ownershipWorker
-		maintenanceTasks = append(maintenanceTasks, ownershipWorker.Run)
-		log.Info("durable finding ownership routing enabled", "mode", cfg.OwnershipMode, "profile", cfg.WorkerProfile)
-	}
-	var workerMetricsRegistry *prometheus.Registry
-	if cfg.NotificationEnabled {
-		for kind, handler := range scheduleRuntime.handlers {
-			handlers[kind] = handler
-		}
-		maintenanceTasks = append(maintenanceTasks, scheduleRuntime.maintenance...)
-		workerMetricsRegistry = scheduleRuntime.metricsRegistry
 	}
 	vulnerabilityRegistry := vulnerabilitymonitor.NewRegistry()
 	vulnerabilityRegistry.AllowPrivateNetworkSources(cfg.VulnerabilitySourceAllowPrivateNetwork)
@@ -921,7 +889,9 @@ func main() {
 		LookupCanonical: vulnerabilityMaterializer.GetCanonical,
 		CurrentRecords:  vulnerabilityMaterializer.CurrentSourceRecordIDs,
 		ResolveSecret: func(ctx context.Context, reference string) ([]byte, error) {
-			return credVault.Resolve(ctx, shared.DefaultTenant, reference)
+			// Feed provider keys live under the default tenant's operator namespace (engagement id
+			// "default"); a feed sync runs outside any tenant request, so it binds that tenant here.
+			return credVault.Resolve(shared.WithTenant(ctx, shared.DefaultTenant), shared.DefaultTenant, reference)
 		},
 	}); err != nil {
 		log.Error("vulnerability provider registry init failed", "err", err)
@@ -993,16 +963,17 @@ func main() {
 	vulnerabilityRuntime.SetAdvisoryRunStarter(vulnerabilityReconciliation)
 	vulnerabilityRuntime.SetInventoryWorkStore(vulnerabilityInventory)
 	vulnerabilityMonitor.SetReconciler(vulnerabilityRuntime)
-	handlers[vulnerabilitymonitor.JobKind] = vulnerabilitySyncJobHandler{svc: vulnerabilityMonitor}
-	handlers[vulnerabilityreconcile.JobKind] = vulnerabilityReconcileJobHandler{svc: vulnerabilityReconciliation}
+	vulnerabilityHandlers := map[string]worker.Handler{
+		vulnerabilitymonitor.JobKind:   vulnerabilitySyncJobHandler{svc: vulnerabilityMonitor},
+		vulnerabilityreconcile.JobKind: vulnerabilityReconcileJobHandler{svc: vulnerabilityReconciliation},
+	}
+	var vulnerabilityMaintenance []func(context.Context)
 
-	// Cadence-driven sync scheduler (#860 D1.1): a leader-gated maintenance task that enqueues each source
-	// whose last successful sync is older than its Cadence and reclaims stranded runs. The worker runtime
-	// runs maintenance tasks only on the leader, so exactly one scheduler runs; the in-flight-run check and
-	// the hourly idempotency key are secondary guards. Off (interval 0) unless provider sync is also enabled.
-	if cfg.VulnerabilitySyncSchedulerInterval > 0 && cfg.VulnerabilityProviderSyncEnabled {
+	// The leader schedules from the last succeeded or partial sync and
+	// retries failures with a separate delay. API scheduling is independent.
+	if cfg.VulnerabilitySyncSchedulerInterval > 0 && cfg.VulnerabilityProviderSyncEnabled && ownsControlWork {
 		// The scheduler must run on exactly one worker; leader election is what guarantees that. Without it a
-		// multi-worker deployment would run a scheduler on every worker and two ticks across an hour boundary
+		// multi-worker deployment would run a scheduler on every worker and overlapping ticks
 		// could enqueue redundant concurrent syncs for one source (the in-flight check and idempotency key
 		// are not transactional across workers). Same requirement as the integration scheduler.
 		if !cfg.LeaderElectionEnabled {
@@ -1010,7 +981,8 @@ func main() {
 			os.Exit(1)
 		}
 		syncScheduler, serr := vulnerabilityscheduler.New(vulnerabilitySources, vulnerabilityRuns, repo, queue, vulnerabilityMonitor, clock, vulnerabilityscheduler.AlwaysLeader{}, vulnerabilityscheduler.Config{
-			PollInterval: cfg.VulnerabilitySyncSchedulerInterval, StaleAfter: cfg.VulnerabilitySyncStaleAfter,
+			RetryFailedSyncs: true,
+			PollInterval:     cfg.VulnerabilitySyncSchedulerInterval, StaleAfter: cfg.VulnerabilitySyncStaleAfter,
 			JitterPercent: cfg.VulnerabilitySchedulerJitter, DispatchLimit: cfg.VulnerabilitySyncSchedulerDispatch,
 			MaxQueueDepth: cfg.VulnerabilitySchedulerQueueDepth, RecoveryLimit: cfg.VulnerabilitySyncSchedulerDispatch,
 		})
@@ -1020,11 +992,12 @@ func main() {
 		}
 		syncScheduler.SetLogger(log)
 		syncScheduler.SetRuntimeRecovery(vulnerabilityRuntime)
-		maintenanceTasks = append(maintenanceTasks, syncScheduler.Run)
+		// topology: id=loop:vulnerability-scheduler
+		vulnerabilityMaintenance = append(vulnerabilityMaintenance, syncScheduler.Run)
 		log.Info("vulnerability sync scheduler ENABLED", "interval", cfg.VulnerabilitySyncSchedulerInterval, "stale_after", cfg.VulnerabilitySyncStaleAfter, "dispatch_limit", cfg.VulnerabilitySyncSchedulerDispatch)
 	}
 
-	if cfg.VulnerabilityMaintenanceInterval > 0 {
+	if cfg.VulnerabilityMaintenanceInterval > 0 && ownsControlWork {
 		maintenanceService, maintenanceErr := vulnerabilitymaintenance.New(
 			postgres.NewVulnerabilityRetentionStore(pool), clock, ids,
 			vulnerabilitymaintenance.Config{
@@ -1038,7 +1011,8 @@ func main() {
 			log.Error("vulnerability maintenance init failed", "err", maintenanceErr)
 			os.Exit(1)
 		}
-		maintenanceTasks = append(maintenanceTasks, func(ctx context.Context) {
+		// topology: id=loop:vulnerability-maintenance
+		vulnerabilityMaintenance = append(vulnerabilityMaintenance, func(ctx context.Context) {
 			ticker := time.NewTicker(cfg.VulnerabilityMaintenanceInterval)
 			defer ticker.Stop()
 			for {
@@ -1058,6 +1032,267 @@ func main() {
 		log.Info("vulnerability maintenance ENABLED", "interval", cfg.VulnerabilityMaintenanceInterval, "delete_enabled", cfg.VulnerabilityMaintenanceDeleteEnabled, "batch_size", cfg.VulnerabilityMaintenanceBatchSize)
 	}
 
+	var telemetryRetention []func(context.Context)
+	if ownsControlWork {
+		task, retentionErr := telemetryBatchRetentionTask(cfg, pool, repo, auditLog, clock, log)
+		if retentionErr != nil {
+			log.Error("telemetry batch retention init failed", "err", retentionErr)
+			os.Exit(1)
+		}
+		if task != nil {
+			// topology: id=loop:telemetry-batch-retention
+			telemetryRetention = append(telemetryRetention, task)
+		}
+	}
+
+	if cfg.WorkerProfile == config.WorkerProfileControl {
+		// The control role (#1559): every data-only kind, and the control singletons under one lease.
+		// It composes what the integrations, lifecycle and notifications profiles compose, plus the
+		// vulnerability-intelligence kinds, and it never builds a sandbox or asks for an egress grant.
+		handlers := integrationsProfileHandlers(integrationJobHandler{svc: integrationService}, scheduleRuntime.handlers)
+		handlers[comparisonuc.JobKind] = assessmentComparisonJobHandler{svc: assessmentComparisonService}
+		handlers[cycleuc.AssessmentClosureReportJobKind] = assessmentClosureReportJobHandler{svc: assessmentClosureReportService}
+		for kind, handler := range vulnerabilityHandlers {
+			handlers[kind] = handler
+		}
+		maintenance := append([]func(context.Context){}, integrationMaintenanceTasks...)
+		// topology: exempt=aggregates tasks that carry their own markers where they are built
+		maintenance = append(maintenance, scheduleRuntime.maintenance...)
+		// topology: exempt=aggregates tasks that carry their own markers where they are built
+		maintenance = append(maintenance, vulnerabilityMaintenance...)
+		// topology: exempt=aggregates tasks that carry their own markers where they are built
+		maintenance = append(maintenance, telemetryRetention...)
+		if ownershipWorker != nil {
+			handlers[ownershipuc.RouteJobKind] = ownershipWorker
+			// topology: id=loop:ownership-dispatcher
+			maintenance = append(maintenance, ownershipWorker.Run)
+			log.Info("durable finding ownership routing enabled", "mode", cfg.OwnershipMode, "profile", cfg.WorkerProfile)
+		}
+		if task := accuracyEvalTask(cfg, pool, clock, ids, log); task != nil {
+			// topology: id=loop:accuracy-eval
+			maintenance = append(maintenance, task)
+		}
+		approvalComposed := cfg.AgentEnabled && cfg.LLMModel != ""
+		if approvalComposed {
+			reconcile, sweep, agentErr := agentRecoveryTasks(cfg, pool, queue, auditLog, clock, log)
+			if agentErr != nil {
+				log.Error("agent recovery init failed", "err", agentErr)
+				os.Exit(1)
+			}
+			// topology: id=loop:agent-session-reconciler
+			maintenance = append(maintenance, reconcile)
+			// topology: id=loop:approval-sweeper
+			maintenance = append(maintenance, sweep)
+		}
+		if cfg.SingletonOwner == config.SingletonOwnerControl {
+			moved, movedErr := newAPISingletons(cfg, pool, repo, queue, notificationSender, evidenceService, evidencePublicKey, auditLog, clock, ids, approvalComposed, log)
+			if movedErr != nil {
+				log.Error("control ownership of the API singletons failed to initialize", "err", movedErr)
+				os.Exit(1)
+			}
+			// topology: id=loop:identity-maintenance
+			maintenance = append(maintenance, moved.identityCleanup)
+			if moved.identityAlerts != nil {
+				// topology: id=loop:identity-alert-delivery
+				maintenance = append(maintenance, moved.identityAlerts)
+			}
+			// topology: id=loop:fleet-audit-reconcile
+			maintenance = append(maintenance, moved.fleetAudit)
+			if moved.approvalSweep != nil {
+				// topology: id=loop:approval-sweeper
+				maintenance = append(maintenance, moved.approvalSweep)
+			}
+			if moved.promotionReconcile != nil {
+				// topology: id=loop:promotion-reconcile
+				maintenance = append(maintenance, moved.promotionReconcile)
+			}
+			if moved.detectionReconcile != nil {
+				// topology: id=loop:detection-reconcile
+				maintenance = append(maintenance, moved.detectionReconcile)
+			}
+			// topology: id=loop:response-reconcile
+			maintenance = append(maintenance, moved.responseReconcile)
+			log.Info("control owns the API singletons", "owner", cfg.SingletonOwner, "promotion_reconcile", moved.promotionReconcile != nil, "detection_reconcile", moved.detectionReconcile != nil, "response_live", cfg.ResponseExecutionEnabled)
+			for _, gap := range reconcilerGaps(moved, cfg.ResponseExecutionEnabled) {
+				log.Warn(gap)
+			}
+		}
+		reconSweeper, sweeperErr := dispatchOnlyReconSweeper(cfg, pool, repo, evidenceService, auditLog, clock, ids)
+		if sweeperErr != nil {
+			log.Error("recon stale-run sweeper init failed", "err", sweeperErr)
+			os.Exit(1)
+		}
+		// topology: id=loop:sca-stale-scan-sweeper
+		maintenance = append(maintenance, staleSweepTask("sca stale-scan", cfg.ScanTimeout+5*time.Minute, scaService.SweepStaleScans, log))
+		// topology: id=loop:recon-stale-run-sweeper
+		maintenance = append(maintenance, staleSweepTask("recon stale-run", cfg.ReconTimeout+5*time.Minute, reconSweeper.SweepStaleRuns, log))
+		if siemErr := startSIEMExport(ctx, cfg, pool, vaultCipher, auditLog, clock, ids, telemetry.registry, log); siemErr != nil {
+			log.Error("siem export init failed", "err", siemErr)
+			os.Exit(1)
+		}
+		if err := assertClaimSet(cfg, handlers, maintenance); err != nil {
+			log.Error("control worker claim set is wrong", "err", err)
+			os.Exit(1)
+		}
+		markDataOnlyRoleReady()
+		runWorkerRuntime(shutdown, cfg, queue, handlers, maintenance, ownsSingletons(cfg), leaderStore, auditLog, clock, ids, 6*time.Minute, telemetry, log)
+		return
+	}
+	guard, err := execution.NewGuard(repo, clock, auditLog)
+	if err != nil {
+		log.Error("guard init failed", "err", err)
+		os.Exit(1)
+	}
+	if cfg.AssessmentShadowEnabled {
+		shadowSnapshotService, shadowErr := snapshotuc.NewService(assessmentSnapshotStore, assessmentCycleStore, repo, scanRunStore, assessmentTransactions, ids, clock, auditLog)
+		if shadowErr != nil {
+			log.Error("worker assessment snapshot shadow init failed", "err", shadowErr)
+			os.Exit(1)
+		}
+		shadowProjector, shadowErr := lineageuc.NewShadowProjector(assessmentLineageService, assessmentCycleStore, assessmentSnapshotStore, findingRepo, cfg.AssessmentShadowForTenant)
+		if shadowErr != nil {
+			log.Error("worker assessment lineage shadow init failed", "err", shadowErr)
+			os.Exit(1)
+		}
+		shadowSnapshotService.SetFinalizationObserver(shadowProjector)
+		shadowProjector.SetNativeEvidence(scanRunStore, scanRunStore)
+		shadowCoordinator, shadowErr := lifecycleuc.NewShadowCoordinator(assessmentCycleStore, assessmentSnapshotStore, shadowSnapshotService, assessmentComparisonService, cfg.AssessmentShadowForTenant)
+		if shadowErr != nil {
+			log.Error("worker assessment lifecycle shadow coordinator init failed", "err", shadowErr)
+			os.Exit(1)
+		}
+		scaService.SetScanRunObserver(shadowCoordinator)
+		log.Info("worker assessment lifecycle shadow writers configured", "tenant_count", len(cfg.AssessmentShadowTenants))
+	}
+
+	// The sandbox is REQUIRED here – the worker exists to run recon contained.
+	limitsCtx, cancelLimits := context.WithTimeout(ctx, cfg.SandboxLimitsWait())
+	sb, serr := sandbox.NewRunnerAwaitingLimits(limitsCtx, cfg.ReconTimeout, cfg.ReconMaxOutput, cfg.SandboxMemMax, cfg.SandboxPidsMax, 250*time.Millisecond)
+	cancelLimits()
+	if serr != nil {
+		log.Error("synapse-worker requires the sandbox (bubblewrap) – install it", "err", serr)
+		os.Exit(1)
+	}
+	sb.SetVault(credVault)
+	toolRegistry := binregistry.New(cfg.ToolHashes, true)
+	if cfg.CSPMEnabled {
+		if !filepath.IsAbs(cfg.CSPMHelperBin) {
+			log.Error("SYNAPSE_CSPM_HELPER_BIN must be an absolute path when CSPM is enabled")
+			os.Exit(1)
+		}
+		resolvedHelper, err := filepath.EvalSymlinks(cfg.CSPMHelperBin)
+		if err != nil {
+			log.Error("resolve CSPM helper path", "err", err)
+			os.Exit(1)
+		}
+		cfg.CSPMHelperBin = resolvedHelper
+		if _, ok := cfg.ToolHashes[resolvedHelper]; !ok {
+			if _, ok = cfg.ToolHashes[filepath.Base(resolvedHelper)]; !ok {
+				log.Error("CSPM helper requires an authoritative SHA-256 pin in SYNAPSE_TOOL_HASHES")
+				os.Exit(1)
+			}
+		}
+	}
+	sb.SetBinaryRegistry(toolRegistry)
+	egressLive := false
+	var grantAuthority egressbroker.GrantAuthority
+	if strings.TrimSpace(cfg.EgressGrantAuthorityURL) != "" || strings.TrimSpace(cfg.EgressGrantAuthorityToken) != "" {
+		grantAuthority, err = egressbroker.NewHTTPGrantAuthority(cfg.EgressGrantAuthorityURL, cfg.EgressGrantAuthorityToken, 10*time.Second)
+		if err != nil {
+			log.Error("egress grant authority configuration invalid", "err", err)
+			os.Exit(1)
+		}
+	}
+	broker, berr := egressbroker.NewClient(cfg.EgressBrokerSocket, 10*time.Second, grantAuthority)
+	if berr != nil {
+		log.Error("egress broker configuration invalid", "err", berr)
+		os.Exit(1)
+	}
+	perr := waitForEgressBroker(ctx, broker)
+	if perr == nil && grantAuthority != nil {
+		sb.SetEgressEnforcer(broker)
+		sb.SetConnMonitor(ebpf.NewMonitor()) // per-run eBPF connect-log (best-effort)
+		egressLive = true
+		log.Info("worker: root-owned kernel egress broker enabled")
+	} else if cfg.IsProduction() {
+		if perr == nil {
+			perr = errors.New("egress grant authority is required")
+		}
+		log.Error("production worker requires a usable scoped-egress broker", "err", perr)
+		os.Exit(1)
+	} else if perr != nil {
+		log.Warn("worker has no usable scoped-egress broker – recon will remain network-isolated", "err", perr)
+	} else {
+		log.Warn("worker has no egress grant authority – recon will remain network-isolated")
+	}
+
+	logBroker := logstream.NewBroker(0)
+	reconPool := jobs.NewPool(cfg.ReconConcurrency, cfg.ReconQueueSize) // required by the service; the worker uses RunJob
+	reconService, err := reconuc.NewService(guard, sb, reconRunStore, evidenceService, repo, logBroker, reconPool, clock, ids,
+		recontools.Registry(), cfg.ReconTimeout, cfg.ReconMaxOutput, cfg.ReconAllowCapabilitySensitive)
+	if err != nil {
+		log.Error("recon service init failed", "err", err)
+		os.Exit(1)
+	}
+	if egressLive {
+		reconService.SetSandboxEnforcement(egresspolicy.Compile)
+	}
+	reconService.SetCapabilityRemediation(workerCapabilityRemediation)
+	reconService.SetRunLock(postgres.NewLeaseRunLock(pool, ids.NewID().String(), cfg.ReconTimeout+time.Minute))
+	// A delivery that lost its claim cannot write the run (#1559 section 2).
+	reconService.SetClaimFencing(postgres.NewTenantTransactionRunner(pool), queue)
+
+	var maintenanceTasks []func(context.Context)
+	if ownsControlWork {
+		// topology: exempt=aggregates tasks that carry their own markers where they are built
+		maintenanceTasks = append(maintenanceTasks, integrationMaintenanceTasks...)
+		if task := accuracyEvalTask(cfg, pool, clock, ids, log); task != nil {
+			// topology: id=loop:accuracy-eval
+			maintenanceTasks = append(maintenanceTasks, task)
+		}
+	}
+	handlers := map[string]worker.Handler{
+		reconuc.JobKind:   reconJobHandler{svc: reconService}, // Handle + OnDeadLetter (finalize the run)
+		scauc.ScanJobKind: scaJobHandler{svc: scaService},
+	}
+	if ownsControlWork {
+		handlers[integrationuc.JobKind] = integrationJobHandler{svc: integrationService}
+		handlers[comparisonuc.JobKind] = assessmentComparisonJobHandler{svc: assessmentComparisonService}
+		handlers[cycleuc.AssessmentClosureReportJobKind] = assessmentClosureReportJobHandler{svc: assessmentClosureReportService}
+	}
+	if ownershipWorker != nil {
+		var ownershipReader ports.ToolRunner = scaExecution.Sandbox
+		if scaExecution.Sandbox == nil {
+			ownershipReader = toolrunner.NewExecRunner(15*time.Second, 3_000_001)
+		}
+		if ownershipErr := scaService.SetOwnershipSource(ownershipcapture.New(ownershipReader), ownershipRepo); ownershipErr != nil {
+			log.Error("ownership capture init failed", "err", ownershipErr)
+			os.Exit(1)
+		}
+		if ownsControlWork {
+			handlers[ownershipuc.RouteJobKind] = ownershipWorker
+			// topology: id=loop:ownership-dispatcher
+			maintenanceTasks = append(maintenanceTasks, ownershipWorker.Run)
+			log.Info("durable finding ownership routing enabled", "mode", cfg.OwnershipMode, "profile", cfg.WorkerProfile)
+		}
+	}
+	if cfg.NotificationEnabled && ownsControlWork {
+		for kind, handler := range scheduleRuntime.handlers {
+			handlers[kind] = handler
+		}
+		// topology: exempt=aggregates tasks that carry their own markers where they are built
+		maintenanceTasks = append(maintenanceTasks, scheduleRuntime.maintenance...)
+	}
+	if ownsControlWork {
+		for kind, handler := range vulnerabilityHandlers {
+			handlers[kind] = handler
+		}
+		// topology: exempt=aggregates tasks that carry their own markers where they are built
+		maintenanceTasks = append(maintenanceTasks, vulnerabilityMaintenance...)
+		// topology: exempt=aggregates tasks that carry their own markers where they are built
+		maintenanceTasks = append(maintenanceTasks, telemetryRetention...)
+	}
+
 	// #823 durable DAST verification. A governed, approved probe used to execute on the API request
 	// thread; it now runs here as a lease job. The stack is the SAME the API's in-process path uses
 	// (runtime verifier + sandboxed runner + safety gate + approval consume + evidence seal), so the
@@ -1069,7 +1304,12 @@ func main() {
 	{
 		var dastProber dastrunuc.Prober
 		if egressLive {
-			dastJudgmentSvc, jerr := analysisuc.NewService(postgres.NewJudgmentRepository(pool), evidenceService, auditLog, clock, ids)
+			dastRecorder, ferr := newRecorderFindings(cfg, pool, postgres.NewFindingRepository(pool), repo, postgres.NewAssetRepository(pool), postgres.NewAttackPathStore(pool), auditLog, clock, ids)
+			if ferr != nil {
+				log.Error("DAST finding recorder init failed", "err", ferr)
+				os.Exit(1)
+			}
+			dastJudgmentSvc, jerr := newDASTJudgmentService(postgres.NewJudgmentRepository(pool), evidenceService, dastRecorder, auditLog, clock, ids)
 			if jerr != nil {
 				log.Error("DAST judgment service init failed", "err", jerr)
 				os.Exit(1)
@@ -1107,6 +1347,10 @@ func main() {
 				log.Error("DAST workflow init failed", "err", werr)
 				os.Exit(1)
 			}
+			if err := dastWorkflowSvc.SetTransactionRunner(postgres.NewTenantTransactionRunner(pool)); err != nil {
+				log.Error("DAST custody transaction init failed", "err", err)
+				os.Exit(1)
+			}
 			dastProber = dastWorkflowSvc
 			log.Info("DAST verification runs execute on this worker (dast_run handler)")
 		} else {
@@ -1117,6 +1361,8 @@ func main() {
 			log.Error("DAST durable run service init failed", "err", rserr)
 			os.Exit(1)
 		}
+		dastRunSvc.SetCustodyReader(evidenceService)
+		dastRunSvc.SetApprovalOwnershipReader(postgres.NewApprovalStore(pool))
 		handlers[dastrunuc.JobKind] = dastRunJobHandler{svc: dastRunSvc}
 	}
 	if cfg.CSPMEnabled {
@@ -1153,6 +1399,7 @@ func main() {
 		cloudSvc.SetEvidenceSealer(evidenceSealer)
 		cloudSvc.SetObservationStore(postgres.NewCloudObservationStore(pool))
 		cloudSvc.SetRunLock(postgres.NewLeaseRunLock(pool, ids.NewID().String(), cfg.ReconTimeout+time.Minute))
+		cloudSvc.SetClaimFencing(postgres.NewTenantTransactionRunner(pool), queue)
 		egressHosts := map[cloudposture.Provider][]string{}
 		for _, entry := range cfg.CSPMEgressHosts {
 			providerName, host, ok := strings.Cut(entry, "=")
@@ -1175,7 +1422,14 @@ func main() {
 			os.Exit(1)
 		}
 		cloudSvc.SetAttributor(attributor)
-		expectations, cerr := cspm.NewExpectationSource(repo, postgres.NewProjectAnalysisStore(pool), sourceartifact.New(cfg.ProjectSourceArtifactDir, cfg.ProjectSourceMaxFileBytes, cfg.ProjectSourceMaxFiles, cfg.ProjectSourceMaxBytes))
+		// Expectations read each analysis's source from the backend it records: the object store, or the
+		// local directory when this worker shares it with the API (a single-host install).
+		expectationSources, sourceErr := projectcompose.NewSourceStores(cfg, sourceObjects, true)
+		if sourceErr != nil {
+			log.Error("CSPM expectation source stores init failed", "err", sourceErr)
+			os.Exit(1)
+		}
+		expectations, cerr := cspm.NewExpectationSource(repo, postgres.NewProjectAnalysisStore(pool), sourcestore.New(expectationSources.Readers...))
 		if cerr != nil {
 			log.Error("CSPM expectation source init failed", "err", cerr)
 			os.Exit(1)
@@ -1207,13 +1461,21 @@ func main() {
 		decisionStore := postgres.NewAgentDecisionStore(pool)
 
 		agentReconPool := jobs.NewPool(cfg.AgentReconConcurrency, cfg.ReconQueueSize)
-		defer agentReconPool.Shutdown(context.Background()) // graceful drain on shutdown (symmetry with the API)
+		// The pool cancels its runs on shutdown. This deferred wait runs after the claim loops and gets
+		// what is left of the shutdown deadline, so a stuck run cannot hold the process past the stop
+		// timeout.
+		defer func() {
+			stopCtx, cancel := context.WithDeadline(context.Background(), shutdown.Deadline())
+			defer cancel()
+			agentReconPool.Shutdown(stopCtx)
+		}()
 		agentReconSvc, aerr := reconuc.NewService(guard, sb, reconRunStore, evidenceService, repo, logBroker, agentReconPool, clock, ids,
 			recontools.Registry(), cfg.ReconTimeout, cfg.ReconMaxOutput, cfg.ReconAllowCapabilitySensitive)
 		if aerr != nil {
 			log.Error("agent recon service init failed", "err", aerr)
 			os.Exit(1)
 		}
+		agentReconSvc.SetCapabilityRemediation(workerCapabilityRemediation)
 		if egressLive {
 			agentReconSvc.SetSandboxEnforcement(egresspolicy.Compile) // NO SetQueue / SetRunLock – in-process only
 		}
@@ -1223,22 +1485,10 @@ func main() {
 			log.Error("llm client init failed", "err", lerr) // never logs the key
 			os.Exit(1)
 		}
-		approvalSvc, perr := approval.NewService(approvalStore, auditLog, clock, agent.ApprovalMode(cfg.AgentApprovalMode), cfg.AgentApprovalTimeout)
+		approvalSvc, perr := newAgentApprovalService(cfg, pool, queue, agentSessionStore, auditLog, clock)
 		if perr != nil {
 			log.Error("approval service init failed", "err", perr)
 			os.Exit(1)
-		}
-		if vulnerabilityTransactions != nil {
-			// A human's approve or deny and its audit record commit together, so an operator is
-			// never told the decision failed while the agent acts on it.
-			approvalSvc.SetTransactionRunner(vulnerabilityTransactions)
-		}
-		if cfg.NotificationEnabled {
-			facts := postgres.NewNotificationLifecycleFactsReader(pool)
-			if err := approvalSvc.SetNotifications(postgres.NewTenantTransactionRunner(pool), postgres.NewNotificationOutbox(pool), facts, facts); err != nil {
-				log.Error("agent approval notification producers init failed", "err", err)
-				os.Exit(1)
-			}
 		}
 		agentGate, gerr := safety.NewGate(guard, approvalSvc, evidenceService)
 		if gerr != nil {
@@ -1249,7 +1499,7 @@ func main() {
 		for _, t := range recontools.Registry() {
 			reconToolList = append(reconToolList, t)
 		}
-		agentCatalog, cerr := agenttools.New(findingRepo, evidenceStore, reconToolList, auditLog, clock, ids)
+		agentCatalog, cerr := agenttools.New(shownFindings, evidenceStore, reconToolList, auditLog, clock, ids)
 		if cerr != nil {
 			log.Error("agent catalog init failed", "err", cerr)
 			os.Exit(1)
@@ -1321,23 +1571,12 @@ func main() {
 			log.Error("reconciler init failed", "err", rerr)
 			os.Exit(1)
 		}
-		approvalSvc.SetResumeEnqueuer(func(ctx context.Context, sid, aid shared.ID) error {
-			sess, err := agentSessionStore.GetSession(ctx, sid)
-			if err != nil {
-				return err
-			}
-			tenantCtx := shared.WithTenant(ctx, sess.TenantID)
-			p, err := orchestrator.ResumeJob(tenantCtx, sid, aid)
-			if err != nil {
-				return err
-			}
-			_, err = queue.Enqueue(tenantCtx, orchestrator.JobKind, p)
-			return err
-		})
-		maintenanceTasks = append(maintenanceTasks,
-			func(ctx context.Context) { reconciler.Run(ctx, 5*time.Minute) },
-			func(ctx context.Context) { approvalSvc.RunSweeper(ctx, cfg.ApprovalSweepInterval) },
-		)
+		if ownsControlWork {
+			// topology: id=loop:agent-session-reconciler
+			maintenanceTasks = append(maintenanceTasks, func(ctx context.Context) { reconciler.Run(ctx, 5*time.Minute) })
+			// topology: id=loop:approval-sweeper
+			maintenanceTasks = append(maintenanceTasks, func(ctx context.Context) { approvalSvc.RunSweeper(ctx, cfg.ApprovalSweepInterval) })
+		}
 		if cfg.AgentMaxDuration+time.Minute > visibility {
 			visibility = cfg.AgentMaxDuration + time.Minute
 		}
@@ -1346,121 +1585,71 @@ func main() {
 
 	// Deployment-global recovery work is leader-gated. Queue claim loops are deliberately
 	// not leader-gated: every worker must claim and execute durable jobs.
-	maintenanceTasks = append(maintenanceTasks,
-		func(ctx context.Context) {
-			staleFor := cfg.ScanTimeout + 5*time.Minute
-			t := time.NewTicker(5 * time.Minute)
-			defer t.Stop()
-			for {
-				if n, err := scaService.SweepStaleScans(ctx, staleFor); err != nil && ctx.Err() == nil {
-					log.Warn("sca stale-scan sweep failed", "err", err)
-				} else if n > 0 {
-					log.Info("sca stale-scan sweeper reclaimed stranded scans", "count", n)
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.C:
-				}
-			}
-		},
-		func(ctx context.Context) {
-			staleFor := cfg.ReconTimeout + 5*time.Minute
-			t := time.NewTicker(5 * time.Minute)
-			defer t.Stop()
-			for {
-				if n, err := reconService.SweepStaleRuns(ctx, staleFor); err != nil && ctx.Err() == nil {
-					log.Warn("recon stale-run sweep failed", "err", err)
-				} else if n > 0 {
-					log.Info("recon stale-run sweeper reclaimed stranded runs", "count", n)
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.C:
-				}
-			}
-		},
-	)
+	if ownsControlWork {
+		// topology: id=loop:sca-stale-scan-sweeper
+		maintenanceTasks = append(maintenanceTasks, staleSweepTask("sca stale-scan", cfg.ScanTimeout+5*time.Minute, scaService.SweepStaleScans, log))
+		// topology: id=loop:recon-stale-run-sweeper
+		maintenanceTasks = append(maintenanceTasks, staleSweepTask("recon stale-run", cfg.ReconTimeout+5*time.Minute, reconService.SweepStaleRuns, log))
+	}
 
-	// SIEM export runs on every replica. Leases, not leader election, decide
-	// which worker may commit a partition. Its counters share the worker
-	// /metrics listener instead of binding the address a second time.
-	if cfg.SIEMEnabled && cfg.MetricsEnabled && workerMetricsRegistry == nil {
-		workerMetricsRegistry = prometheus.NewRegistry()
-		mux := http.NewServeMux()
-		mux.Handle("GET /metrics", promhttp.HandlerFor(workerMetricsRegistry, promhttp.HandlerOpts{}))
-		listener, listenErr := net.Listen("tcp", cfg.MetricsAddr)
-		if listenErr != nil {
-			log.Error("worker metrics listener failed", "err", listenErr)
+	// The launch gate below tests the sandbox in a helper process. This worker's own runners can still lack
+	// limits, and then every tool they start is refused, so the kinds that need them are not claimed.
+	claimable := claimableHandlers(handlers, runnerUsable(cfg, scaSandbox), runnerUsable(cfg, sb), egressLive)
+	if len(claimable) < len(handlers) {
+		if ctx.Err() != nil {
+			log.Info("worker stopped while waiting for its sandbox limits; claimed nothing")
+			return
+		}
+		log.Error("worker sandbox has no resource limits; not claiming the work that needs it", "claimed", slices.Sorted(maps.Keys(claimable)), "composed", slices.Sorted(maps.Keys(handlers)), "tool_runner_err", sb.CgroupLimitsError())
+		// A claim loop without kinds would claim every kind, so a worker with nothing left stops as well.
+		if mode, modeErr := cfg.ResolveWorkerLaunchGate(); modeErr != nil || mode == config.LaunchGateEnforce || len(claimable) == 0 {
+			os.Exit(exitLaunchGateFailed)
+		}
+	}
+
+	// The launch gate (#1559 section 5, AC14) runs after composition and before any claim loop for both
+	// roles that reach this point, execution and all. Data-only roles returned above and never reach it.
+	gateErr := runLaunchGate(ctx, cfg, broker, launchReady, telemetry, log)
+	if ctx.Err() != nil {
+		// SIGTERM arrived while the gate ran; its checks failed because they were cancelled.
+		log.Info("worker stopped during its launch gate; claimed nothing")
+		return
+	}
+	if gateErr != nil {
+		log.Error("worker failed its launch gate; refusing to claim work", "err", gateErr)
+		os.Exit(exitLaunchGateFailed)
+	}
+
+	if cfg.WorkerProfile == config.WorkerProfileExecution {
+		// The execution role (#1559): only the kinds that run a tool, and no lease. SIEM export below is
+		// control work, so the role returns here with the handlers composed above; assertClaimSet
+		// refuses a handler outside the execution set or any singleton that was registered.
+		if err := assertClaimSet(cfg, handlers, maintenanceTasks); err != nil {
+			log.Error("execution worker claim set is wrong", "err", err)
 			os.Exit(1)
 		}
-		metricsServer := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-		go func() {
-			if serveErr := metricsServer.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) && ctx.Err() == nil {
-				log.Error("worker metrics listener stopped", "err", serveErr)
-				stop()
-			}
-		}()
-		defer func() {
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer shutdownCancel()
-			if shutdownErr := metricsServer.Shutdown(shutdownCtx); shutdownErr != nil {
-				log.Warn("worker metrics shutdown failed", "err", shutdownErr)
-			}
-		}()
-		log.Info("private worker metrics enabled", "addr", cfg.MetricsAddr)
-	}
-	if cfg.SIEMEnabled {
-		go func() {
-			repository := postgres.NewSIEMRepository(pool)
-			schema, schemaErr := ocsf.New()
-			if schemaErr != nil {
-				log.Error("siem schema init failed", "err", schemaErr)
-				return
-			}
-			service, serviceErr := siemuc.NewService(repository, repository, repository, siemseal.Vault{Cipher: vaultCipher}, map[siem.Provider]ports.SIEMDriver{
-				siem.ProviderSplunk:            splunk.New(5*time.Second, true),
-				siem.ProviderElasticsearch:     elastic.New(5 * time.Second),
-				siem.ProviderMicrosoftSentinel: sentinel.New(5 * time.Second),
-				siem.ProviderSyslogTLS:         syslogtls.New(5 * time.Second),
-			}, auditLog, clock, ids, schema)
-			if serviceErr != nil {
-				log.Error("siem worker init failed", "err", serviceErr)
-				return
-			}
-			if err := service.SetPublicBase(cfg.SIEMPublicBaseURL); err != nil {
-				log.Error("siem public base URL is invalid", "err", err)
-				return
-			}
-			if cfg.MetricsEnabled {
-				service.SetMetrics(observability.NewSIEMMetrics(workerMetricsRegistry))
-			}
-			workerID := "siem-" + ids.NewID().String()
-			ticker := time.NewTicker(15 * time.Second)
-			defer ticker.Stop()
-			for {
-				stats, tickErr := service.Tick(ctx, workerID, siemuc.TickBudget{MaxPartitions: 8, Deadline: clock.Now().Add(5 * time.Second)})
-				if tickErr != nil && ctx.Err() == nil {
-					log.Warn("siem tick failed", "err", tickErr)
-				} else if stats.Sent > 0 || stats.Blocked > 0 {
-					log.Info("siem tick", "sent", stats.Sent, "blocked", stats.Blocked)
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
+		runWorkerRuntime(shutdown, cfg, queue, claimable, maintenanceTasks, ownsSingletons(cfg), leaderStore, auditLog, clock, ids, visibility, telemetry, log)
+		return
 	}
 
-	runWorkerRuntime(ctx, cfg, queue, handlers, maintenanceTasks, leaderStore, auditLog, clock, ids, visibility, log)
+	if siemErr := startSIEMExport(ctx, cfg, pool, vaultCipher, auditLog, clock, ids, telemetry.registry, log); siemErr != nil {
+		log.Error("siem export init failed", "err", siemErr)
+		os.Exit(1)
+	}
+
+	if err := assertClaimSet(cfg, handlers, maintenanceTasks); err != nil {
+		log.Error("worker claim set is wrong", "err", err)
+		os.Exit(1)
+	}
+	runWorkerRuntime(shutdown, cfg, queue, claimable, maintenanceTasks, ownsSingletons(cfg), leaderStore, auditLog, clock, ids, visibility, telemetry, log)
 }
 
 // configureWorkerJudgmentScanners is the worker's production configuration gate.
 // The binding benchmark calls this same function with an in-memory judgment store.
 func configureWorkerJudgmentScanners(scaService *scauc.Service, cfg config.Config, sb *sandbox.Runner, newJudgmentService func() (*analysisuc.Service, error), auditLog ports.AuditLogger, clock ports.Clock, log *slog.Logger) error {
+	// Record what was selected before deciding what can be built, so a selection the worker cannot satisfy
+	// reaches the engine outcome as unavailable rather than disappearing into not_selected.
+	scacompose.RecordSemanticSelection(scaService, cfg)
 	if !(cfg.PythonTaintEnabled || cfg.JsTaintEnabled || cfg.JavaTaintEnabled || cfg.JVMReachabilityEnabled || cfg.GoBinaryReachabilityEnabled) || !cfg.JudgmentsEnabled {
 		return nil
 	}
@@ -1498,77 +1687,121 @@ func installGoBinaryReachability(scaService *scauc.Service, judgmentSvc *analysi
 }
 
 func runWorkerRuntime(
-	ctx context.Context,
+	shutdown *processStop,
 	cfg config.Config,
 	queue ports.JobQueue,
 	handlers map[string]worker.Handler,
 	maintenanceTasks []func(context.Context),
+	campaign bool,
 	leaderStore ports.LeaderStore,
 	auditLog ports.AuditLogger,
 	clock ports.Clock,
 	ids ports.IDGenerator,
 	visibility time.Duration,
+	telemetry workerTelemetry,
 	log *slog.Logger,
 ) {
-	if cfg.LeaderElectionEnabled {
+	if !campaign && len(maintenanceTasks) > 0 {
+		// A role that owns no singleton must not have composed any; this is the runtime twin of
+		// assertClaimSet, so a maintenance task registered on the wrong tier fails closed here too.
+		log.Error("worker role owns no singleton but was given maintenance tasks", "profile", cfg.WorkerProfile, "tasks", len(maintenanceTasks))
+		os.Exit(1)
+	}
+	ctx := shutdown.Context()
+	// singletonsStopped closes once the supervised singleton group has stopped on shutdown.
+	var singletonsStopped <-chan struct{}
+	if cfg.LeaderElectionEnabled && campaign {
 		resource := workerMaintenanceResource(cfg)
+		// Validate everything before campaigning: exiting after the elector won would hold the lease for
+		// a term without anyone running the singletons.
+		if err := cfg.ValidateLeaderStopBound(); err != nil {
+			log.Error("worker singleton stop bound invalid", "err", err)
+			os.Exit(1)
+		}
 		elector, err := leaderuc.NewElector(leaderStore, auditLog, clock, resource, ids.NewID().String(), cfg.LeaderTerm, cfg.LeaderRenew)
 		if err != nil {
 			log.Error("worker leader election configuration invalid", "err", err)
 			os.Exit(1)
 		}
-		go elector.Run(ctx)
-		go func() {
-			var maintenanceCancel context.CancelFunc
-			wasLeader := false
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
-			defer func() {
-				if maintenanceCancel != nil {
-					maintenanceCancel()
-				}
-			}()
-			for {
-				leader := elector.IsLeader()
-				if leader && !wasLeader {
-					maintenanceCtx, cancel := context.WithCancel(ctx)
-					maintenanceCancel = cancel
-					for _, task := range maintenanceTasks {
-						go task(maintenanceCtx)
-					}
-				}
-				if !leader && wasLeader && maintenanceCancel != nil {
-					maintenanceCancel()
-					maintenanceCancel = nil
-				}
-				wasLeader = leader
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
-		log.Info("worker maintenance leader election ENABLED", "resource", resource, "term", cfg.LeaderTerm, "renew", cfg.LeaderRenew)
-	} else {
-		for _, task := range maintenanceTasks {
-			go task(ctx)
+		tasks := make([]leaderuc.Task, 0, len(maintenanceTasks))
+		for index, task := range maintenanceTasks {
+			tasks = append(tasks, leaderuc.Task{Name: fmt.Sprintf("maintenance-%d", index+1), Run: task})
 		}
+		supervisor, err := leaderuc.NewSupervisor(elector, tasks, cfg.LeaderStopBound, config.LeaderPoll, func(err error) {
+			// The group may still be mutating; the next leader must not run beside it.
+			log.Error("worker singleton group did not stop; exiting", "err", err)
+			os.Exit(1)
+		}, log)
+		if err != nil {
+			log.Error("worker singleton supervisor configuration invalid", "err", err)
+			os.Exit(1)
+		}
+		supervisor.SetObserver(telemetry.singletonObserver())
+		singletonsStopped = superviseSingletons(ctx, elector, supervisor, cfg.LeaderSafetyMargin(), otherOwnerGate(cfg, leaderStore, clock, log))
+		log.Info("worker maintenance leader election ENABLED", "resource", resource, "term", cfg.LeaderTerm, "renew", cfg.LeaderRenew, "stop_bound", cfg.LeaderStopBound)
+	} else if len(maintenanceTasks) > 0 {
+		// Without election every replica runs the tasks; it still runs them only while the other owner's
+		// lease is free, as a campaigning worker does, so a legacy rollback without election cannot overlap a
+		// control leader either.
+		gate := otherOwnerGate(cfg, leaderStore, clock, log)
+		if gate != nil {
+			stopBound := cfg.LeaderStopBound
+			if stopBound <= 0 {
+				stopBound = 5 * time.Second
+			}
+			// A task still running after the bound would run beside the other owner, as a supervised group
+			// that outlives its bound would.
+			if err := gate.SetStopBound(stopBound, func() {
+				log.Error("worker singleton tasks did not stop after the other owner took over; exiting", "bound", stopBound)
+				os.Exit(1)
+			}); err != nil {
+				log.Error("worker owner gate configuration invalid", "err", err)
+				os.Exit(1)
+			}
+		}
+		// topology: exempt=owner gate for the unelected singleton tasks; it launches them and runs none itself
+		go runAsOwner(ctx, gate, func(owned context.Context) {
+			runUnelectedSingletons(owned, ctx, maintenanceTasks)
+		})
 	}
 
-	var loops sync.WaitGroup
-	for index := 0; index < cfg.WorkerConcurrency; index++ {
-		loops.Add(1)
-		go func(loop int) {
-			defer loops.Done()
-			claimWorker := worker.New(queue, handlers, worker.Config{Visibility: visibility, MaxAttempts: 3}, log.With("loop", loop+1))
-			if err := claimWorker.Run(ctx); err != nil && ctx.Err() == nil {
-				log.Error("worker claim loop exited with error", "loop", loop+1, "err", err)
-			}
-		}(index)
+	// The shutdown context is the stop-claim context: SIGTERM stops claims at once, and each in-flight
+	// run drains for up to SYNAPSE_WORKER_DRAIN_TIMEOUT before it is cancelled (#1559 section 5).
+	if len(handlers) == 0 {
+		// A claim without kinds takes every kind.
+		log.Warn("worker has no claimable kinds; claiming nothing")
+		<-ctx.Done()
+		return
 	}
-	loops.Wait()
+	loopConfig := workerLoopConfig(cfg, visibility)
+	// One observer for every claim loop: its series are resolved once for this role's handler set.
+	loopConfig.Observer = telemetry.claimObserver(handlers)
+	telemetry.setReady()
+	stopped := runClaimLoops(shutdown, cfg.WorkerConcurrency, func(ctx context.Context, loop int) error {
+		return worker.New(queue, handlers, loopConfig, log.With("loop", loop+1)).Run(ctx)
+	}, log)
+	if !stopped {
+		log.Error("claim loops did not stop before the shutdown deadline; exiting")
+		os.Exit(1)
+	}
+	if singletonsStopped != nil && !waitUntil(singletonsStopped, shutdown.Deadline()) {
+		log.Error("singleton group did not stop before the shutdown deadline; exiting")
+		os.Exit(1)
+	}
 	log.Info("synapse-worker stopped", "loops", cfg.WorkerConcurrency)
+}
+
+// workerLoopConfig builds one claim loop's configuration. The drain and cleanup bounds come from
+// SYNAPSE_WORKER_DRAIN_TIMEOUT and SYNAPSE_WORKER_CLEANUP_TIMEOUT. StopTimeout is the process's
+// shutdown budget, so a draining claim's lease ends when the process does.
+func workerLoopConfig(cfg config.Config, visibility time.Duration) worker.Config {
+	return worker.Config{
+		Visibility:     visibility,
+		MaxAttempts:    3,
+		DrainTimeout:   cfg.WorkerDrainTimeout,
+		CleanupTimeout: cfg.WorkerCleanupTimeout,
+		StopTimeout:    config.WorkerStopTimeout - config.WorkerStopMargin,
+	}
 }
 
 // scaSLAAssessorWiring keeps the composition boundary narrow: SCA only needs the
@@ -1779,4 +2012,164 @@ func newNotificationRepository(pool *pgxpool.Pool) *postgres.NotificationReposit
 	repo := postgres.NewNotificationRepository(pool)
 	repo.SetEventProjector(notificationuc.NewEventBuilders())
 	return repo
+}
+
+// superviseSingletons runs the elector and the supervisor for one maintenance lease and returns a channel
+// that closes once the group has stopped and the lease is resigned. The group stops the safety margin
+// before the lease, as last renewed, can lapse. The elector runs on its own context and is cancelled only
+// after the supervisor has returned: it resigns on cancel, and a lease resigned while a slow task is still
+// stopping would let the next leader run beside it.
+//
+// gate, when set, holds both back while another singleton owner's lease is held (see otherOwnerGate). The
+// elector campaigns only once the gate opens. When the gate closes, the supervisor stops the group within
+// its stop bound, the elector then resigns, and both wait for the gate to open again, so the two owners
+// do not keep running side by side.
+func superviseSingletons(ctx context.Context, elector *leaderuc.Elector, supervisor *leaderuc.Supervisor, margin time.Duration, gate *leaderuc.LeaseGate) <-chan struct{} {
+	elector.SetSafetyMargin(margin)
+	stopped := make(chan struct{})
+	// topology: exempt=singleton supervisor; starts and stops the group the leader owns
+	go func() {
+		defer close(stopped)
+		runAsOwner(ctx, gate, func(ctx context.Context) {
+			electorCtx, stopElector := context.WithCancel(context.WithoutCancel(ctx))
+			electorStopped := make(chan struct{})
+			// topology: exempt=leader elector; the lease, not an owner
+			go func() {
+				defer close(electorStopped)
+				elector.Run(electorCtx)
+			}()
+			supervisor.Run(ctx)
+			stopElector()
+			<-electorStopped // the lease is resigned only now
+		})
+	}()
+	return stopped
+}
+
+// runAsOwner runs run while gate is open, as leaderuc.LeaseGate.Hold does, with the gate's checks running
+// beside it until run is done for good. Without a gate it runs run once.
+func runAsOwner(ctx context.Context, gate *leaderuc.LeaseGate, run func(context.Context)) {
+	if gate == nil {
+		run(ctx)
+		return
+	}
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	// topology: exempt=reads the other owner's leases for the gate; it runs no work itself
+	go gate.Run(watchCtx)
+	gate.Hold(ctx, run)
+}
+
+// runUnelectedSingletons starts every task on ctx and returns once ctx ends. When ctx ends because the
+// owner gate closed while the process keeps running, it returns only after every task has, so the gate
+// neither restarts them beside their previous copies nor lets them run past its stop bound (the gate exits
+// the process then). On shutdown it does not wait, as before.
+func runUnelectedSingletons(ctx, shutdown context.Context, singletons []func(context.Context)) {
+	var wait sync.WaitGroup
+	for _, task := range singletons {
+		wait.Add(1)
+		// topology: exempt=launches the singleton tasks the leader owns; each task carries its own marker
+		go func() {
+			defer wait.Done()
+			task(ctx)
+		}()
+	}
+	<-ctx.Done()
+	if shutdown.Err() != nil {
+		return
+	}
+	wait.Wait()
+}
+
+// legacyOwnerLeases are the leases of every owner the control owner replaces: the API's elector, the
+// worker profiles that ran the same singletons, and the control worker's own lease under the legacy owner.
+func legacyOwnerLeases(cfg config.Config) []string {
+	legacy := cfg
+	legacy.SingletonOwner = config.SingletonOwnerLegacy
+	return []string{
+		cfg.LeaderResource,
+		cfg.LeaderResource + "-worker-maintenance",
+		cfg.LeaderResource + "-worker-integrations-maintenance",
+		cfg.LeaderResource + "-worker-lifecycle-maintenance",
+		notificationMaintenanceResource(cfg),
+		legacy.ControlMaintenanceResource(),
+	}
+}
+
+// otherOwnerGate returns the gate that keeps a worker's singletons exclusive of the other singleton
+// owner's for as long as they run (#1559 section 4: verify old tasks and leases have ended before enabling
+// the new owner). A control worker under SYNAPSE_SINGLETON_OWNER=control watches every legacy owner's
+// lease. A worker under the legacy owner watches the control owner's lease, so a rollback from control to
+// legacy is safe in either rollout order too. The gate opens after two consecutive checks one lease term
+// apart find the leases free, which a standby's takeover gap of one renew interval cannot satisfy, and
+// closes when one is held again. Any other worker, or a store without a lease reader, gets nil and runs
+// without a gate.
+func otherOwnerGate(cfg config.Config, store ports.LeaderStore, clock ports.Clock, log *slog.Logger) *leaderuc.LeaseGate {
+	reader, ok := store.(ports.LeaderLeaseReader)
+	if !ok {
+		return nil
+	}
+	var (
+		leases           []string
+		waiting, yielded func(held []string)
+	)
+	switch {
+	case cfg.SingletonOwner == config.SingletonOwnerControl && cfg.WorkerProfile == config.WorkerProfileControl:
+		leases = legacyOwnerLeases(cfg)
+		waiting = func(held []string) {
+			log.Warn("waiting for legacy singleton owners to stop before campaigning", "held", held)
+		}
+		yielded = func(held []string) {
+			log.Error("a legacy singleton owner took its lease; stopping the worker singletons until it stops", "held", held)
+		}
+	case cfg.SingletonOwner == config.SingletonOwnerLegacy:
+		leases = []string{cfg.ControlOwnerResource()}
+		waiting = func(held []string) {
+			log.Warn("waiting for the control singleton owner to stop before campaigning", "held", held)
+		}
+		yielded = func(held []string) {
+			log.Error("the control singleton owner took its lease; stopping the worker singletons until it stops", "held", held)
+		}
+	default:
+		return nil
+	}
+	gate, err := leaderuc.NewLeaseGate(reader, clock, leases, cfg.OwnerWaitInterval(), waiting, yielded)
+	if err != nil {
+		// The leases are fixed names and the interval is positive, so this does not fail; a worker without
+		// its gate must not run its singletons.
+		log.Error("worker owner gate configuration invalid", "err", err)
+		os.Exit(1)
+	}
+	return gate
+}
+
+// setupDatabase is one attempt at the worker's database startup: migrations when auto-migrate is on,
+// the pool, the migration check when it is off, and the RLS role check. It closes the pool on failure.
+func setupDatabase(ctx context.Context, cfg config.Config, log *slog.Logger) (*pgxpool.Pool, error) {
+	if cfg.DBAutoMigrate {
+		migrationStarted := time.Now()
+		if err := postgres.MigrateLocked(ctx, cfg.MigrationDSN()); err != nil {
+			return nil, fmt.Errorf("db migrate: %w", err)
+		}
+		log.Info("db migrations complete", "duration", time.Since(migrationStarted))
+	}
+	pool, err := postgres.ConnectPool(ctx, cfg.DBDSN, postgres.PoolConfig{
+		MaxConns: int32(cfg.DBMaxConns), MinConns: int32(cfg.DBMinConns),
+		MaxConnLifetime: cfg.DBMaxConnLifetime, MaxConnIdleTime: cfg.DBMaxConnIdleTime,
+		SIEMCaptureEnabled: &cfg.SIEMEnabled,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("db connect: %w", withoutDSN(err))
+	}
+	if !cfg.DBAutoMigrate {
+		if err := postgres.CheckMigrationsReady(ctx, pool); err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("database migrations are not current: %w", err)
+		}
+	}
+	if err := postgres.CheckRLSRuntimeRole(ctx, pool); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("the worker DB role cannot enforce row level security: %w", err)
+	}
+	return pool, nil
 }

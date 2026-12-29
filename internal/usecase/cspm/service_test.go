@@ -2,8 +2,10 @@ package cspm_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/KKloudTarus/synapse-ce/internal/domain/shared"
 	"github.com/KKloudTarus/synapse-ce/internal/infrastructure/persistence/memory"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/assetuc"
+	attackpathuc "github.com/KKloudTarus/synapse-ce/internal/usecase/attackpath"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/cspm"
 	"github.com/KKloudTarus/synapse-ce/internal/usecase/ports"
 )
@@ -71,7 +74,7 @@ func (a *attributorStub) Record(_ context.Context, _ shared.ID, assetID, _, _ sh
 	a.assets[assetID] = append(a.assets[assetID], findingIDs...)
 	return nil
 }
-func (a *attributorStub) RecordTargets(_ context.Context, _ shared.ID, assetID, _, _ shared.ID, _ asset.EdgeConfidence, targets []attackpath.FindingTarget) error {
+func (a *attributorStub) RecordTargets(_ context.Context, _ shared.ID, assetID, _, _ shared.ID, _ asset.EdgeConfidence, targets []attackpath.FindingTarget, _ ...shared.ID) error {
 	for _, target := range targets {
 		a.assets[assetID] = append(a.assets[assetID], target.ID)
 	}
@@ -252,11 +255,23 @@ func TestDurableSubmitAndRunJob(t *testing.T) {
 	if err != nil || job == nil {
 		t.Fatalf("job=%#v err=%v", job, err)
 	}
+	var altered ports.CloudRunJob
+	if err := json.Unmarshal(job.Payload, &altered); err != nil {
+		t.Fatal(err)
+	}
+	altered.Scopes[0].CredentialRef = "substituted"
+	bad, err := json.Marshal(altered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RunJob(ctx, bad); !errors.Is(err, shared.ErrForbidden) {
+		t.Fatalf("tampered credential accepted: %v", err)
+	}
 	if err := svc.RunJob(ctx, job.Payload); err != nil {
 		t.Fatal(err)
 	}
-	if observedScope.EgressExecutionKind != "cspm" || observedScope.EgressExecutionID != run.ID.String() {
-		t.Fatalf("execution identity = %q/%q, want cspm/%s", observedScope.EgressExecutionKind, observedScope.EgressExecutionID, run.ID.String())
+	if observedScope.EgressExecutionKind != "cspm" || observedScope.EgressExecutionID != ports.CSPMExecutionID(run.ID, 0) {
+		t.Fatalf("execution identity = %q/%q, want cspm/%s", observedScope.EgressExecutionKind, observedScope.EgressExecutionID, ports.CSPMExecutionID(run.ID, 0))
 	}
 	finished, err := svc.GetRun(ctx, "tenant", run.ID)
 	if err != nil || finished.Status != cloudposture.RunSucceeded || finished.FinishedAt == nil {
@@ -324,7 +339,7 @@ func (a *gatedAttributor) Record(ctx context.Context, engagementID shared.ID, as
 	return a.RecordTargets(ctx, engagementID, assetID, producer, provenance, confidence, targets)
 }
 
-func (a *gatedAttributor) RecordTargets(ctx context.Context, engagementID shared.ID, assetID, _, _ shared.ID, _ asset.EdgeConfidence, targets []attackpath.FindingTarget) error {
+func (a *gatedAttributor) RecordTargets(ctx context.Context, engagementID shared.ID, assetID, _, _ shared.ID, _ asset.EdgeConfidence, targets []attackpath.FindingTarget, _ ...shared.ID) error {
 	if err := a.ValidateAsset(ctx, engagementID, assetID); err != nil {
 		return err
 	}
@@ -388,5 +403,260 @@ func TestRunReconcilesObservationsBeforeAttributing(t *testing.T) {
 	}
 	if len(attributor.attributed) == 0 {
 		t.Fatal("no findings were attributed to any asset")
+	}
+}
+
+type cancellingExecutor struct {
+	runs   *memory.CloudRunStore
+	now    time.Time
+	t      *testing.T
+	cancel context.CancelFunc
+}
+
+func (e cancellingExecutor) EnumerateCloud(ctx context.Context, scope ports.CloudScope) (cloudposture.Inventory, []cloudposture.CoverageIssue, error) {
+	defer e.cancel()
+	runID, _, err := ports.ParseCSPMExecutionID(scope.EgressExecutionID)
+	if err != nil {
+		return cloudposture.Inventory{}, nil, err
+	}
+	run, err := e.runs.GetCloudRun(ctx, "tenant", runID)
+	if err != nil {
+		return cloudposture.Inventory{}, nil, err
+	}
+	run.Status, run.FinishedAt = cloudposture.RunCancelled, &e.now
+	if err := e.runs.SaveCloudRun(ctx, run); err != nil {
+		return cloudposture.Inventory{}, nil, err
+	}
+	err = scope.Authorize(ctx, ports.CloudOperation{Provider: scope.Provider, ScopeKey: scope.ScopeKey, Name: "ListBuckets"})
+	if !errors.Is(err, shared.ErrForbidden) {
+		e.t.Errorf("cancelled run operation denial = %v, want forbidden", err)
+	}
+	return cloudposture.Inventory{}, nil, err
+}
+
+type cleanupReadRunStore struct {
+	*memory.CloudRunStore
+	parent   context.Context
+	t        *testing.T
+	observed bool
+}
+
+func (s *cleanupReadRunStore) GetCloudRun(ctx context.Context, tenant, id shared.ID) (cloudposture.Run, error) {
+	if s.parent.Err() != nil {
+		s.observed = true
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 5*time.Second || ctx.Err() != nil {
+			s.t.Errorf("cleanup read needs a live bounded context after caller cancellation: deadline=%v, bounded=%v, err=%v", deadline, ok, ctx.Err())
+		}
+	}
+	return s.CloudRunStore.GetCloudRun(ctx, tenant, id)
+}
+
+func TestDurableRunDeniesOperationAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(shared.WithTenant(context.Background(), "tenant"))
+	defer cancel()
+	now := time.Unix(1, 0)
+	audit := &auditStub{}
+	assets, _ := assetuc.NewService(memory.NewAssetStore(), audit, clockStub{now}, &idsStub{})
+	engagements := memory.NewEngagementRepository()
+	eng, _ := engagement.New("eng", "tenant", "cloud", "client", now)
+	eng.Status = engagement.StatusActive
+	eng.Scope = engagement.Scope{InScope: []engagement.Target{{Kind: engagement.TargetCloudAccount, Value: "organization/o-1"}}}
+	_ = engagements.Create(ctx, eng)
+	svc, _ := cspm.NewService(map[cloudposture.Provider]ports.CloudConnector{cloudposture.ProviderAWS: connectorStub{}}, assets, memory.NewFindingRepository(), engagements, audit, clockStub{now})
+	runs := &cleanupReadRunStore{CloudRunStore: memory.NewCloudRunStore(), parent: ctx, t: t}
+	ids := &idsStub{}
+	queue := memory.NewJobQueue(ids, func() time.Time { return now })
+	if err := svc.SetDurableExecution(runs, queue, ids); err != nil {
+		t.Fatal(err)
+	}
+	svc.SetRunLock(memory.NewRunLock())
+	svc.SetEvidenceSealer(evidenceStub{})
+	svc.SetSandboxExecutor(cancellingExecutor{runs: runs.CloudRunStore, now: now, t: t, cancel: cancel})
+	run, err := svc.Submit(ctx, cspm.RunInput{TenantID: "tenant", EngagementID: "eng", Actor: "operator", Scopes: []ports.CloudScope{{EngagementID: "eng", Provider: cloudposture.ProviderAWS, Root: "organization/o-1", CredentialRef: "aws"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := queue.Claim(ctx, time.Minute, cspm.JobKind)
+	if err != nil || job == nil {
+		t.Fatalf("job=%v err=%v", job, err)
+	}
+	if err := svc.RunJob(ctx, job.Payload); err != nil {
+		t.Fatal(err)
+	}
+	if !runs.observed {
+		t.Fatal("cleanup did not reload the run after caller cancellation")
+	}
+	got, err := runs.CloudRunStore.GetCloudRun(context.Background(), "tenant", run.ID)
+	if err != nil || got.Status != cloudposture.RunCancelled {
+		t.Fatalf("run=%+v err=%v", got, err)
+	}
+}
+
+// fencedCSPM builds a durable CSPM service with claim fencing over the memory queue, and submits one run.
+func fencedCSPM(t *testing.T) (*cspm.Service, *memory.JobQueue, cloudposture.Run, *ports.QueuedJob) {
+	t.Helper()
+	ctx := shared.WithTenant(context.Background(), "tenant")
+	now := time.Now()
+	audit := &auditStub{}
+	assets, _ := assetuc.NewService(memory.NewAssetStore(), audit, clockStub{now}, &idsStub{})
+	engagements := memory.NewEngagementRepository()
+	eng, _ := engagement.New("eng", "tenant", "cloud", "client", now)
+	eng.Status = engagement.StatusActive
+	eng.Scope = engagement.Scope{InScope: []engagement.Target{{Kind: engagement.TargetCloudAccount, Value: "organization/o-1"}}}
+	_ = engagements.Create(ctx, eng)
+	inventory := cloudposture.Inventory{Provider: cloudposture.ProviderAWS, Complete: true, Resources: []cloudposture.Resource{{Provider: cloudposture.ProviderAWS, ID: "account", Kind: asset.KindCloudAccount}}}
+	svc, _ := cspm.NewService(map[cloudposture.Provider]ports.CloudConnector{cloudposture.ProviderAWS: connectorStub{inventory: inventory}}, assets, memory.NewFindingRepository(), engagements, audit, clockStub{now})
+	svc.SetEvidenceSealer(evidenceStub{})
+	svc.SetSandboxExecutor(executorStub{connector: connectorStub{inventory: inventory}})
+	ids := &idsStub{}
+	queue := memory.NewJobQueue(ids, nil)
+	if err := svc.SetDurableExecution(memory.NewCloudRunStore(), queue, ids); err != nil {
+		t.Fatal(err)
+	}
+	svc.SetRunLock(memory.NewRunLock())
+	svc.SetClaimFencing(memory.NewTenantTransactionRunner(), queue)
+	run, err := svc.Submit(ctx, cspm.RunInput{TenantID: "tenant", EngagementID: "eng", Actor: "operator", Scopes: []ports.CloudScope{{EngagementID: "eng", Provider: cloudposture.ProviderAWS, Root: "organization/o-1", CredentialRef: "aws"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := queue.Claim(ctx, time.Minute, cspm.JobKind)
+	if err != nil || job == nil {
+		t.Fatalf("job=%#v err=%v", job, err)
+	}
+	return svc, queue, run, job
+}
+
+// TestCSPMRunUnderAClaimCommitsWithTheAck (#1559 section 2): the terminal run commits with the queue
+// acknowledgement and the worker is told the job is complete.
+func TestCSPMRunUnderAClaimCommitsWithTheAck(t *testing.T) {
+	svc, queue, run, job := fencedCSPM(t)
+	ctx, claim := ports.WithQueueClaim(shared.WithTenant(context.Background(), "tenant"), job.ID, job.Fence)
+	if err := svc.RunJob(ctx, job.Payload); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := svc.GetRun(ctx, "tenant", run.ID)
+	if err != nil || finished.Status != cloudposture.RunSucceeded || !claim.Completed() {
+		t.Fatalf("finished=%#v err=%v completed=%t", finished, err, claim.Completed())
+	}
+	if err := queue.Complete(ctx, job.ID, job.Fence); !errors.Is(err, ports.ErrStaleLease) {
+		t.Fatalf("the job must already be done: %v", err)
+	}
+}
+
+// TestCSPMRunWithALostClaimWritesNothing: a delivery whose claim moved to a newer fence cannot mark the
+// run running or finalize it, and reports the lost claim so the worker abandons the job.
+func TestCSPMRunWithALostClaimWritesNothing(t *testing.T) {
+	svc, _, run, job := fencedCSPM(t)
+	ctx, claim := ports.WithQueueClaim(shared.WithTenant(context.Background(), "tenant"), job.ID, job.Fence+1)
+	if err := svc.RunJob(ctx, job.Payload); !errors.Is(err, ports.ErrStaleLease) {
+		t.Fatalf("RunJob = %v, want ErrStaleLease", err)
+	}
+	current, err := svc.GetRun(ctx, "tenant", run.ID)
+	if err != nil || current.Status != cloudposture.RunQueued || claim.Completed() {
+		t.Fatalf("a lost claim wrote the run: %#v err=%v completed=%t", current, err, claim.Completed())
+	}
+}
+
+type heldCloudLock struct{}
+
+func (heldCloudLock) TryLock(context.Context, string) (func(), bool, error) {
+	return func() {}, false, nil
+}
+
+// TestCSPMRunHeldByAnotherDeliveryIsReleased: a delivery that cannot take the run lock releases the job.
+func TestCSPMRunHeldByAnotherDeliveryIsReleased(t *testing.T) {
+	svc, _, _, job := fencedCSPM(t)
+	svc.SetRunLock(heldCloudLock{})
+	if err := svc.RunJob(shared.WithTenant(context.Background(), "tenant"), job.Payload); !errors.Is(err, ports.ErrRetryable) {
+		t.Fatalf("RunJob = %v, want ErrRetryable", err)
+	}
+}
+
+// linksAfterRuns runs the same bucket through the given observations and returns the findings that are
+// still linked to it. Finding IDs do not depend on the run, so results can be compared across calls.
+func linksAfterRuns(t *testing.T, expectations []cloudposture.Expectation, runs ...cloudposture.Resource) []shared.ID {
+	t.Helper()
+	ctx, now := context.Background(), time.Unix(1, 0)
+	store, bindings := memory.NewAssetStore(), memory.NewAttackPathStore()
+	assets, err := assetuc.NewService(store, &auditStub{}, clockStub{now}, &idsStub{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	engagements := memory.NewEngagementRepository()
+	eng, _ := engagement.New("eng", "tenant", "cloud", "client", now)
+	eng.Status = engagement.StatusActive
+	eng.Scope = engagement.Scope{InScope: []engagement.Target{{Kind: engagement.TargetCloudAccount, Value: "organization/o-1"}}}
+	if err := engagements.Create(ctx, eng); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := cspm.NewService(map[cloudposture.Provider]ports.CloudConnector{cloudposture.ProviderAWS: connectorStub{}}, assets, memory.NewFindingRepository(), engagements, &auditStub{}, clockStub{now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder, err := attackpathuc.NewRecorder(store, bindings, engagements)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.SetAttributor(recorder)
+	svc.SetEvidenceSealer(evidenceStub{})
+	for _, bucket := range runs {
+		bucket.Provider, bucket.ID, bucket.Name, bucket.Kind = cloudposture.ProviderAWS, "bucket", "logs", asset.KindStorage
+		svc.SetSandboxExecutor(executorStub{connector: connectorStub{inventory: cloudposture.Inventory{Provider: cloudposture.ProviderAWS, Resources: []cloudposture.Resource{bucket}}}})
+		if _, err := svc.Run(ctx, cspm.RunInput{TenantID: "tenant", EngagementID: "eng", Actor: "operator", Expectations: expectations, Scopes: []ports.CloudScope{{EngagementID: "eng", Provider: cloudposture.ProviderAWS, Root: "organization/o-1", CredentialRef: "aws-prod"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	links, err := bindings.ListBindings(ctx, "tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []shared.ID
+	for _, link := range links {
+		ids = append(ids, link.FindingID)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func TestPartialRunKeepsLinksOfUnreadValues(t *testing.T) {
+	const (
+		yes     = cloudposture.StateEnabled
+		no      = cloudposture.StateDisabled
+		unknown = cloudposture.StateUnknown
+	)
+	bucket := func(public, encrypted cloudposture.State) cloudposture.Resource {
+		return cloudposture.Resource{Public: public, Encrypted: encrypted}
+	}
+	publicOnly, unencryptedOnly := linksAfterRuns(t, nil, bucket(yes, yes)), linksAfterRuns(t, nil, bucket(no, no))
+	if len(publicOnly) != 1 || len(unencryptedOnly) != 1 || publicOnly[0] == unencryptedOnly[0] {
+		t.Fatalf("baseline links = %v and %v", publicOnly, unencryptedOnly)
+	}
+	both := []shared.ID{publicOnly[0], unencryptedOnly[0]}
+	slices.Sort(both)
+	for name, tc := range map[string]struct {
+		first, second cloudposture.Resource
+		want          []shared.ID
+	}{
+		"nothing read again":                       {bucket(yes, no), bucket(unknown, unknown), both},
+		"encryption fixed, public access not read": {bucket(yes, no), bucket(unknown, yes), publicOnly},
+		"public access fixed, encryption not read": {bucket(yes, no), bucket(no, unknown), unencryptedOnly},
+		"new link next to an unread value":         {bucket(yes, yes), bucket(unknown, no), both},
+		"both fixed":                               {bucket(yes, no), bucket(no, yes), nil},
+		"both still bad":                           {bucket(yes, no), bucket(yes, no), both},
+		"never seen public":                        {bucket(unknown, yes), bucket(unknown, yes), nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := linksAfterRuns(t, nil, tc.first, tc.second); !slices.Equal(got, tc.want) {
+				t.Errorf("links = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	private := []cloudposture.Expectation{{Provider: cloudposture.ProviderAWS, ResourceID: "bucket", Control: "public", State: no, Source: "main.tf:1"}}
+	if got := linksAfterRuns(t, private, bucket(yes, yes), bucket(unknown, yes)); len(got) != 2 {
+		t.Errorf("links with an unread drift value = %v, want the public and the drift finding", got)
+	}
+	if got := linksAfterRuns(t, private, bucket(yes, yes), bucket(no, yes)); len(got) != 0 {
+		t.Errorf("links after the drift was fixed = %v, want none", got)
 	}
 }

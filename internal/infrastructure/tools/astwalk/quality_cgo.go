@@ -17,7 +17,6 @@ func QualityFor(ctx context.Context, root string) (Quality, error) {
 	out := Quality{Findings: []QualityFinding{}}
 	swiftPerRule := map[string]int{}
 	swiftTruncated := false
-	swiftParserTruncated := false
 	type notebookChunk struct {
 		location string
 		content  []byte
@@ -51,7 +50,7 @@ func QualityFor(ctx context.Context, root string) (Quality, error) {
 		case "Kotlin":
 			out.Findings = append(out.Findings, kotlinFindings(tree, content, rel)...)
 		case "Scala":
-			out.Findings = append(out.Findings, scalaFindings(tree, rel)...)
+			out.Findings = append(out.Findings, scalaFindings(tree, content, rel)...)
 		case "Ruby":
 			out.Findings = append(out.Findings, rubyFindings(ctx, tree, content, rel)...)
 		case "CSS":
@@ -63,9 +62,6 @@ func QualityFor(ctx context.Context, root string) (Quality, error) {
 			}
 			out.Findings = append(out.Findings, htmlFindings(tree, content, rel)...)
 		case "Swift":
-			if tree.HasError() {
-				swiftParserTruncated = true
-			}
 			remaining := maxSwiftTotal - swiftFindingCount(out.Findings)
 			if remaining <= 0 {
 				swiftTruncated = true
@@ -89,7 +85,7 @@ func QualityFor(ctx context.Context, root string) (Quality, error) {
 	if err != nil {
 		return Quality{}, err
 	}
-	truncated = truncated || swiftTruncated || swiftParserTruncated
+	truncated = truncated || swiftTruncated
 	for base, chunks := range notebooks {
 		var source strings.Builder
 		line := 1
@@ -109,6 +105,12 @@ func QualityFor(ctx context.Context, root string) (Quality, error) {
 			for _, chunk := range chunks {
 				if finding.Line >= chunk.start && finding.Line <= chunk.end {
 					finding.File = chunk.location
+					if finding.EndLine > chunk.end {
+						// A range that runs past its cell cannot be expressed in cell coordinates.
+						finding.EndLine, finding.StartColumn, finding.EndColumn = 0, nil, nil
+					} else if finding.EndLine != 0 {
+						finding.EndLine -= chunk.start - 1
+					}
 					finding.Line -= chunk.start - 1
 					break
 				}

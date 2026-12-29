@@ -38,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -49,8 +49,8 @@ jobs:
       - name: Install syft + grype (pinned, matches deploy/Dockerfile)
         run: |
           set -euo pipefail
-          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin v1.45.1
-          curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin v0.115.0
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin v1.57.0
+          curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin v0.121.2
           syft version && grype version
 
       - name: Build the scanner (fail if it cannot be built)
@@ -63,9 +63,10 @@ jobs:
       - name: Download release artifacts
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           set -euo pipefail
-          tag="${{ github.event.release.tag_name || inputs.tag }}"
+          tag="${RELEASE_TAG}"
           test -n "${tag}"
           mkdir -p ./release-artifacts
           gh release download "${tag}" --dir ./release-artifacts
@@ -109,13 +110,15 @@ jobs:
       - name: Download + extract the Linux tarball, smoke-scan the packaged binary
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
           set -euo pipefail
-          tag="${{ github.event.release.tag_name || inputs.tag }}"
+          tag="${RELEASE_TAG}"
           test -n "${tag}"
           mkdir -p ./tarball ./tarball/extract
-          # goreleaser name_template is synapse_<ver>_Linux_<arch>.tar.gz; glob the arch string so this
-          # is robust whether goreleaser emits amd64 or x86_64.
-          gh release download "${tag}" --dir ./tarball --pattern 'synapse_*_Linux_*.tar.gz'
-          tar -xzf ./tarball/synapse_*_Linux_*.tar.gz -C ./tarball/extract
+          # The runner is amd64. The name follows the synapse-cli archive in .goreleaser.yaml.
+          gh release download "${tag}" --dir ./tarball --pattern "synapse-cli_*_linux_amd64.tar.gz"
+          tar -xzf ./tarball/synapse-cli_*_linux_amd64.tar.gz -C ./tarball/extract
           ./scripts/release/smoke-scan.sh ./tarball/extract
+          # Exits 3 when the helper was built without its parser.
+          ./tarball/extract/synapse-ast metrics ./scripts > /dev/null

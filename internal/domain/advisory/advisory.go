@@ -2,6 +2,7 @@ package advisory
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,6 +51,16 @@ type Advisory struct {
 	// them out of existing stored blobs and out of an advisory that carries neither.
 	CWEs       []string `json:"CWEs,omitempty"`
 	References []string `json:"References,omitempty"`
+
+	// Document names the source document this advisory was read from, for a feed in which several documents
+	// describe one id. It is not stored. Documents is what each of them contributed to the stored record of the
+	// source. See JoinDocuments. DocumentReleased is when the revision that was read was released, zero if unknown.
+	Document           string              `json:"-"`
+	DocumentReleased   time.Time           `json:"-"`
+	DocumentOmission   bool                `json:"-"` // A complete revision omitted this ID. Check the release again under the record lock.
+	DocumentIncomplete *IncompleteDocument `json:"-"` // A damaged revision cannot replace an existing contribution.
+	Documents          []DocumentAdvisory  `json:"Documents,omitempty"`
+	WithheldConflicts  []DocumentConflict  `json:",omitempty"`
 }
 
 type CPEMatch struct {
@@ -93,6 +104,10 @@ type AffectedPackage struct {
 	// Values are lowercased and sorted on normalization so the block's content hash is stable.
 	// omitempty keeps it out of stored blobs that carry none.
 	Architectures []string `json:"Architectures,omitempty"`
+	// Records names the source records that published this block. Canonical.Project sets it on the scan-facing
+	// copy only: it is not part of a canonical advisory, its content hash or its revisions. omitempty keeps it
+	// out of blobs that carry none.
+	Records []string `json:"Records,omitempty"`
 }
 
 // Domain-enforced caps on a curated record, so the last guard before seeding (Validate/seedSymbols) is
@@ -251,16 +266,15 @@ func FixedVersions(affected AffectedPackage) []string {
 	return uniqueSorted(values)
 }
 
-// Match reports whether the advisory affects (ecosystem, name) at version, and returns the matched block's
-// fixed version. It runs the owned matcher (Affected = explicit-versions OR semver-range) against every
-// affected block for that exact ecosystem+package – so it is a deterministic, third-party-free verdict.
+// Match reports whether the advisory affects (ecosystem, name) at version, and returns a fixed version
+// outside the applicable affected blocks when one can be verified. Explicit versions and ranges both count.
 func (a Advisory) Match(ecosystem, name, version, architecture string) (bool, string) {
 	matched, fixed, _ := a.MatchDetails(ecosystem, name, version, architecture)
 	return matched, fixed
 }
 
 // MatchDetails is the version-correct match: it reports whether the advisory affects (ecosystem, name) at
-// version and returns the first matching block's fixed version TOGETHER with the affected symbols drawn ONLY
+// version and returns a fixed version together with the affected symbols drawn only
 // from the affected blocks whose range actually includes version. This is the atomic replacement for calling
 // Match and AffectedSymbolsFor separately. OSV permits the same package in several affected[] blocks (distinct
 // version ranges, each carrying its own ecosystem_specific symbols), so unioning symbols across every
@@ -268,9 +282,10 @@ func (a Advisory) Match(ecosystem, name, version, architecture string) (bool, st
 // to this finding, which would seed a false "reachable vulnerable symbol" for a version the symbol does not
 // apply to. Restricting symbols to the version-matching blocks removes that false-evidence path (a #1-bar
 // no-false-positive requirement before symbol-level reachability runs on any ecosystem). Symbols are
-// deduplicated and sorted; fixed matches Match (the first version-matching block's FixedVersion).
+// deduplicated and sorted. Prefer the first matching block's fix when it clears all applicable blocks.
 func (a Advisory) MatchDetails(ecosystem, name, version, architecture string) (matched bool, fixed string, symbols []string) {
 	var syms []string
+	var highest string
 	for _, aff := range a.Affected {
 		if aff.Ecosystem != ecosystem || aff.Package != name {
 			continue
@@ -281,19 +296,65 @@ func (a Advisory) MatchDetails(ecosystem, name, version, architecture string) (m
 		if !ArchitectureApplies(aff.Architectures, architecture) {
 			continue
 		}
-		if Affected(aff.Ecosystem, version, aff.Ranges, aff.Versions) {
-			if !matched {
-				matched, fixed = true, aff.FixedVersion
-			}
-			syms = append(syms, aff.AffectedSymbols...)
-			// A CONFIRMED curated symbol in this version-matching block seeds too; a candidate or malformed
-			// entry contributes nothing (seedSymbols returns nil). Version-scoping is preserved because we
-			// only reach here for a block whose range includes version, so a curated symbol never seeds on a
-			// non-matching version (the #1-bar no-false-evidence requirement).
-			for _, cs := range aff.CuratedSymbols {
-				syms = append(syms, cs.seedSymbols()...)
-			}
+		if !Affected(aff.Ecosystem, version, aff.Ranges, aff.Versions) {
+			continue
+		}
+		matched = true
+		syms = append(syms, aff.AffectedSymbols...)
+		// A CONFIRMED curated symbol in this version-matching block seeds too; a candidate or malformed
+		// entry contributes nothing (seedSymbols returns nil). Version-scoping is preserved because we
+		// only reach here for a block whose range includes version, so a curated symbol never seeds on a
+		// non-matching version (the #1-bar no-false-evidence requirement).
+		for _, cs := range aff.CuratedSymbols {
+			syms = append(syms, cs.seedSymbols()...)
+		}
+
+		candidate := aff.FixedVersion
+		if candidate == "" || candidate == highest {
+			continue
+		}
+		cmp, comparable, resolved := FixRelation(ecosystem, version, candidate)
+		if !comparable || !resolved || cmp >= 0 {
+			continue
+		}
+		if fixed == "" {
+			fixed, highest = candidate, candidate
+		} else if order, ok := OrderVersions(ecosystem, highest, candidate); ok && order < 0 {
+			highest = candidate
+		}
+	}
+	// For overlapping fixed ranges the highest endpoint can still clear all
+	// blocks when the first does not. Check at most two hints to keep work
+	// linear even for many documents with different fixed versions.
+	if fixed != "" && !a.clearsAffected(ecosystem, name, fixed, architecture) {
+		if highest != fixed && a.clearsAffected(ecosystem, name, highest, architecture) {
+			fixed = highest
+		} else {
+			fixed = ""
 		}
 	}
 	return matched, fixed, uniqueSorted(syms)
+}
+
+func (a Advisory) clearsAffected(ecosystem, name, candidate, architecture string) bool {
+	for _, aff := range a.Affected {
+		if aff.Ecosystem != ecosystem || aff.Package != name || !ArchitectureApplies(aff.Architectures, architecture) {
+			continue
+		}
+		// Matching skips unreadable bounds, so a miss alone cannot establish a safe fix. Commits name the same releases
+		// again, and no version compares with them. They count only if nothing else describes the block.
+		versions := slices.DeleteFunc(slices.Clone(aff.Ranges), func(r Range) bool { return r.Type == "GIT" })
+		if len(versions) == 0 && len(aff.Versions) == 0 {
+			versions = aff.Ranges
+		}
+		for _, current := range versions {
+			if !RangeReadable(ecosystem, current) {
+				return false
+			}
+		}
+		if !RangesEvaluable(ecosystem, candidate, versions) || Affected(ecosystem, candidate, aff.Ranges, aff.Versions) {
+			return false
+		}
+	}
+	return true
 }

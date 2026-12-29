@@ -8,7 +8,6 @@ vi.mock('../../lib/api', async () => {
   const client = await vi.importActual<typeof import('../../lib/api/client')>('../../lib/api/client')
   return {
     ApiError: client.ApiError,
-    AlertNotEnabledError: class AlertNotEnabledError extends Error {},
     api: {
       resumeNotificationChannel: vi.fn(),
       listNotificationChannelHealthEvents: vi.fn(),
@@ -46,8 +45,9 @@ describe('Alerting channel health', () => {
   it('shows a paused channel with its reason and resumes it with the current revision', async () => {
     vi.mocked(api.resumeNotificationChannel).mockResolvedValue({ ...base, revision: 8 })
     const { refresh, notify } = renderList([paused])
-    expect(screen.getByText(/Paused: consecutive permanent failures/)).toBeInTheDocument()
-    expect(screen.getByText(/after 5 consecutive permanent failures/)).toHaveTextContent('destination_blocked')
+    expect(screen.getByText('Paused · Not sending')).toBeInTheDocument()
+    expect(screen.queryByText('Enabled')).not.toBeInTheDocument()
+    expect(screen.getByText(/5 consecutive permanent failures/)).toHaveTextContent('destination_blocked')
     expect(screen.getByRole('button', { name: /Test/ })).toBeDisabled()
 
     fireEvent.click(screen.getByRole('button', { name: 'Resume' }))
@@ -67,7 +67,7 @@ describe('Alerting channel health', () => {
   it('offers Resume only to administrators and only for a paused channel', () => {
     renderList([paused], false)
     expect(screen.queryByRole('button', { name: 'Resume' })).not.toBeInTheDocument()
-    expect(screen.getByText(/Paused: consecutive permanent failures/)).toBeInTheDocument()
+    expect(screen.getByText('Paused · Not sending')).toBeInTheDocument()
   })
 
   it('shows an active channel without a badge, and warns while failures accumulate', () => {

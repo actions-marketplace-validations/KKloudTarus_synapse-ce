@@ -29,6 +29,12 @@ type CoverageSnapshot struct {
 // RecordCoverage persists both an aggregate coverage window and one sensor
 // state record per class. All records are P0 and never shed: absence of health
 // evidence must never make an unobserved host appear clean.
+//
+// An empty or nil coverage list is a valid observation: the agent looked and
+// could not confirm any class. It is stored as an aggregate record with no
+// classes and no per-class records. Delivery expands it into one explicit
+// unobserved gap per class (detection.UnobservedCoverage); it never becomes
+// an active class.
 func RecordCoverage(ctx context.Context, durable ports.TelemetrySpool, coverage []detection.ClassCoverage, observedAt time.Time) error {
 	if durable == nil {
 		return fmt.Errorf("%w: coverage spool is required", shared.ErrValidation)
@@ -59,6 +65,9 @@ func RecordCoverage(ctx context.Context, durable ports.TelemetrySpool, coverage 
 	return nil
 }
 
+// enqueueHealth keys the WAL record by kind and payload so a repeated observation stays one record. That
+// key names no agent, so it is local to this spool: delivery sends the record under an agent-scoped
+// report ID (sensorstateship.AgentReportID), because control-plane report IDs are unique per tenant.
 func enqueueHealth(ctx context.Context, durable ports.TelemetrySpool, kind ports.SpoolRecordKind, value any, observedAt time.Time) error {
 	payload, err := json.Marshal(value)
 	if err != nil {
